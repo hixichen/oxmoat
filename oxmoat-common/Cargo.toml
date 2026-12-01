@@ -1,0 +1,14 @@
+[package]
+name = "oxmoat-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std repr(C) types shared between the eBPF programs and user space"
+
+[dependencies]
+aya = { version = "0.16", optional = true, default-features = false }
+
+[features]
+default = []
+# Enables `aya::Pod` impls. Only enable on Linux; `aya` itself only builds there.
+user = ["dep:aya"]

@@ -1,0 +1,540 @@
+//! The serializable event model written to the output sinks (DESIGN §8).
+//!
+//! Events are JSON Lines, versioned with `"v": 1`. Field names are part of the
+//! external contract; keep them stable and additive.
+
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use oxmoat_common::EventHeader;
+use serde::{Deserialize, Serialize};
+
+/// Schema version carried in every event.
+pub const SCHEMA_VERSION: u8 = 1;
+
+/// Event kinds from DESIGN §8. Kernel-only lifecycle records (`Fork`, `Exit`)
+/// are not user-visible and therefore not part of this enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Syscall,
+    File,
+    Exec,
+    ContainerExec,
+    SshAuth,
+    SshSession,
+    Agent,
+}
+
+/// Whether the kernel observed or denied the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Observed,
+    Blocked,
+}
+
+impl Action {
+    #[must_use]
+    pub const fn as_common(self) -> oxmoat_common::Action {
+        match self {
+            Self::Observed => oxmoat_common::Action::Observed,
+            Self::Blocked => oxmoat_common::Action::Blocked,
+        }
+    }
+}
+
+/// Rule severity.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Info,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        })
+    }
+}
+
+/// Process identity attached to an event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    pub ppid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<u32>,
+    pub comm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_id: Option<u64>,
+    /// Inode of the process's active pid namespace (`task_active_pid_ns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_ns: Option<u32>,
+    /// Inode of the process's mount namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mnt_ns: Option<u32>,
+}
+
+impl Process {
+    /// Base process record from the kernel header. User-space enrichment fills
+    /// `exe`, `cmdline`, and the real parent after this.
+    #[must_use]
+    pub fn from_header(hdr: &EventHeader) -> Self {
+        Self {
+            pid: hdr.pid,
+            ppid: hdr.ppid,
+            tid: (hdr.tid != hdr.pid).then_some(hdr.tid),
+            comm: bytes_to_string(&hdr.comm),
+            exe: None,
+            uid: Some(hdr.uid),
+            gid: Some(hdr.gid),
+            cmdline: None,
+            cgroup_id: Some(hdr.cgroup_id),
+            pid_ns: (hdr.pid_ns != 0).then_some(hdr.pid_ns),
+            mnt_ns: (hdr.mnt_ns != 0).then_some(hdr.mnt_ns),
+        }
+    }
+}
+
+/// Parent process summary. Used by the container-exec detector so the event
+/// identifies the injector (`runc`, `nsenter`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub comm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+}
+
+/// Container attribution. `runtime` is `containerd`, `crio`, `docker`, or
+/// `unknown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Container {
+    pub id: String,
+    pub runtime: String,
+}
+
+impl From<crate::container::ContainerRef> for Container {
+    fn from(value: crate::container::ContainerRef) -> Self {
+        Self {
+            id: value.id,
+            runtime: value.runtime.to_string(),
+        }
+    }
+}
+
+/// Exec-specific payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecInfo {
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    /// PID inside the container's pid namespace (0 when unavailable).
+    pub vpid: u32,
+    /// `oxmoat_common::exec_flags` bits.
+    pub flags: u32,
+}
+
+/// One JSON Lines event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub v: u8,
+    /// RFC 3339 UTC timestamp with millisecond precision.
+    pub ts: String,
+    pub kind: EventKind,
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Attach method that produced the kernel record (`lsm`, `fentry`,
+    /// `kprobe`, `tracepoint`, ...); DESIGN §14.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub process: Process,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Parent>,
+    /// Always present (may be `null`) so consumers see a stable shape.
+    pub container: Option<Container>,
+    pub host: String,
+    /// Set when a `block`/`kill` rule fired in audit mode, or while
+    /// enforcement was disabled by break-glass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub would_block: bool,
+    /// Enforcement was disabled by break-glass (SIGUSR1) when this record was
+    /// produced. The kernel sets `header_flags::BREAK_GLASS` on the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub break_glass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<[u64; 6]>,
+    /// Human-readable syscall arguments for the syscalls oxmoat knows how to
+    /// decode (`ptrace` request, `mount`/`unshare`/`setns` flags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<ExecInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_session_id: Option<u64>,
+    /// Login user for `ssh_auth` / `ssh_session` (DESIGN §5.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Remote peer for `ssh_auth` / `ssh_session`, e.g. `127.0.0.1:50000`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rhost: Option<String>,
+    /// `success` or `failure` for `ssh_auth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pam_func: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pam_retval: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Event {
+    #[must_use]
+    pub fn new(kind: EventKind, host: &str, process: Process) -> Self {
+        Self {
+            v: SCHEMA_VERSION,
+            ts: format_timestamp(SystemTime::now()),
+            kind,
+            action: Action::Observed,
+            severity: None,
+            rule: None,
+            source: None,
+            op: None,
+            path: None,
+            process,
+            parent: None,
+            container: None,
+            host: host.to_owned(),
+            would_block: false,
+            break_glass: false,
+            syscall: None,
+            args: None,
+            syscall_args: None,
+            exec: None,
+            via: None,
+            exec_session_id: None,
+            user: None,
+            rhost: None,
+            result: None,
+            pam_func: None,
+            pam_retval: None,
+            message: None,
+        }
+    }
+}
+
+/// Whether an observed record should carry `would_block: true`.
+///
+/// True when the matching rule asked for `block`/`kill`, the kernel did not
+/// deny the operation, and the reason was audit mode, a downgraded rule, or
+/// break-glass. A denied record never carries `would_block` (it really was
+/// blocked).
+#[must_use]
+pub fn would_block(
+    blocked: bool,
+    action: crate::policy::RuleAction,
+    mode: crate::policy::Mode,
+    downgraded: bool,
+    break_glass: bool,
+) -> bool {
+    !blocked
+        && action != crate::policy::RuleAction::Observe
+        && (mode == crate::policy::Mode::Audit || downgraded || break_glass)
+}
+
+/// User-visible name for `oxmoat_common::file_event_op`.
+#[must_use]
+pub fn file_op_name(op: u32) -> &'static str {
+    use oxmoat_common::file_event_op;
+    match op {
+        file_event_op::READ => "read",
+        file_event_op::WRITE => "write",
+        file_event_op::UNLINK => "unlink",
+        file_event_op::RENAME => "rename",
+        file_event_op::CHMOD => "chmod",
+        file_event_op::CHOWN => "chown",
+        file_event_op::CREATE => "create",
+        file_event_op::TRUNCATE => "truncate",
+        _ => "unknown",
+    }
+}
+
+/// Join a watched parent directory path with a new dentry name. The kernel
+/// reports only the name for `inode_create`; the parent comes from the watch
+/// map's inode→path index.
+#[must_use]
+pub fn join_child_path(parent: &str, name: &str) -> String {
+    let parent = parent.trim_end_matches('/');
+    if name.is_empty() {
+        return parent.to_owned();
+    }
+    if name.starts_with('/') {
+        return name.to_owned();
+    }
+    if parent.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// Decode a fixed-size, NUL-padded kernel string (`comm`, `filename`, ...).
+#[must_use]
+pub fn bytes_to_string(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Format a `SystemTime` as RFC 3339 UTC (`2026-11-29T22:10:01.123Z`).
+#[must_use]
+pub fn format_timestamp(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    format_timestamp_secs(duration.as_secs() as i64, duration.subsec_millis())
+}
+
+fn format_timestamp_secs(secs: i64, millis: u32) -> String {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Howard Hinnant's `civil_from_days`, for days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmoat_common::consts::COMM_LEN;
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        assert_eq!(format_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_timestamp(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20.000Z"
+        );
+        assert_eq!(
+            format_timestamp(UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123)),
+            "2023-11-14T22:13:20.123Z"
+        );
+    }
+
+    #[test]
+    fn process_from_header_trims_comm() {
+        let mut comm = [0u8; COMM_LEN];
+        comm[..3].copy_from_slice(b"cat");
+        let hdr = EventHeader {
+            kind: 3,
+            action: 0,
+            source: 0,
+            flags: 0,
+            ts_ns: 1,
+            pid: 42,
+            tid: 42,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            _pad1: 0,
+            cgroup_id: 99,
+            mnt_ns: 0,
+            pid_ns: 0,
+            comm,
+        };
+        let process = Process::from_header(&hdr);
+        assert_eq!(process.pid, 42);
+        assert_eq!(process.ppid, 1);
+        assert_eq!(process.comm, "cat");
+        assert_eq!(process.tid, None);
+        assert_eq!(process.cgroup_id, Some(99));
+    }
+
+    #[test]
+    fn event_json_shape() {
+        let process = Process {
+            pid: 91822,
+            ppid: 1,
+            tid: None,
+            comm: "sh".into(),
+            exe: Some("/bin/sh".into()),
+            uid: Some(0),
+            gid: Some(0),
+            cmdline: None,
+            cgroup_id: None,
+            pid_ns: None,
+            mnt_ns: None,
+        };
+        let mut event = Event::new(EventKind::ContainerExec, "cp-1", process);
+        event.severity = Some(Severity::High);
+        event.rule = Some("container-exec".into());
+        event.parent = Some(Parent {
+            pid: Some(1234),
+            comm: "runc:[2:INIT]".into(),
+            exe: None,
+        });
+        event.container = Some(Container {
+            id: "3f1c".into(),
+            runtime: "containerd".into(),
+        });
+        event.via = Some("kubectl/crictl exec".into());
+
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["kind"], "container_exec");
+        assert_eq!(value["action"], "observed");
+        assert_eq!(value["severity"], "high");
+        assert_eq!(value["process"]["comm"], "sh");
+        assert_eq!(value["parent"]["comm"], "runc:[2:INIT]");
+        assert_eq!(value["container"]["runtime"], "containerd");
+        // Omitted when false so the common case stays compact.
+        assert!(value.get("would_block").is_none());
+
+        let round_trip: Event = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, event);
+    }
+
+    #[test]
+    fn joins_dentry_names_onto_parent_paths() {
+        assert_eq!(
+            join_child_path("/etc/kubernetes/pki", "ca.key"),
+            "/etc/kubernetes/pki/ca.key"
+        );
+        assert_eq!(
+            join_child_path("/etc/kubernetes/pki/", "ca.key"),
+            "/etc/kubernetes/pki/ca.key"
+        );
+        assert_eq!(join_child_path("/", "ca.key"), "/ca.key");
+        assert_eq!(join_child_path("/etc", "/absolute"), "/absolute");
+        assert_eq!(join_child_path("/etc", ""), "/etc");
+    }
+
+    #[test]
+    fn file_operation_names_cover_policy_ops() {
+        use oxmoat_common::file_event_op;
+        assert_eq!(file_op_name(file_event_op::CHOWN), "chown");
+        assert_eq!(file_op_name(file_event_op::TRUNCATE), "truncate");
+        assert_eq!(file_op_name(file_event_op::CHMOD), "chmod");
+    }
+
+    #[test]
+    fn would_block_covers_audit_downgrade_and_break_glass() {
+        use crate::policy::{Mode, RuleAction};
+        assert!(!would_block(
+            false,
+            RuleAction::Observe,
+            Mode::Enforce,
+            false,
+            false
+        ));
+        assert!(
+            !would_block(true, RuleAction::Block, Mode::Enforce, false, false),
+            "a denied record really was blocked"
+        );
+        assert!(would_block(
+            false,
+            RuleAction::Block,
+            Mode::Audit,
+            false,
+            false
+        ));
+        assert!(would_block(
+            false,
+            RuleAction::Block,
+            Mode::Enforce,
+            true,
+            false
+        ));
+        assert!(would_block(
+            false,
+            RuleAction::Block,
+            Mode::Enforce,
+            false,
+            true
+        ));
+        assert!(!would_block(
+            true,
+            RuleAction::Block,
+            Mode::Enforce,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn null_container_is_explicit() {
+        let event = Event::new(
+            EventKind::Exec,
+            "h",
+            Process {
+                pid: 1,
+                ppid: 0,
+                tid: None,
+                comm: "x".into(),
+                exe: None,
+                uid: None,
+                gid: None,
+                cmdline: None,
+                cgroup_id: None,
+                pid_ns: None,
+                mnt_ns: None,
+            },
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        assert!(value["container"].is_null());
+    }
+}

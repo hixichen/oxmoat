@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["oxmoat-common", "oxmoat-core", "oxmoat", "oxmoat-ebpf"]
+default-members = ["oxmoat-common", "oxmoat-core", "oxmoat"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+oxmoat-common = { path = "oxmoat-common" }
+oxmoat-core = { path = "oxmoat-core" }
+
+anyhow = "1"
+aya = "0.16"
+aya-build = "0.2"
+aya-ebpf = "0.3"
+aya-log = "0.4"
+aya-log-ebpf = "0.3"
+aya-obj = "0.6"
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+log = "0.4"
+object = { version = "0.40", default-features = false }
+procfs = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "fs", "sync", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Debug line tables in the kernel object make verifier logs legible.
+[profile.release.package.oxmoat-ebpf]
+debug = 2
+codegen-units = 1
+strip = false

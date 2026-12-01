@@ -1,0 +1,266 @@
+//! Decode ring-buffer records (the `#[repr(C)]` structs in `oxmoat-common`)
+//! into typed Rust values.
+//!
+//! The decoder is pure and platform independent; the agent only hands it the
+//! bytes from the `EVENTS` ring buffer.
+
+use std::mem::size_of;
+
+use oxmoat_common::{
+    read_struct, EventHeader, EventKind, ExecEvent, ExitEvent, FileEvent, ForkEvent, SshAuthEvent,
+    SshSessionEvent, SyscallEvent,
+};
+use thiserror::Error;
+
+/// A decoded kernel record.
+///
+/// Records stay inline: they are fixed-size `#[repr(C)]` copies from the ring
+/// buffer, and boxing them would add an allocation to the event hot path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Decoded {
+    Syscall(SyscallEvent),
+    Exec(ExecEvent),
+    File(FileEvent),
+    SshAuth(SshAuthEvent),
+    SshSession(SshSessionEvent),
+    Fork(ForkEvent),
+    Exit(ExitEvent),
+    Agent(EventHeader),
+}
+
+impl Decoded {
+    /// Stable name used in tracing fields and logs.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Syscall(_) => "syscall",
+            Self::Exec(_) => "exec",
+            Self::File(_) => "file",
+            Self::SshAuth(_) => "ssh_auth",
+            Self::SshSession(_) => "ssh_session",
+            Self::Fork(_) => "fork",
+            Self::Exit(_) => "exit",
+            Self::Agent(_) => "agent",
+        }
+    }
+
+    #[must_use]
+    pub fn header(&self) -> &EventHeader {
+        match self {
+            Self::Syscall(event) => &event.hdr,
+            Self::Exec(event) => &event.hdr,
+            Self::File(event) => &event.hdr,
+            Self::SshAuth(event) => &event.hdr,
+            Self::SshSession(event) => &event.hdr,
+            Self::Fork(event) => &event.hdr,
+            Self::Exit(event) => &event.hdr,
+            Self::Agent(header) => header,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("event record is {got} bytes, need at least {need}")]
+    Short { got: usize, need: usize },
+    #[error("unknown event kind {0}")]
+    UnknownKind(u16),
+    #[error("event kind {0:?} has no user-space decoder")]
+    Unsupported(EventKind),
+}
+
+/// Decode one complete ring-buffer record.
+pub fn decode(bytes: &[u8]) -> Result<Decoded, DecodeError> {
+    let header: EventHeader =
+        read_struct(bytes).ok_or_else(|| short(bytes.len(), size_of::<EventHeader>()))?;
+    let kind = EventKind::from_u16(header.kind).ok_or(DecodeError::UnknownKind(header.kind))?;
+    match kind {
+        EventKind::Syscall => Ok(Decoded::Syscall(read(bytes)?)),
+        EventKind::Exec => Ok(Decoded::Exec(read(bytes)?)),
+        EventKind::File => Ok(Decoded::File(read(bytes)?)),
+        EventKind::SshAuth => Ok(Decoded::SshAuth(read(bytes)?)),
+        EventKind::SshSession => Ok(Decoded::SshSession(read(bytes)?)),
+        EventKind::Fork => Ok(Decoded::Fork(read(bytes)?)),
+        EventKind::Exit => Ok(Decoded::Exit(read(bytes)?)),
+        EventKind::Agent => Ok(Decoded::Agent(header)),
+        EventKind::ContainerExec => Err(DecodeError::Unsupported(kind)),
+    }
+}
+
+fn read<T: Copy>(bytes: &[u8]) -> Result<T, DecodeError> {
+    read_struct(bytes).ok_or_else(|| short(bytes.len(), size_of::<T>()))
+}
+
+fn short(got: usize, need: usize) -> DecodeError {
+    DecodeError::Short { got, need }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmoat_common::{as_bytes, consts, exec_flags, Action, Mode, Scope};
+
+    fn header(kind: EventKind) -> EventHeader {
+        EventHeader {
+            kind: kind as u16,
+            action: Action::Observed as u8,
+            source: oxmoat_common::event_source::TRACEPOINT,
+            flags: 0,
+            ts_ns: 7,
+            pid: 100,
+            tid: 100,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            _pad1: 0,
+            cgroup_id: 42,
+            mnt_ns: 0,
+            pid_ns: 0,
+            comm: *b"bash\0\0\0\0\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    #[test]
+    fn decodes_syscall_event() {
+        let event = SyscallEvent {
+            hdr: header(EventKind::Syscall),
+            nr: 59,
+            _pad: 0,
+            args: [1, 2, 3, 4, 5, 6],
+            strs: [[0; consts::SYSCALL_STR_BYTES]; consts::SYSCALL_STR_SLOTS],
+        };
+        let decoded = decode(as_bytes(&event)).unwrap();
+        match decoded {
+            Decoded::Syscall(decoded) => {
+                assert_eq!(decoded.nr, 59);
+                assert_eq!(decoded.args, [1, 2, 3, 4, 5, 6]);
+                assert_eq!(decoded.hdr.pid, 100);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_exec_event() {
+        let mut exec = ExecEvent {
+            hdr: header(EventKind::Exec),
+            flags: exec_flags::FROM_OUTSIDE,
+            vpid: 1,
+            parent_comm: [0; consts::COMM_LEN],
+            filename: [0; consts::FILENAME_BYTES],
+        };
+        exec.parent_comm[..4].copy_from_slice(b"runc");
+        exec.filename[..7].copy_from_slice(b"/bin/sh");
+
+        let decoded = decode(as_bytes(&exec)).unwrap();
+        match decoded {
+            Decoded::Exec(decoded) => {
+                assert_eq!(decoded.flags, exec_flags::FROM_OUTSIDE);
+                assert_eq!(decoded.vpid, 1);
+                assert_eq!(crate::event::bytes_to_string(&decoded.parent_comm), "runc");
+                assert_eq!(crate::event::bytes_to_string(&decoded.filename), "/bin/sh");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_file_event() {
+        let mut file = FileEvent {
+            hdr: header(EventKind::File),
+            op: oxmoat_common::file_event_op::WRITE,
+            rule_id: 7,
+            dev: 42,
+            ino: 99,
+            path: [0; consts::PATH_BYTES],
+        };
+        file.path[..13].copy_from_slice(b"/etc/pki/ca.k");
+        match decode(as_bytes(&file)).unwrap() {
+            Decoded::File(decoded) => {
+                assert_eq!(decoded.op, oxmoat_common::file_event_op::WRITE);
+                assert_eq!(decoded.rule_id, 7);
+                assert_eq!((decoded.dev, decoded.ino), (42, 99));
+                assert_eq!(
+                    crate::event::bytes_to_string(&decoded.path),
+                    "/etc/pki/ca.k"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_fork_and_exit() {
+        let fork = ForkEvent {
+            hdr: header(EventKind::Fork),
+            child_pid: 101,
+            _pad: 0,
+            child_comm: *b"sh\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        };
+        match decode(as_bytes(&fork)).unwrap() {
+            Decoded::Fork(decoded) => assert_eq!(decoded.child_pid, 101),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let exit = ExitEvent {
+            hdr: header(EventKind::Exit),
+        };
+        match decode(as_bytes(&exit)).unwrap() {
+            Decoded::Exit(decoded) => assert_eq!(decoded.hdr.pid, 100),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_short_records() {
+        let event = SyscallEvent {
+            hdr: header(EventKind::Syscall),
+            nr: 1,
+            _pad: 0,
+            args: [0; 6],
+            strs: [[0; consts::SYSCALL_STR_BYTES]; consts::SYSCALL_STR_SLOTS],
+        };
+        let bytes = as_bytes(&event);
+        let err = decode(&bytes[..size_of::<EventHeader>() + 4]).unwrap_err();
+        assert!(matches!(err, DecodeError::Short { .. }), "{err}");
+        assert!(decode(&[]).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_kind() {
+        let mut header = header(EventKind::Exec);
+        header.kind = 999;
+        let err = decode(as_bytes(&header)).unwrap_err();
+        assert!(matches!(err, DecodeError::UnknownKind(999)), "{err}");
+    }
+
+    #[test]
+    fn header_only_kinds_decode() {
+        let mut agent_header = header(EventKind::Agent);
+        agent_header.uid = 1000;
+        assert!(matches!(
+            decode(as_bytes(&agent_header)).unwrap(),
+            Decoded::Agent(header) if header.uid == 1000
+        ));
+
+        let session = SshSessionEvent {
+            hdr: header(EventKind::SshSession),
+        };
+        assert!(matches!(
+            decode(as_bytes(&session)).unwrap(),
+            Decoded::SshSession(_)
+        ));
+    }
+
+    #[test]
+    fn common_enums_are_stable() {
+        assert_eq!(Action::Observed as u8, 0);
+        assert_eq!(Action::Blocked as u8, 1);
+        assert_eq!(Mode::Audit as u8, 0);
+        assert_eq!(Mode::Enforce as u8, 1);
+        assert_eq!(Scope::All as u8, 0);
+        assert_eq!(Scope::Containers as u8, 1);
+        assert_eq!(Scope::Host as u8, 2);
+    }
+}

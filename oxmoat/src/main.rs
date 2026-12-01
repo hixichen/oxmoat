@@ -1,0 +1,33 @@
+//! Oxmoat agent and CLI entry point.
+
+mod cli;
+#[cfg(target_os = "linux")]
+mod enrich;
+#[cfg(target_os = "linux")]
+mod events;
+#[cfg(target_os = "linux")]
+mod fswatch;
+#[cfg(target_os = "linux")]
+mod loader;
+mod logging;
+#[cfg(target_os = "linux")]
+mod probe;
+#[cfg(target_os = "linux")]
+mod sinks;
+#[cfg(target_os = "linux")]
+mod ssh;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+
+fn main() -> ExitCode {
+    let cli = cli::Cli::parse();
+    match cli::dispatch(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("oxmoat: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

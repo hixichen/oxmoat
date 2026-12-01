@@ -1,0 +1,56 @@
+# CLAUDE.md — guidance for AI coding agents working on Oxmoat
+
+Read `DESIGN.md` before changing code. It is the source of truth. If an implementation needs
+to deviate from it, update DESIGN.md in the same change and explain why.
+
+## Project
+Rust + eBPF (Aya) runtime security agent. Workspace crates:
+- `oxmoat-common`: `#![no_std]`, `#[repr(C)]`, `Copy` structs shared with the kernel. It has no
+  allocation and no std. `aya::Pod` impls go behind the `user` feature.
+- `oxmoat-ebpf`: kernel programs. Target `bpfel-unknown-none`, nightly, `#![no_std] #![no_main]`.
+  It is **not** a default workspace member.
+- `oxmoat-core`: all pure logic (policy, compile, decode, detectors, syscall tables, cgroup parsing).
+  It must build and test on **macOS and Linux**. It has no `aya` and no `procfs`.
+- `oxmoat`: agent and CLI. Linux-specific code goes behind `#[cfg(target_os = "linux")]`. On other
+  OSes the binary still builds and supports `policy check`, `policy compile` and `version`.
+
+## Commands
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                 # core + common + agent unit tests (any OS)
+cargo run -p oxmoat -- policy check policies/default.yaml
+# Linux only, needs nightly + bpf-linker:
+cargo build --release
+sudo ./target/release/oxmoat doctor
+```
+The dev machine is macOS (aarch64) with no Linux VM. Code that only compiles on Linux cannot be
+built here, so keep it small, `cfg`-gated, and push the logic into `oxmoat-core`, where it can be
+tested.
+
+## Rules
+- Kernel/user shared structs are defined **only** in `oxmoat-common`. Never redefine them.
+  Add `const _: () = assert!(size_of::<T>() == N);` for every shared struct.
+- Kernel code: no unbounded loops, fixed-size buffers, check every `bpf_probe_read*` result,
+  and return early on the hot path (`sys_enter`). Every LSM program must return 0 (allow) on any
+  internal error. Fail open, never block by accident.
+- Enforcement safety rails from DESIGN.md §5.3 are mandatory: never block the host pid 1, the
+  agent's tgid or kernel threads, and always honor `break_glass` and audit mode.
+- Never assume a kernel feature exists. Every program attach goes through
+  `oxmoat_core::caps::plan()` (DESIGN.md §14). Each attach method (LSM / fentry / kprobe /
+  tracepoint) is a separate eBPF program, and only programs in the plan are loaded. A missing
+  feature degrades with a `warn` and must never crash the agent.
+- Default mode is `audit`. No code path may enable enforcement unless the policy or CLI asks for it.
+- Errors: `thiserror` in libraries, `anyhow` in the binary. No `unwrap()`/`expect()` outside tests,
+  except for invariants that are documented.
+- Logging uses `tracing`. Events are JSON Lines from `oxmoat-core::event::Event`. Don't print events
+  any other way.
+- Every new policy field needs parse, validation, compile and test coverage in `oxmoat-core`.
+- Add example policies under `policies/` and keep them passing `oxmoat policy check`
+  (there is a test for this).
+- Keep dependencies to those listed in DESIGN.md §2 unless there is a strong reason; note it in
+  DESIGN.md.
+
+## Milestones
+Work through DESIGN.md §13 in order, one milestone per commit. Each milestone must leave
+`cargo fmt --check`, `cargo clippy` and `cargo test --workspace` green on macOS.

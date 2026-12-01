@@ -1,0 +1,1235 @@
+//! Kernel capability probing and attach-method planning (DESIGN §14).
+//!
+//! Everything here except the filesystem/`BpfLoad` probes is pure: the text
+//! parsers and [`plan`] are unit-tested on any OS with synthetic inputs.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::policy::{CompiledPolicy, Mode, RuleAction};
+
+// ---------------------------------------------------------------------------
+// Pure parsers
+// ---------------------------------------------------------------------------
+
+/// Kernel release parsed from `uname -r`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KernelVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl KernelVersion {
+    #[must_use]
+    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// `self >= other` by `(major, minor)` (patch level is irrelevant for the
+    /// feature gates in §4).
+    #[must_use]
+    pub const fn at_least(self, major: u32, minor: u32) -> bool {
+        self.major > major || (self.major == major && self.minor >= minor)
+    }
+}
+
+impl fmt::Display for KernelVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Parse strings such as `6.8.0-49-generic`, `5.14.0-427.el9.x86_64`, or
+/// `6.13.0-rc1+`.
+#[must_use]
+pub fn parse_uname_release(release: &str) -> Option<KernelVersion> {
+    let core = release.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    Some(KernelVersion {
+        major,
+        minor,
+        patch,
+    })
+}
+
+/// Whether `text` sets `key` to `y` (`CONFIG_BPF_LSM=y`).
+#[must_use]
+pub fn config_flag(text: &str, key: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.strip_prefix(key).is_some_and(|rest| rest == "=y")
+    })
+}
+
+/// Whether the comma-separated `/sys/kernel/security/lsm` list contains `bpf`.
+#[must_use]
+pub fn lsm_has_bpf(text: &str) -> bool {
+    text.split(',').any(|name| name.trim() == "bpf")
+}
+
+/// Whether `text` (kallsyms or `available_filter_functions`) defines `symbol`.
+///
+/// kallsyms lines are `<addr> <type> <name> [module]`; the function list is one
+/// symbol per line. Both are accepted by comparing the last whitespace token
+/// of the first three.
+#[must_use]
+pub fn has_symbol(text: &str, symbol: &str) -> bool {
+    text.lines().any(|line| {
+        let mut tokens = line.split_whitespace();
+        match (tokens.next(), tokens.next(), tokens.next()) {
+            (Some(_), Some(_), Some(name)) => name == symbol,
+            (Some(name), None, None) => name == symbol,
+            _ => false,
+        }
+    })
+}
+
+/// Syscall wrapper symbol prefix used by this kernel's kallsyms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyscallPrefix {
+    X64,
+    Arm64,
+    Se,
+    Sys,
+}
+
+impl SyscallPrefix {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X64 => "__x64_sys_",
+            Self::Arm64 => "__arm64_sys_",
+            Self::Se => "__se_sys_",
+            Self::Sys => "sys_",
+        }
+    }
+}
+
+impl fmt::Display for SyscallPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Detect the syscall symbol prefix from a kallsyms dump, in §14.1 order.
+#[must_use]
+pub fn detect_syscall_prefix(text: &str) -> Option<SyscallPrefix> {
+    for prefix in [
+        SyscallPrefix::X64,
+        SyscallPrefix::Arm64,
+        SyscallPrefix::Se,
+        SyscallPrefix::Sys,
+    ] {
+        let found = text.split_whitespace().any(|word| {
+            word.strip_prefix(prefix.as_str())
+                .is_some_and(|rest| !rest.is_empty())
+        });
+        if found {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+/// Whether `/sys/kernel/debug/error_injection/list` contains `symbol`.
+///
+/// Each line is `<symbol>\t<type>` (e.g. `__arm64_sys_ptrace\tERRNO`), so the
+/// first whitespace-separated token is compared, not the whole line.
+#[must_use]
+pub fn error_injection_has(text: &str, symbol: &str) -> bool {
+    text.lines()
+        .any(|line| line.split_whitespace().next() == Some(symbol))
+}
+
+/// Parse a tracefs event `id` file (a positive decimal number).
+#[must_use]
+pub fn parse_tracepoint_id(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|id| *id > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities
+// ---------------------------------------------------------------------------
+
+/// Result of the startup capability probes (DESIGN §14.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub version: Option<KernelVersion>,
+    pub btf: bool,
+    /// BPF LSM is in the active `lsm=` list (authoritative for enforcement).
+    pub bpf_lsm_active: bool,
+    /// `CONFIG_BPF_LSM=y` was found in the kernel config.
+    pub bpf_lsm_compiled: bool,
+    pub fentry: bool,
+    pub kprobe: bool,
+    pub override_return: bool,
+    pub syscall_prefix: Option<SyscallPrefix>,
+    pub ring_buffer: bool,
+    pub d_path: bool,
+    pub current_task_btf: bool,
+    pub send_signal: bool,
+    pub ktime_boot_ns: bool,
+    pub tracepoints: bool,
+    pub raw_tracepoint: bool,
+    pub uprobes: bool,
+    pub tracefs: bool,
+}
+
+/// One line of the `doctor` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CapabilityLine {
+    pub name: String,
+    pub supported: bool,
+    pub detail: String,
+}
+
+impl Capabilities {
+    /// Stable ordering for `doctor` and startup logs.
+    #[must_use]
+    pub fn lines(&self) -> Vec<CapabilityLine> {
+        let version = self
+            .version
+            .map_or_else(|| "unknown".to_owned(), |version| version.to_string());
+        let lines = [
+            ("kernel", true, version),
+            ("btf", self.btf, "CO-RE, BTF tracepoints".into()),
+            (
+                "bpf_lsm",
+                self.bpf_lsm_active,
+                if self.bpf_lsm_active {
+                    "active".into()
+                } else if self.bpf_lsm_compiled {
+                    "compiled but inactive; add 'bpf' to lsm=".into()
+                } else {
+                    "not available".into()
+                },
+            ),
+            ("fentry", self.fentry, "BTF trampolines".into()),
+            ("kprobe", self.kprobe, "kprobe_events".into()),
+            (
+                "override_return",
+                self.override_return,
+                "CONFIG_BPF_KPROBE_OVERRIDE + error_injection".into(),
+            ),
+            (
+                "syscall_prefix",
+                self.syscall_prefix.is_some(),
+                self.syscall_prefix
+                    .map_or_else(|| "unknown".to_owned(), |prefix| prefix.to_string()),
+            ),
+            ("ring_buffer", self.ring_buffer, "BPF ring buffer".into()),
+            ("d_path", self.d_path, "bpf_d_path file strings".into()),
+            (
+                "current_task_btf",
+                self.current_task_btf,
+                "bpf_get_current_task_btf".into(),
+            ),
+            ("send_signal", self.send_signal, "bpf_send_signal".into()),
+            (
+                "ktime_boot_ns",
+                self.ktime_boot_ns,
+                "bpf_ktime_get_boot_ns".into(),
+            ),
+            ("tracepoints", self.tracepoints, "tracefs events".into()),
+            (
+                "raw_tracepoint",
+                self.raw_tracepoint,
+                "raw_tp/sys_enter".into(),
+            ),
+            ("uprobes", self.uprobes, "libpam uprobes".into()),
+        ];
+        lines
+            .into_iter()
+            .map(|(name, supported, detail)| CapabilityLine {
+                name: name.to_owned(),
+                supported,
+                detail,
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attach plan (DESIGN §14.2)
+// ---------------------------------------------------------------------------
+
+/// How a feature is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    None,
+    Lsm,
+    Fentry,
+    Kprobe,
+    Tracepoint,
+    RawTracepoint,
+    Uprobe,
+}
+
+impl Method {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Lsm => "lsm",
+            Self::Fentry => "fentry",
+            Self::Kprobe => "kprobe",
+            Self::Tracepoint => "tracepoint",
+            Self::RawTracepoint => "raw_tp",
+            Self::Uprobe => "uprobe",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_available(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Event transport selected at load time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    RingBuf,
+    PerfEventArray,
+}
+
+/// How the current task and namespace fields are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSource {
+    CurrentTaskBtf,
+    ProbeRead,
+}
+
+/// How path strings are produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSource {
+    DPath,
+    InodeOnly,
+}
+
+/// Enforcement strength for a feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Enforcement {
+    None,
+    /// Can block, but with caveats (kprobe + `bpf_override_return`, TOCTOU).
+    Weak,
+    Strong,
+}
+
+impl Enforcement {
+    #[must_use]
+    pub const fn can_block(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// One feature's chosen method plus the reason when it is degraded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeaturePlan {
+    pub method: Method,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl FeaturePlan {
+    fn new(method: Method) -> Self {
+        Self {
+            method,
+            degraded: false,
+            reason: None,
+        }
+    }
+
+    fn degraded(method: Method, reason: impl Into<String>) -> Self {
+        Self {
+            method,
+            degraded: method.is_available(),
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// The complete load/attach decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachPlan {
+    pub exec: FeaturePlan,
+    pub files: FeaturePlan,
+    pub syscalls: FeaturePlan,
+    pub ssh_auth: FeaturePlan,
+    pub transport: Transport,
+    pub task_source: TaskSource,
+    pub path_source: PathSource,
+    pub files_enforcement: Enforcement,
+    pub exec_enforcement: Enforcement,
+    pub syscalls_enforcement: Enforcement,
+    /// Rules whose `block`/`kill` action must be downgraded to `observe`.
+    pub downgraded_rules: Vec<String>,
+}
+
+/// Operator-forced lower rungs (`--attach-override files=kprobe,exec=tp`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachOverride {
+    pub exec: Option<Method>,
+    pub files: Option<Method>,
+    pub syscalls: Option<Method>,
+    pub ssh_auth: Option<Method>,
+}
+
+/// Parse `feature=method[,feature=method...]`.
+///
+/// # Errors
+/// Unknown feature or method names, or an empty entry.
+pub fn parse_attach_override(text: &str) -> Result<AttachOverride, String> {
+    let mut overrides = AttachOverride::default();
+    for entry in text
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (feature, method) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("attach override entry {entry:?} is not feature=method"))?;
+        let method = match method.trim() {
+            "lsm" => Method::Lsm,
+            "fentry" => Method::Fentry,
+            "kprobe" => Method::Kprobe,
+            "tp" | "tracepoint" => Method::Tracepoint,
+            "rawtp" | "raw_tp" => Method::RawTracepoint,
+            "uprobe" => Method::Uprobe,
+            other => return Err(format!("unknown attach method {other:?}")),
+        };
+        match feature.trim() {
+            "exec" => overrides.exec = Some(method),
+            "files" => overrides.files = Some(method),
+            "syscalls" => overrides.syscalls = Some(method),
+            "ssh" | "ssh_auth" => overrides.ssh_auth = Some(method),
+            other => return Err(format!("unknown attach feature {other:?}")),
+        }
+    }
+    Ok(overrides)
+}
+
+fn supports(caps: &Capabilities, method: Method) -> bool {
+    match method {
+        Method::Lsm => caps.bpf_lsm_active,
+        Method::Fentry => caps.fentry,
+        Method::Kprobe => caps.kprobe,
+        Method::Tracepoint => caps.tracepoints,
+        Method::RawTracepoint => caps.raw_tracepoint,
+        Method::Uprobe => caps.uprobes,
+        Method::None => false,
+    }
+}
+
+fn first_available(caps: &Capabilities, ladder: &[Method]) -> Method {
+    ladder
+        .iter()
+        .copied()
+        .find(|method| supports(caps, *method))
+        .unwrap_or(Method::None)
+}
+
+/// File and exec enforcement is LSM-only: a kprobe on `security_*` runs after
+/// the security decision and cannot veto it, and an override on the syscall
+/// wrapper uses a user-space path (TOCTOU) we do not ship (DESIGN §14.2).
+fn file_enforcement(caps: &Capabilities) -> Enforcement {
+    if caps.bpf_lsm_active {
+        Enforcement::Strong
+    } else {
+        Enforcement::None
+    }
+}
+
+fn exec_enforcement(caps: &Capabilities) -> Enforcement {
+    if caps.bpf_lsm_active {
+        Enforcement::Strong
+    } else {
+        Enforcement::None
+    }
+}
+
+fn syscall_enforcement(caps: &Capabilities) -> Enforcement {
+    if caps.bpf_lsm_active {
+        Enforcement::Strong
+    } else if caps.kprobe && caps.override_return {
+        Enforcement::Weak
+    } else {
+        Enforcement::None
+    }
+}
+
+fn blocks(action: RuleAction) -> bool {
+    !matches!(action, RuleAction::Observe)
+}
+
+/// Choose the attach method for each feature (DESIGN §14.2).
+#[must_use]
+pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
+    let files_need_block = policy.file_rules.iter().any(|rule| blocks(rule.action));
+    let exec_need_block = blocks(policy.container_exec.action);
+    let files_enforcement = file_enforcement(caps);
+    let exec_enforcement = exec_enforcement(caps);
+    let syscalls_enforcement = syscall_enforcement(caps);
+
+    let files = if files_need_block && files_enforcement == Enforcement::None {
+        // No blocking method: still observe with the best rung and report why.
+        let method = first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]);
+        FeaturePlan::degraded(method, "no enforcement-capable file hook (needs BPF LSM)")
+    } else {
+        match first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]) {
+            Method::Fentry => {
+                FeaturePlan::degraded(Method::Fentry, "BPF LSM not active; fentry is observe-only")
+            }
+            Method::Kprobe => {
+                FeaturePlan::degraded(Method::Kprobe, "BPF LSM/fentry unavailable; using kprobes")
+            }
+            method => FeaturePlan::new(method),
+        }
+    };
+
+    let exec = if exec_need_block && exec_enforcement == Enforcement::None {
+        let method = first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]);
+        FeaturePlan::degraded(method, "no enforcement-capable exec hook (needs BPF LSM)")
+    } else if exec_need_block {
+        match first_available(caps, &[Method::Lsm, Method::Kprobe]) {
+            Method::Kprobe => {
+                FeaturePlan::degraded(Method::Kprobe, "exec enforcement is weak (kprobe override)")
+            }
+            method => FeaturePlan::new(method),
+        }
+    } else {
+        // Observe: the tracepoint carries the filename and is cheapest.
+        match first_available(
+            caps,
+            &[
+                Method::Tracepoint,
+                Method::Fentry,
+                Method::Lsm,
+                Method::Kprobe,
+            ],
+        ) {
+            Method::Fentry | Method::Lsm | Method::Kprobe => FeaturePlan::degraded(
+                first_available(
+                    caps,
+                    &[
+                        Method::Tracepoint,
+                        Method::Fentry,
+                        Method::Lsm,
+                        Method::Kprobe,
+                    ],
+                ),
+                "sched_process_exec tracepoint unavailable",
+            ),
+            method => FeaturePlan::new(method),
+        }
+    };
+
+    let syscalls = {
+        let method = first_available(caps, &[Method::RawTracepoint, Method::Tracepoint]);
+        match method {
+            Method::Tracepoint => {
+                FeaturePlan::degraded(Method::Tracepoint, "raw sys_enter tracepoint unavailable")
+            }
+            method => FeaturePlan::new(method),
+        }
+    };
+
+    let ssh_auth = if caps.uprobes {
+        FeaturePlan::new(Method::Uprobe)
+    } else {
+        FeaturePlan::degraded(Method::None, "uprobes unavailable")
+    };
+
+    let downgraded_rules = downgraded_rules(
+        policy,
+        files_enforcement,
+        exec_enforcement,
+        syscalls_enforcement,
+    );
+
+    AttachPlan {
+        exec,
+        files,
+        syscalls,
+        ssh_auth,
+        transport: if caps.ring_buffer {
+            Transport::RingBuf
+        } else {
+            Transport::PerfEventArray
+        },
+        task_source: if caps.current_task_btf {
+            TaskSource::CurrentTaskBtf
+        } else {
+            TaskSource::ProbeRead
+        },
+        path_source: if caps.d_path {
+            PathSource::DPath
+        } else {
+            PathSource::InodeOnly
+        },
+        files_enforcement,
+        exec_enforcement,
+        syscalls_enforcement,
+        downgraded_rules,
+    }
+}
+
+/// Enforcement strength implied by a forced method, per feature. Only syscall
+/// rules have a working `bpf_override_return` fallback (DESIGN §14.2).
+fn enforcement_for_method(caps: &Capabilities, feature: &str, method: Method) -> Enforcement {
+    match method {
+        Method::Lsm => Enforcement::Strong,
+        Method::Kprobe if feature == "syscalls" && caps.override_return => Enforcement::Weak,
+        _ => Enforcement::None,
+    }
+}
+
+/// Rules that need `observe` downgrading for the given enforcement levels.
+fn downgraded_rules(
+    policy: &CompiledPolicy,
+    files: Enforcement,
+    exec: Enforcement,
+    syscalls: Enforcement,
+) -> Vec<String> {
+    let mut downgraded = Vec::new();
+    if files != Enforcement::Strong {
+        for rule in &policy.file_rules {
+            if blocks(rule.action) {
+                downgraded.push(rule.name.clone());
+            }
+        }
+    }
+    if files != Enforcement::Strong {
+        for rule in &policy.container_path_rules {
+            if blocks(rule.action) {
+                downgraded.push(rule.name.clone());
+            }
+        }
+    }
+    if exec != Enforcement::Strong && blocks(policy.container_exec.action) {
+        downgraded.push("container-exec".to_owned());
+    }
+    if syscalls == Enforcement::None {
+        for rule in &policy.syscall_rules {
+            if blocks(rule.action) && !downgraded.iter().any(|name| name == &rule.rule) {
+                downgraded.push(rule.rule.clone());
+            }
+        }
+    }
+    downgraded.sort();
+    downgraded.dedup();
+    downgraded
+}
+
+/// Operations each file attach hook can enforce, as `file_op` bits.
+///
+/// `path_chmod` is the dedicated chmod hook; when it is missing,
+/// `inode_setattr` still covers mode-only changes (`CONFIG.dedupe_chmod` stays
+/// 0), so [`covered_file_ops`] accounts for that fallback.
+#[must_use]
+pub fn file_hook_ops(hook: &str) -> u32 {
+    use oxmoat_common::file_op;
+    match hook {
+        "file_open" => file_op::READ | file_op::WRITE,
+        "inode_create" => file_op::CREATE,
+        "inode_unlink" => file_op::UNLINK,
+        "inode_rename" => file_op::RENAME,
+        "path_chmod" => file_op::CHMOD,
+        "inode_setattr" => file_op::CHOWN | file_op::TRUNCATE,
+        _ => 0,
+    }
+}
+
+/// Operations covered by the file hooks that actually attached.
+#[must_use]
+pub fn covered_file_ops(attached: &[&str]) -> u32 {
+    let mut ops = 0;
+    for hook in attached {
+        ops |= file_hook_ops(hook);
+    }
+    if attached.contains(&"inode_setattr") && !attached.contains(&"path_chmod") {
+        ops |= oxmoat_common::file_op::CHMOD;
+    }
+    ops
+}
+
+/// File `block` rules with at least one requested operation not covered by the
+/// attached hooks. A partially attached hook set cannot veto every op of such
+/// a rule, so the whole rule is downgraded to observe (DESIGN §14.2).
+#[must_use]
+pub fn downgraded_file_rules(compiled: &CompiledPolicy, attached: &[&str]) -> Vec<String> {
+    let covered = covered_file_ops(attached);
+    let mut rules: Vec<String> = compiled
+        .file_rules
+        .iter()
+        .filter(|rule| rule.action != RuleAction::Observe && rule.ops_mask & !covered != 0)
+        .map(|rule| rule.name.clone())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    rules
+}
+
+/// Container path `block` rules with an operation not covered by the attached
+/// file hooks. The kernel evaluates them in the file hooks, so the same
+/// partial-attach downgrade applies (DESIGN §5.5, §14.2).
+#[must_use]
+pub fn downgraded_container_path_rules(
+    compiled: &CompiledPolicy,
+    attached: &[&str],
+) -> Vec<String> {
+    let covered = covered_file_ops(attached);
+    let mut rules: Vec<String> = compiled
+        .container_path_rules
+        .iter()
+        .filter(|rule| rule.action != RuleAction::Observe && rule.ops_mask & !covered != 0)
+        .map(|rule| rule.name.clone())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    rules
+}
+
+/// Apply operator overrides, rejecting methods the kernel cannot support.
+///
+/// Forcing a lower rung changes what can be enforced, so the enforcement
+/// levels and the downgraded-rule list are recomputed.
+///
+/// # Errors
+/// The override names a method that is unavailable on this kernel.
+pub fn apply_override(
+    plan: &mut AttachPlan,
+    overrides: &AttachOverride,
+    caps: &Capabilities,
+    policy: &CompiledPolicy,
+) -> Result<(), String> {
+    let apply =
+        |feature: &str, requested: Option<Method>, slot: &mut FeaturePlan| -> Result<(), String> {
+            let Some(method) = requested else {
+                return Ok(());
+            };
+            if !supports(caps, method) {
+                return Err(format!(
+                    "--attach-override {feature}={method}: method is not available on this kernel"
+                ));
+            }
+            *slot = FeaturePlan::degraded(
+                method,
+                format!("forced by --attach-override {feature}={method}"),
+            );
+            Ok(())
+        };
+    apply("exec", overrides.exec, &mut plan.exec)?;
+    apply("files", overrides.files, &mut plan.files)?;
+    // `syscalls=kprobe` selects the weak enforcement fallback, not a
+    // monitoring method: there is no kprobe syscall-monitoring program, so
+    // monitoring stays on raw_tp/tp and only the verdict path changes.
+    if overrides.syscalls == Some(Method::Kprobe) {
+        if !supports(caps, Method::Kprobe) {
+            return Err(
+                "--attach-override syscalls=kprobe: kprobes are not available on this kernel"
+                    .to_owned(),
+            );
+        }
+    } else {
+        apply("syscalls", overrides.syscalls, &mut plan.syscalls)?;
+    }
+    apply("ssh", overrides.ssh_auth, &mut plan.ssh_auth)?;
+
+    // Only the overridden feature changes enforcement; a file override must
+    // not degrade syscall rules that keep their LSM hooks.
+    if overrides.files.is_some() {
+        plan.files_enforcement = enforcement_for_method(caps, "files", plan.files.method);
+    }
+    if overrides.exec.is_some() {
+        plan.exec_enforcement = enforcement_for_method(caps, "exec", plan.exec.method);
+    }
+    if overrides.syscalls == Some(Method::Kprobe) {
+        plan.syscalls_enforcement = if caps.override_return {
+            Enforcement::Weak
+        } else {
+            Enforcement::None
+        };
+    } else if overrides.syscalls.is_some() {
+        plan.syscalls_enforcement = enforcement_for_method(caps, "syscalls", plan.syscalls.method);
+    }
+    plan.downgraded_rules = downgraded_rules(
+        policy,
+        plan.files_enforcement,
+        plan.exec_enforcement,
+        plan.syscalls_enforcement,
+    );
+    Ok(())
+}
+
+/// Human-readable one-line plan summary for logs.
+#[must_use]
+pub fn summary(plan: &AttachPlan) -> String {
+    let mut parts = BTreeMap::new();
+    parts.insert("exec", plan.exec.method.as_str());
+    parts.insert("files", plan.files.method.as_str());
+    parts.insert("syscalls", plan.syscalls.method.as_str());
+    parts.insert("ssh", plan.ssh_auth.method.as_str());
+    let features = parts
+        .into_iter()
+        .map(|(name, method)| format!("{name}={method}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{features} transport={} enforcement(files={:?} exec={:?} syscalls={:?})",
+        match plan.transport {
+            Transport::RingBuf => "ringbuf",
+            Transport::PerfEventArray => "perf",
+        },
+        plan.files_enforcement,
+        plan.exec_enforcement,
+        plan.syscalls_enforcement,
+    )
+}
+
+/// Whether the policy requires refusing to start because it cannot enforce.
+#[must_use]
+pub fn enforcement_blocker(policy: &CompiledPolicy, plan: &AttachPlan) -> Option<String> {
+    if !policy.require_enforcement || plan.downgraded_rules.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "requireEnforcement is set but these rules cannot be enforced: {}",
+        plan.downgraded_rules.join(", ")
+    ))
+}
+
+/// Audit mode means block/kill rules only record `would_block`.
+#[must_use]
+pub fn is_audit(policy: &CompiledPolicy) -> bool {
+    policy.mode == Mode::Audit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Policy;
+    use crate::syscalls::Arch;
+
+    fn release(text: &str) -> Option<KernelVersion> {
+        parse_uname_release(text)
+    }
+
+    #[test]
+    fn parses_release_strings() {
+        assert_eq!(
+            release("6.8.0-49-generic"),
+            Some(KernelVersion::new(6, 8, 0))
+        );
+        assert_eq!(
+            release("5.14.0-427.el9.x86_64"),
+            Some(KernelVersion::new(5, 14, 0))
+        );
+        assert_eq!(release("6.13.0-rc1+"), Some(KernelVersion::new(6, 13, 0)));
+        assert_eq!(release("garbage"), None);
+    }
+
+    #[test]
+    fn parses_config_and_lsm_text() {
+        let config = "CONFIG_BPF_LSM=y\nCONFIG_BPF_SYSCALL=y\n# CONFIG_FOO is not set\n";
+        assert!(config_flag(config, "CONFIG_BPF_LSM"));
+        assert!(!config_flag(config, "CONFIG_FOO"));
+        assert!(lsm_has_bpf(
+            "lockdown,capability,landlock,yama,apparmor,bpf\n"
+        ));
+        assert!(!lsm_has_bpf("lockdown,apparmor\n"));
+    }
+
+    #[test]
+    fn parses_symbols_and_prefixes() {
+        let kallsyms = "\
+ffffffff81000000 T __x64_sys_read
+ffffffff81000100 T __x64_sys_write
+ffffffff81000200 T security_file_open
+";
+        assert!(has_symbol(kallsyms, "__x64_sys_read"));
+        assert!(has_symbol(kallsyms, "security_file_open"));
+        assert!(!has_symbol(kallsyms, "security_file_open_missing"));
+        assert_eq!(detect_syscall_prefix(kallsyms), Some(SyscallPrefix::X64));
+
+        let arm = "ffffc0000100 t __arm64_sys_openat\n";
+        assert_eq!(detect_syscall_prefix(arm), Some(SyscallPrefix::Arm64));
+        assert_eq!(detect_syscall_prefix("nope\n"), None);
+
+        // The real debugfs file is `<symbol>\tERRNO`; accept both that and a
+        // bare symbol list.
+        let error_injection =
+            "should_fail\tERRNO\n__x64_sys_ptrace\tERRNO\n__arm64_sys_bpf\tERRNO\n";
+        assert!(error_injection_has(error_injection, "__x64_sys_ptrace"));
+        assert!(error_injection_has(error_injection, "__arm64_sys_bpf"));
+        assert!(!error_injection_has(error_injection, "__x64_sys_bpf"));
+        assert!(!error_injection_has(
+            "__x64_sys_ptraceX\tERRNO\n",
+            "__x64_sys_ptrace"
+        ));
+
+        assert_eq!(parse_tracepoint_id("  421\n"), Some(421));
+        assert_eq!(parse_tracepoint_id("0"), None);
+        assert_eq!(parse_tracepoint_id("garbage"), None);
+    }
+
+    fn caps_ubuntu_2404() -> Capabilities {
+        Capabilities {
+            version: Some(KernelVersion::new(6, 8, 0)),
+            btf: true,
+            bpf_lsm_active: false,
+            bpf_lsm_compiled: true,
+            fentry: true,
+            kprobe: true,
+            override_return: false,
+            syscall_prefix: Some(SyscallPrefix::Arm64),
+            ring_buffer: true,
+            d_path: true,
+            current_task_btf: true,
+            send_signal: true,
+            ktime_boot_ns: true,
+            tracepoints: true,
+            raw_tracepoint: true,
+            uprobes: true,
+            tracefs: true,
+        }
+    }
+
+    fn policy(text: &str) -> CompiledPolicy {
+        Policy::from_yaml_str(text)
+            .unwrap()
+            .compile(Arch::X86_64)
+            .unwrap()
+    }
+
+    const SMOKE: &str = r#"
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+files:
+  - name: smoke
+    paths: ["/tmp/oxmoat-smoke/**"]
+    ops: [read, write]
+    action: observe
+containerExec:
+  action: observe
+"#;
+
+    const BLOCKING: &str = r#"
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+files:
+  - name: pki
+    paths: ["/etc/kubernetes/pki/**"]
+    ops: [write]
+    action: block
+syscalls:
+  rules:
+    - name: no-ptrace
+      syscalls: [ptrace]
+      action: block
+containerExec:
+  action: block
+requireEnforcement: true
+"#;
+
+    #[test]
+    fn ubuntu_default_prefers_fentry_and_reports_degradation() {
+        let caps = caps_ubuntu_2404();
+        let attach = plan(&caps, &policy(SMOKE));
+        assert_eq!(attach.exec.method, Method::Tracepoint);
+        assert_eq!(attach.files.method, Method::Fentry);
+        assert!(attach.files.degraded);
+        assert_eq!(attach.syscalls.method, Method::RawTracepoint);
+        assert_eq!(attach.transport, Transport::RingBuf);
+        assert_eq!(attach.path_source, PathSource::DPath);
+        assert!(
+            attach.downgraded_rules.is_empty(),
+            "observe rules never downgrade"
+        );
+    }
+
+    #[test]
+    fn ubuntu_with_block_rules_downgrades_and_blocks_start() {
+        let caps = caps_ubuntu_2404();
+        let compiled = policy(BLOCKING);
+        let attach = plan(&caps, &compiled);
+        assert_eq!(attach.files_enforcement, Enforcement::None);
+        assert_eq!(
+            attach.downgraded_rules,
+            vec!["container-exec", "no-ptrace", "pki"]
+        );
+        assert!(enforcement_blocker(&compiled, &attach).is_some());
+    }
+
+    #[test]
+    fn lsm_active_keeps_strong_enforcement() {
+        let mut caps = caps_ubuntu_2404();
+        caps.bpf_lsm_active = true;
+        caps.override_return = true;
+        let compiled = policy(BLOCKING);
+        let attach = plan(&caps, &compiled);
+        assert_eq!(attach.files.method, Method::Lsm);
+        assert_eq!(attach.exec.method, Method::Lsm);
+        assert_eq!(attach.files_enforcement, Enforcement::Strong);
+        assert!(attach.downgraded_rules.is_empty());
+        assert!(enforcement_blocker(&compiled, &attach).is_none());
+    }
+
+    #[test]
+    fn older_kernels_fall_back_through_the_ladder() {
+        // Debian 11: 5.10 (no bpf_get_current_task_btf), ring buffer present.
+        let mut caps = caps_ubuntu_2404();
+        caps.version = Some(KernelVersion::new(5, 10, 0));
+        caps.bpf_lsm_compiled = true;
+        caps.current_task_btf = false;
+        let attach = plan(&caps, &policy(SMOKE));
+        assert_eq!(attach.task_source, TaskSource::ProbeRead);
+        assert_eq!(attach.files.method, Method::Fentry);
+
+        // 5.4: no ring buffer, no fentry, no d_path.
+        let mut old = caps;
+        old.version = Some(KernelVersion::new(5, 4, 0));
+        old.ring_buffer = false;
+        old.fentry = false;
+        old.d_path = false;
+        old.tracepoints = true;
+        old.raw_tracepoint = false;
+        old.current_task_btf = false;
+        let attach = plan(&old, &policy(SMOKE));
+        assert_eq!(attach.transport, Transport::PerfEventArray);
+        assert_eq!(attach.files.method, Method::Kprobe);
+        assert_eq!(attach.syscalls.method, Method::Tracepoint);
+        assert_eq!(attach.path_source, PathSource::InodeOnly);
+    }
+
+    #[test]
+    fn rhel9_and_full_lsm_matrix() {
+        // RHEL 9: 5.14, BTF, kprobe, ring buffer, LSM compiled but inactive.
+        let mut caps = caps_ubuntu_2404();
+        caps.version = Some(KernelVersion::new(5, 14, 0));
+        caps.current_task_btf = true;
+        let attach = plan(&caps, &policy(SMOKE));
+        assert_eq!(attach.files.method, Method::Fentry);
+        assert_eq!(attach.task_source, TaskSource::CurrentTaskBtf);
+
+        // 6.8 with lsm=...,bpf.
+        caps.bpf_lsm_active = true;
+        let attach = plan(&caps, &policy(SMOKE));
+        assert_eq!(attach.files.method, Method::Lsm);
+        assert!(!attach.files.degraded);
+    }
+
+    #[test]
+    fn overrides_replace_the_chosen_method_and_validate_availability() {
+        let caps = caps_ubuntu_2404();
+        let overrides = parse_attach_override("files=kprobe,exec=tp").unwrap();
+        let mut attach = plan(&caps, &policy(SMOKE));
+        apply_override(&mut attach, &overrides, &caps, &policy(SMOKE)).unwrap();
+        assert_eq!(attach.files.method, Method::Kprobe);
+        assert_eq!(attach.exec.method, Method::Tracepoint);
+        assert!(attach.files.degraded);
+
+        let unavailable = parse_attach_override("files=lsm").unwrap();
+        let mut attach = plan(&caps, &policy(SMOKE));
+        assert!(apply_override(&mut attach, &unavailable, &caps, &policy(SMOKE)).is_err());
+        assert!(parse_attach_override("nope=kprobe").is_err());
+        assert!(parse_attach_override("files=nope").is_err());
+    }
+
+    #[test]
+    fn syscalls_kprobe_forces_the_weak_verdict_path_but_keeps_monitoring() {
+        let mut caps = caps_ubuntu_2404();
+        caps.bpf_lsm_active = true;
+        caps.override_return = true;
+        let compiled = policy(BLOCKING);
+        let overrides = parse_attach_override("syscalls=kprobe").unwrap();
+        let mut attach = plan(&caps, &compiled);
+        assert_eq!(attach.syscalls_enforcement, Enforcement::Strong);
+        apply_override(&mut attach, &overrides, &caps, &compiled).unwrap();
+        assert_eq!(attach.syscalls_enforcement, Enforcement::Weak);
+        assert_eq!(
+            attach.syscalls.method,
+            Method::RawTracepoint,
+            "syscall monitoring must not be replaced by a kprobe"
+        );
+        assert!(!attach.downgraded_rules.contains(&"no-ptrace".to_owned()));
+
+        caps.override_return = false;
+        let mut attach = plan(&caps, &compiled);
+        apply_override(&mut attach, &overrides, &caps, &compiled).unwrap();
+        assert_eq!(attach.syscalls_enforcement, Enforcement::None);
+        assert!(attach.downgraded_rules.contains(&"no-ptrace".to_owned()));
+    }
+
+    #[test]
+    fn syscall_block_uses_the_weak_kprobe_override_without_lsm() {
+        let mut caps = caps_ubuntu_2404();
+        caps.override_return = true;
+        let compiled = policy(BLOCKING);
+        let attach = plan(&caps, &compiled);
+        assert_eq!(attach.syscalls_enforcement, Enforcement::Weak);
+        assert_eq!(attach.files_enforcement, Enforcement::None);
+        assert!(!attach.downgraded_rules.contains(&"no-ptrace".to_owned()));
+        assert!(attach.downgraded_rules.contains(&"pki".to_owned()));
+    }
+
+    #[test]
+    fn file_override_downgrades_only_file_rules() {
+        let mut caps = caps_ubuntu_2404();
+        caps.bpf_lsm_active = true;
+        let compiled = policy(BLOCKING);
+        let overrides = parse_attach_override("files=kprobe").unwrap();
+        let mut attach = plan(&caps, &compiled);
+        apply_override(&mut attach, &overrides, &caps, &compiled).unwrap();
+        assert_eq!(attach.files.method, Method::Kprobe);
+        assert_eq!(attach.files_enforcement, Enforcement::None);
+        assert_eq!(attach.syscalls_enforcement, Enforcement::Strong);
+        assert_eq!(attach.exec_enforcement, Enforcement::Strong);
+        assert_eq!(attach.downgraded_rules, vec!["pki"]);
+    }
+
+    #[test]
+    fn partial_file_hook_attach_downgrades_only_the_affected_rules() {
+        let compiled = policy(
+            r#"
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+files:
+  - name: pki
+    paths: ["/etc/kubernetes/pki/**"]
+    ops: [write, unlink]
+    action: block
+  - name: ssh-keys
+    paths: ["/root/.ssh/**"]
+    ops: [chmod]
+    action: block
+  - name: observe-only
+    paths: ["/tmp/**"]
+    ops: [read]
+    action: observe
+containerExec:
+  action: observe
+"#,
+        );
+        let all = [
+            "file_open",
+            "inode_create",
+            "inode_unlink",
+            "inode_rename",
+            "path_chmod",
+            "inode_setattr",
+        ];
+        assert!(downgraded_file_rules(&compiled, &all).is_empty());
+
+        let without_unlink: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|hook| *hook != "inode_unlink")
+            .collect();
+        assert_eq!(
+            downgraded_file_rules(&compiled, &without_unlink),
+            vec!["pki"],
+            "only the rule whose ops lost coverage is downgraded"
+        );
+
+        // chmod survives on inode_setattr when path_chmod is missing.
+        let without_chmod_hook: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|hook| *hook != "path_chmod")
+            .collect();
+        assert!(downgraded_file_rules(&compiled, &without_chmod_hook).is_empty());
+        let without_setattr: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|hook| *hook != "inode_setattr" && *hook != "path_chmod")
+            .collect();
+        assert_eq!(
+            downgraded_file_rules(&compiled, &without_setattr),
+            vec!["ssh-keys"]
+        );
+        assert_eq!(
+            covered_file_ops(&without_setattr) & oxmoat_common::file_op::CHMOD,
+            0
+        );
+    }
+
+    #[test]
+    fn container_path_rules_follow_file_hook_coverage() {
+        let compiled = policy(
+            r#"
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+containerPaths:
+  - name: bin-drift
+    prefixes: [/usr/bin]
+    ops: [write, create]
+    action: block
+  - name: token-read
+    prefixes: [/var/run/secrets]
+    ops: [read]
+    action: block
+containerExec:
+  action: observe
+"#,
+        );
+        let all = [
+            "file_open",
+            "inode_create",
+            "inode_unlink",
+            "inode_rename",
+            "path_chmod",
+            "inode_setattr",
+        ];
+        assert!(downgraded_container_path_rules(&compiled, &all).is_empty());
+        let without_create: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|hook| *hook != "inode_create")
+            .collect();
+        assert_eq!(
+            downgraded_container_path_rules(&compiled, &without_create),
+            vec!["bin-drift"]
+        );
+        let without_open: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|hook| *hook != "file_open")
+            .collect();
+        assert_eq!(
+            downgraded_container_path_rules(&compiled, &without_open),
+            vec!["bin-drift", "token-read"]
+        );
+
+        // Without BPF LSM the plan itself downgrades them.
+        let caps = caps_ubuntu_2404();
+        let attach = plan(&caps, &compiled);
+        assert!(attach.downgraded_rules.contains(&"bin-drift".to_owned()));
+        assert!(attach.downgraded_rules.contains(&"token-read".to_owned()));
+    }
+}

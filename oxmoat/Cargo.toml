@@ -1,0 +1,29 @@
+[package]
+name = "oxmoat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Oxmoat agent and CLI"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+oxmoat-core.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya.workspace = true
+aya-log.workspace = true
+oxmoat-common = { workspace = true, features = ["user"] }
+procfs.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+aya-build.workspace = true
+
+[[bin]]
+name = "oxmoat"
+path = "src/main.rs"

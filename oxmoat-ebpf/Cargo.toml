@@ -1,0 +1,31 @@
+[package]
+name = "oxmoat-ebpf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kernel-side eBPF programs for oxmoat"
+publish = false
+
+# Only the BPF build uses these; on host targets every module is
+# `#[cfg(target_arch = "bpf")]`-gated, and listing them unconditionally makes
+# Cargo emit `unused dependency` warnings.
+[target.'cfg(target_arch = "bpf")'.dependencies]
+aya-ebpf.workspace = true
+oxmoat-common.workspace = true
+aya-log-ebpf.workspace = true
+
+# The library target exists so the crate can participate in the workspace
+# (host `clippy`/`test`) and so edits are tracked by the agent build script.
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+# Embedded object is produced by `aya-build` through `oxmoat/build.rs` on
+# Linux. Building this crate directly on a non-Linux host only compiles the
+# `#[cfg(not(target_arch = "bpf"))]` stub in `src/main.rs`.
+[[bin]]
+name = "oxmoat-ebpf"
+path = "src/main.rs"
+test = false
+bench = false

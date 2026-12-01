@@ -1,0 +1,977 @@
+//! `#![no_std]`, `#[repr(C)]`, `Copy` structs shared verbatim between the eBPF
+//! programs (`oxmoat-ebpf`) and user space (`oxmoat`, `oxmoat-core`).
+//!
+//! Every struct written into a BPF map or the EVENTS ring buffer is padding-free
+//! by construction (explicit `_pad` fields instead of implicit alignment holes)
+//! so that `aya::Pod` is a sound impl where the `user` feature is enabled.
+//
+// Kernel code depends on oxmoat-common only through the `oxmoat-ebpf` crate; this
+// crate itself must stay free of allocation and std.
+
+#![no_std]
+
+use core::mem::size_of;
+
+// ---------------------------------------------------------------------------
+// Map names, sizes, and action/flag constants
+// ---------------------------------------------------------------------------
+
+pub mod consts {
+    /// 16 MiB ring buffer for all events.
+    pub const EVENTS_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
+
+    /// `SYSCALL_FILTER: Array<u8>[512]`, indexed by per-arch syscall nr.
+    pub const SYSCALL_FILTER_LEN: u32 = 512;
+
+    /// `ENFORCE: Array<u32>[512]`, packed action/scope per syscall nr.
+    pub const ENFORCE_LEN: u32 = 512;
+
+    /// `LSM_ENFORCE: Array<u32>[4]`, packed action/scope per `lsm_class`.
+    pub const LSM_ENFORCE_LEN: u32 = 4;
+
+    /// Bounded user string slots carried by `SyscallEvent`.
+    pub const SYSCALL_STR_BYTES: usize = 128;
+    pub const SYSCALL_STR_SLOTS: usize = 3;
+
+    /// `CONTAINER_PATH_RULES: Array<PathRule>[64]`.
+    pub const CONTAINER_PATH_RULES_MAX: u32 = 64;
+
+    pub const COMM_LEN: usize = 16;
+    pub const FILENAME_BYTES: usize = 256;
+    pub const PATH_BYTES: usize = 256;
+    /// Per-CPU container path scratch. Larger than `PATH_BYTES` so the
+    /// verifier can bound a dynamic write at `pos + 63` without a second
+    /// bounds proof on the reloaded offset.
+    pub const SCRATCH_PATH_BYTES: usize = 512;
+    /// Hash slots in `PathScratch`: `2 * PREFIX_BYTES`, so a masked rule
+    /// length is always in bounds when the verifier has lost the range check.
+    pub const HASH_SLOTS: usize = 2 * PREFIX_BYTES;
+    pub const PREFIX_BYTES: usize = 128;
+
+    pub const MAP_CONFIG: &str = "CONFIG";
+    pub const MAP_SYSCALL_FILTER: &str = "SYSCALL_FILTER";
+    pub const MAP_CGROUP_SCOPE: &str = "CGROUP_SCOPE";
+    pub const MAP_WATCH_INODES: &str = "WATCH_INODES";
+    pub const MAP_EXE_ALLOW: &str = "EXE_ALLOW";
+    pub const MAP_CONTAINER_PATH_RULES: &str = "CONTAINER_PATH_RULES";
+    pub const MAP_PAM_INFLIGHT: &str = "PAM_INFLIGHT";
+    pub const MAP_RATE: &str = "RATE";
+    pub const MAP_EVENTS: &str = "EVENTS";
+    pub const MAP_PERF_EVENTS: &str = "PERF_EVENTS";
+    pub const MAP_STATS: &str = "STATS";
+    pub const MAP_ENFORCE: &str = "ENFORCE";
+    pub const MAP_LSM_ENFORCE: &str = "LSM_ENFORCE";
+    /// Maximum number of file rules (each gets a bit in `EXE_ALLOW`).
+    pub const MAX_FILE_RULES: usize = 32;
+    pub const MAP_TP_OFFSETS: &str = "TP_OFFSETS";
+
+    /// `STATS` counters (`PerCpuArray<u64>[16]`).
+    pub const STATS_LEN: u32 = 16;
+
+    /// Per-tgid syscall token bucket: sustained events per second.
+    pub const SYSCALL_RATE_PER_SEC: u64 = 100;
+    /// Per-tgid syscall token bucket: burst size.
+    pub const SYSCALL_RATE_BURST: u64 = 100;
+}
+
+/// `STATS` counter indices.
+pub mod stats {
+    /// One record reserved on the `EVENTS` ring buffer.
+    pub const EVENTS: u32 = 0;
+    /// One record that could not be reserved (ring buffer full).
+    pub const EVENTS_DROPPED: u32 = 1;
+    /// One watched-inode lookup hit in an LSM hook.
+    pub const FILE_MATCH: u32 = 2;
+    /// One invocation of an LSM file hook (before any watch match).
+    pub const FILE_HOOK: u32 = 3;
+    /// One exec record emitted from an enforcement hook.
+    pub const EXEC: u32 = 4;
+    /// One syscall record dropped by the per-tgid token bucket.
+    pub const SYSCALL_RATE_LIMITED: u32 = 5;
+    /// One operation denied by an enforcement hook.
+    pub const BLOCKED: u32 = 6;
+    /// One task killed by a `kill` syscall rule.
+    pub const KILLED: u32 = 7;
+}
+
+/// `SYSCALL_FILTER` values: ignore / observe / enforce-candidate.
+pub mod syscall_action {
+    pub const IGNORE: u8 = 0;
+    pub const OBSERVE: u8 = 1;
+    pub const ENFORCE: u8 = 2;
+}
+
+/// File operation bitmask (`WatchRule.flags`, `PathRule.ops_mask`).
+pub mod file_op {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const RENAME: u32 = 1 << 2;
+    pub const UNLINK: u32 = 1 << 3;
+    pub const CHMOD: u32 = 1 << 4;
+    pub const CHOWN: u32 = 1 << 5;
+    pub const CREATE: u32 = 1 << 6;
+    pub const TRUNCATE: u32 = 1 << 7;
+}
+
+/// `FileEvent.op` values (one hook invocation per event).
+pub mod file_event_op {
+    pub const READ: u32 = 1;
+    pub const WRITE: u32 = 2;
+    pub const UNLINK: u32 = 3;
+    pub const RENAME: u32 = 4;
+    pub const CHMOD: u32 = 5;
+    pub const CHOWN: u32 = 6;
+    pub const CREATE: u32 = 7;
+    pub const TRUNCATE: u32 = 8;
+}
+
+/// `struct iattr.ia_valid` bits (`include/linux/fs.h`), used by the
+/// `inode_setattr` hook to classify a setattr into one policy operation.
+pub mod setattr {
+    pub const ATTR_MODE: u32 = 1 << 0;
+    pub const ATTR_UID: u32 = 1 << 1;
+    pub const ATTR_GID: u32 = 1 << 2;
+    pub const ATTR_SIZE: u32 = 1 << 3;
+    pub const ATTR_ATIME: u32 = 1 << 4;
+    pub const ATTR_MTIME: u32 = 1 << 5;
+    pub const ATTR_CTIME: u32 = 1 << 6;
+    pub const ATTR_ATIME_SET: u32 = 1 << 7;
+    pub const ATTR_MTIME_SET: u32 = 1 << 8;
+}
+
+/// Classify an `inode_setattr` invocation into a `file_event_op`, or `None`
+/// when it must not produce an event (mode change already reported by
+/// `path_chmod`, or a timestamp-only update).
+#[must_use]
+pub const fn setattr_op(ia_valid: u32, path_chmod_attached: bool) -> Option<u32> {
+    let changed = ia_valid
+        & (setattr::ATTR_UID | setattr::ATTR_GID | setattr::ATTR_SIZE | setattr::ATTR_MODE);
+    if changed & (setattr::ATTR_UID | setattr::ATTR_GID) != 0 {
+        Some(file_event_op::CHOWN)
+    } else if changed & setattr::ATTR_SIZE != 0 {
+        Some(file_event_op::TRUNCATE)
+    } else if changed & setattr::ATTR_MODE != 0 {
+        if path_chmod_attached {
+            None
+        } else {
+            Some(file_event_op::CHMOD)
+        }
+    } else {
+        None
+    }
+}
+
+/// `file.f_mode` bits used to distinguish reads from writes.
+pub mod fmode {
+    pub const WRITE: u32 = 0x2;
+}
+
+/// `ExecEvent.flags` bits.
+pub mod exec_flags {
+    /// Set by the kernel when `child_pidns != host_pidns && parent_pidns !=
+    /// child_pidns` (G6: container exec from outside the container).
+    pub const FROM_OUTSIDE: u32 = 1 << 0;
+}
+
+/// Policy action stored in `WatchRule.action` and packed into the enforcement
+/// maps (DESIGN §5.3).
+pub mod rule_action {
+    pub const OBSERVE: u32 = 0;
+    pub const BLOCK: u32 = 1;
+    pub const KILL: u32 = 2;
+}
+
+/// Index of an enforcement class in `LSM_ENFORCE`.
+pub mod lsm_class {
+    pub const PTRACE: u32 = 0;
+    pub const BPF: u32 = 1;
+    pub const MOUNT: u32 = 2;
+}
+
+/// Pack a `(rule_action, Scope)` pair into an `ENFORCE`/`LSM_ENFORCE` value:
+/// bits 0-1 action, bits 2-3 scope.
+#[must_use]
+pub const fn pack_enforcement(action: u32, scope: u8) -> u32 {
+    (action & 0x3) | (((scope as u32) & 0x3) << 2)
+}
+
+/// Inverse of [`pack_enforcement`].
+#[must_use]
+pub const fn unpack_enforcement(value: u32) -> (u32, u8) {
+    (value & 0x3, ((value >> 2) & 0x3) as u8)
+}
+
+/// Whether a rule with `scope` applies to a task in `mnt_ns`.
+#[must_use]
+pub const fn scope_matches(scope: u8, mnt_ns: u32, host_mnt_ns: u32) -> bool {
+    if scope == crate::Scope::Containers as u8 {
+        host_mnt_ns != 0 && mnt_ns != 0 && mnt_ns != host_mnt_ns
+    } else if scope == crate::Scope::Host as u8 {
+        host_mnt_ns != 0 && mnt_ns == host_mnt_ns
+    } else {
+        true
+    }
+}
+
+/// `task_struct.flags` bit for kernel threads (`include/linux/sched.h`).
+pub const PF_KTHREAD: u32 = 0x0020_0000;
+
+/// `SIGKILL`, used by the `kill` rule action.
+pub const SIGKILL: u32 = 9;
+
+/// Mandatory enforcement safety rails (DESIGN §5.3): enforce only in
+/// `mode: enforce`, never while break-glass is set, for the agent itself,
+/// host pid 1, or a kernel thread.
+#[must_use]
+pub const fn may_enforce(
+    mode: u8,
+    break_glass: u8,
+    agent_tgid: u32,
+    tgid: u32,
+    task_flags: u32,
+) -> bool {
+    mode == crate::Mode::Enforce as u8
+        && break_glass == 0
+        && !is_agent(agent_tgid, tgid)
+        && tgid != 1
+        && task_flags & PF_KTHREAD == 0
+}
+
+/// Bounded user-string capture for selected syscalls: each entry is
+/// `(slot, argument index)`. Slots index `SyscallEvent.strs`.
+pub mod syscall_strings {
+    /// Slot/argument pair.
+    pub type Slot = (u8, u8);
+
+    const NONE: &[Slot] = &[];
+    const MOUNT: &[Slot] = &[(0, 0), (1, 1), (2, 2)];
+    const UMOUNT2: &[Slot] = &[(0, 0)];
+    const OPENAT: &[Slot] = &[(0, 1)];
+    const UNLINKAT: &[Slot] = &[(0, 1)];
+    const RENAMEAT2: &[Slot] = &[(0, 1), (1, 3)];
+    const RENAME: &[Slot] = &[(0, 0), (1, 1)];
+    const UNLINK: &[Slot] = &[(0, 0)];
+    const EXECVE: &[Slot] = &[(0, 0)];
+
+    /// Capture plan for `(arch, nr)`. `arch` is an [`crate::arch_kind`] value.
+    #[must_use]
+    pub const fn plan(arch: u8, nr: u32) -> &'static [Slot] {
+        match arch {
+            crate::arch_kind::X86_64 => match nr {
+                165 => MOUNT,
+                166 => UMOUNT2,
+                257 => OPENAT,
+                263 => UNLINKAT,
+                316 => RENAMEAT2,
+                82 => RENAME,
+                87 => UNLINK,
+                59 => EXECVE,
+                _ => NONE,
+            },
+            crate::arch_kind::AARCH64 => match nr {
+                40 => MOUNT,
+                39 => UMOUNT2,
+                56 => OPENAT,
+                35 => UNLINKAT,
+                276 => RENAMEAT2,
+                221 => EXECVE,
+                _ => NONE,
+            },
+            _ => NONE,
+        }
+    }
+}
+
+/// `EventHeader.source`: which attach method produced the record (DESIGN §14.3).
+pub mod event_source {
+    pub const LSM: u8 = 1;
+    pub const FENTRY: u8 = 2;
+    pub const KPROBE: u8 = 3;
+    pub const TRACEPOINT: u8 = 4;
+    pub const RAW_TP: u8 = 5;
+    pub const UPROBE: u8 = 6;
+}
+
+/// `SshAuthEvent.func` values: which libpam function returned.
+pub mod ssh_func {
+    pub const AUTHENTICATE: u32 = 1;
+    pub const ACCT_MGMT: u32 = 2;
+}
+
+/// `EventHeader.flags` bits.
+pub mod header_flags {
+    /// Enforcement was disabled by break-glass (SIGUSR1) when this record was
+    /// emitted, so a `block` rule was observed instead of denied.
+    pub const BREAK_GLASS: u32 = 1;
+}
+
+/// Stable JSON name for an [`event_source`] value.
+#[must_use]
+pub const fn source_name(source: u8) -> Option<&'static str> {
+    match source {
+        event_source::LSM => Some("lsm"),
+        event_source::FENTRY => Some("fentry"),
+        event_source::KPROBE => Some("kprobe"),
+        event_source::TRACEPOINT => Some("tracepoint"),
+        event_source::RAW_TP => Some("raw_tp"),
+        event_source::UPROBE => Some("uprobe"),
+        _ => None,
+    }
+}
+
+/// `Config.transport`: how `emit()` delivers records.
+pub mod transport {
+    pub const RINGBUF: u8 = 0;
+    pub const PERF_EVENT_ARRAY: u8 = 1;
+}
+
+pub const EPERM: i32 = 1;
+
+/// Architecture selector stored in `Config.arch`.
+pub mod arch_kind {
+    pub const X86_64: u8 = 0;
+    pub const AARCH64: u8 = 1;
+}
+
+/// Whether `tgid` is the agent's own thread group. `0` means "not configured"
+/// and matches nothing, so a missing CONFIG can never mute every event.
+#[must_use]
+pub const fn is_agent(agent_tgid: u32, tgid: u32) -> bool {
+    agent_tgid != 0 && agent_tgid == tgid
+}
+
+// ---------------------------------------------------------------------------
+// Enums (fixed-width, usable on both sides)
+// ---------------------------------------------------------------------------
+
+/// Event payload discriminator carried in `EventHeader.kind`.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Syscall = 1,
+    File = 2,
+    Exec = 3,
+    ContainerExec = 4,
+    SshAuth = 5,
+    SshSession = 6,
+    Agent = 7,
+    /// `sched_process_fork`: process/thread creation, used for session tracking.
+    Fork = 8,
+    /// `sched_process_exit`: process/thread exit, used for cache eviction.
+    Exit = 9,
+}
+
+impl EventKind {
+    /// Decode the `EventHeader.kind` discriminator. Unknown values are rejected
+    /// rather than silently mapped to a real event kind.
+    #[must_use]
+    pub const fn from_u16(value: u16) -> Option<Self> {
+        match value {
+            1 => Some(Self::Syscall),
+            2 => Some(Self::File),
+            3 => Some(Self::Exec),
+            4 => Some(Self::ContainerExec),
+            5 => Some(Self::SshAuth),
+            6 => Some(Self::SshSession),
+            7 => Some(Self::Agent),
+            8 => Some(Self::Fork),
+            9 => Some(Self::Exit),
+            _ => None,
+        }
+    }
+}
+
+/// Verdict attached to a single event (`EventHeader.action`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Observed = 0,
+    Blocked = 1,
+}
+
+/// Enforcement mode stored in `Config.mode`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Audit = 0,
+    Enforce = 1,
+}
+
+/// Scope stored in `Config.scope`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All = 0,
+    Containers = 1,
+    Host = 2,
+}
+
+// ---------------------------------------------------------------------------
+// Event header and event payloads
+// ---------------------------------------------------------------------------
+
+/// Shared header on every event written to `EVENTS`.
+///
+/// Field order keeps the struct padding-free: the two `u64` fields are aligned
+/// with an explicit `u32` pad after the compact tail of small fields.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct EventHeader {
+    pub kind: u16,
+    pub action: u8,
+    /// `event_source` value: the attach method that produced this record.
+    pub source: u8,
+    /// `header_flags` bits describing the kernel state at emission time.
+    pub flags: u32,
+    pub ts_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub _pad1: u32,
+    pub cgroup_id: u64,
+    pub mnt_ns: u32,
+    pub pid_ns: u32,
+    pub comm: [u8; consts::COMM_LEN],
+}
+
+/// G1: raw syscall observation. `strs` carries bounded user strings for the
+/// syscalls in [`syscall_strings`] (`mount` source/target/fstype, pathnames);
+/// unrelated slots stay zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SyscallEvent {
+    pub hdr: EventHeader,
+    pub nr: u32,
+    pub _pad: u32,
+    pub args: [u64; 6],
+    pub strs: [[u8; consts::SYSCALL_STR_BYTES]; consts::SYSCALL_STR_SLOTS],
+}
+
+/// G6: `sched_process_exec` payload. `flags` carries `exec_flags::FROM_OUTSIDE`;
+/// `vpid` is the pid inside the (possibly container) pid namespace.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExecEvent {
+    pub hdr: EventHeader,
+    pub flags: u32,
+    pub vpid: u32,
+    pub parent_comm: [u8; consts::COMM_LEN],
+    pub filename: [u8; consts::FILENAME_BYTES],
+}
+
+/// G3/G4: file operation observation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FileEvent {
+    pub hdr: EventHeader,
+    pub op: u32,
+    /// `WATCH_INODES` rule id that matched (0 if unknown).
+    pub rule_id: u32,
+    pub dev: u64,
+    pub ino: u64,
+    pub path: [u8; consts::PATH_BYTES],
+}
+
+/// G5: PAM authentication result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SshAuthEvent {
+    pub hdr: EventHeader,
+    pub func: u32,
+    pub retval: i32,
+}
+
+/// G5: sshd-launched session start (placeholder until M6 fills it in).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SshSessionEvent {
+    pub hdr: EventHeader,
+}
+
+/// `sched_process_fork`: `hdr` describes the parent task, `child_pid` the new
+/// task (pid, which for `clone(CLONE_THREAD)` is a tid).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ForkEvent {
+    pub hdr: EventHeader,
+    pub child_pid: u32,
+    pub _pad: u32,
+    pub child_comm: [u8; consts::COMM_LEN],
+}
+
+/// `sched_process_exit`: only the task identity in the header is needed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExitEvent {
+    pub hdr: EventHeader,
+}
+
+/// Read a `#[repr(C)]` shared struct from the start of `bytes`.
+///
+/// Ring buffer records are byte-aligned only, so the read is unaligned. The
+/// length check makes this safe for any `T: Copy`; shared structs are plain
+/// integer/array aggregates, so every bit pattern is valid.
+#[inline]
+#[must_use]
+pub fn read_struct<T: Copy>(bytes: &[u8]) -> Option<T> {
+    if bytes.len() < size_of::<T>() {
+        return None;
+    }
+    // SAFETY: the length is checked above and `read_unaligned` does not require
+    // alignment. The caller only uses this for `Copy` POD types.
+    Some(unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
+}
+
+/// View a shared struct as bytes (native endian, matching the kernel).
+#[inline]
+#[must_use]
+pub fn as_bytes<T: Copy>(value: &T) -> &[u8] {
+    // SAFETY: the slice covers exactly the initialized `Copy` value.
+    unsafe { core::slice::from_raw_parts(core::ptr::from_ref(value).cast::<u8>(), size_of::<T>()) }
+}
+
+// ---------------------------------------------------------------------------
+// Map key/value structs
+// ---------------------------------------------------------------------------
+
+/// `CONFIG: Array[1]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Config {
+    pub host_mnt_ns: u32,
+    pub host_pid_ns: u32,
+    pub agent_tgid: u32,
+    pub mode: u8,
+    pub scope: u8,
+    pub break_glass: u8,
+    pub capture_exit: u8,
+    /// Emit aya-log records from the kernel programs (`--ebpf-debug`).
+    pub debug: u8,
+    /// `transport` value: ring buffer (`0`) or PerfEventArray (`1`).
+    pub transport: u8,
+    /// The `path_chmod` hook is attached, so `inode_setattr` must not also
+    /// report a mode change (one `chmod` produces exactly one event).
+    pub dedupe_chmod: u8,
+    /// `CGROUP_SCOPE` filtering is active (the map has entries).
+    pub cgroup_scope: u8,
+    /// `arch_kind` of the target node; selects the `pt_regs` syscall-argument
+    /// layout for raw tracepoints (the BPF target cannot know its host arch).
+    pub arch: u8,
+    /// Index of the `dentry` argument of the BPF LSM hook
+    /// `bpf_lsm_inode_setattr` (0 unless the hook signature gained a leading
+    /// `struct mnt_idmap *`).
+    pub setattr_lsm_base: u8,
+    /// Index of the `dentry` argument of `security_inode_setattr`, the target
+    /// of the fentry/kprobe variants (1 when it takes `struct mnt_idmap *`).
+    pub setattr_probe_base: u8,
+    /// `containerExec.action` (`rule_action` value).
+    pub container_exec_action: u8,
+    /// How syscall `block` rules are enforced: 0 none, 1 LSM, 2 kprobe
+    /// override. Written by the loader after the programs are attached.
+    pub syscall_enforce_method: u8,
+    /// Byte offset of `struct pt_regs.syscallno` (aarch64 kprobe context).
+    /// `0` when unresolved; the kernel helper then uses the ABI constant.
+    pub syscall_nr_offset: u32,
+    /// Byte offsets resolved from `/sys/kernel/btf/vmlinux`.
+    pub offsets: KernelOffsets,
+}
+
+/// Byte offsets of the kernel fields the programs dereference, resolved from
+/// BTF at startup. A zero offset means "not available"; user space then falls
+/// back to `/proc` for the affected attribution.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelOffsets {
+    // task_struct
+    pub task_tgid: u32,
+    pub task_pid: u32,
+    pub task_real_parent: u32,
+    pub task_nsproxy: u32,
+    pub task_thread_pid: u32,
+    pub task_mm: u32,
+    pub task_comm: u32,
+    pub task_flags: u32,
+    // nsproxy
+    pub nsproxy_mnt_ns: u32,
+    pub nsproxy_pid_ns_for_children: u32,
+    // mnt_namespace.ns(.inum) resolved to one absolute offset
+    pub mnt_namespace_ns_inum: u32,
+    // pid / upid / pid_namespace
+    pub pid_level: u32,
+    pub pid_numbers: u32,
+    pub upid_ns: u32,
+    pub upid_nr: u32,
+    pub upid_size: u32,
+    pub pid_namespace_ns_inum: u32,
+    pub ns_common_inum: u32,
+    // mm_struct
+    pub mm_struct_exe_file: u32,
+    // file / inode / super_block
+    pub file_f_inode: u32,
+    pub file_f_path: u32,
+    pub file_f_mode: u32,
+    pub inode_i_ino: u32,
+    pub inode_i_sb: u32,
+    pub super_block_s_dev: u32,
+    // dentry / path / qstr
+    pub dentry_d_inode: u32,
+    pub dentry_d_parent: u32,
+    pub dentry_d_name: u32,
+    pub qstr_len: u32,
+    pub qstr_name: u32,
+    pub path_dentry: u32,
+    // struct iattr
+    pub iattr_ia_valid: u32,
+}
+
+impl KernelOffsets {
+    /// Sentinel stored for a field that could not be resolved from BTF.
+    pub const MISSING: u32 = u32::MAX;
+
+    /// All offsets unresolved (the `/proc` fallback path).
+    #[must_use]
+    pub const fn unresolved() -> Self {
+        Self {
+            task_tgid: Self::MISSING,
+            task_pid: Self::MISSING,
+            task_real_parent: Self::MISSING,
+            task_nsproxy: Self::MISSING,
+            task_thread_pid: Self::MISSING,
+            task_mm: Self::MISSING,
+            task_comm: Self::MISSING,
+            task_flags: Self::MISSING,
+            nsproxy_mnt_ns: Self::MISSING,
+            nsproxy_pid_ns_for_children: Self::MISSING,
+            mnt_namespace_ns_inum: Self::MISSING,
+            pid_level: Self::MISSING,
+            pid_numbers: Self::MISSING,
+            upid_ns: Self::MISSING,
+            upid_nr: Self::MISSING,
+            upid_size: Self::MISSING,
+            pid_namespace_ns_inum: Self::MISSING,
+            ns_common_inum: Self::MISSING,
+            mm_struct_exe_file: Self::MISSING,
+            file_f_inode: Self::MISSING,
+            file_f_path: Self::MISSING,
+            file_f_mode: Self::MISSING,
+            inode_i_ino: Self::MISSING,
+            inode_i_sb: Self::MISSING,
+            super_block_s_dev: Self::MISSING,
+            dentry_d_inode: Self::MISSING,
+            dentry_d_parent: Self::MISSING,
+            dentry_d_name: Self::MISSING,
+            qstr_len: Self::MISSING,
+            qstr_name: Self::MISSING,
+            path_dentry: Self::MISSING,
+            iattr_ia_valid: Self::MISSING,
+        }
+    }
+
+    /// Whether `value` was resolved.
+    #[must_use]
+    pub const fn is_present(value: u32) -> bool {
+        value != Self::MISSING
+    }
+}
+
+impl Default for KernelOffsets {
+    fn default() -> Self {
+        Self::unresolved()
+    }
+}
+
+/// Tracepoint record offsets for the hooks the programs read. Written by user
+/// space from the tracefs `format` files; zero means "field not present".
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TpOffsets {
+    /// `sched_process_exec`: `__data_loc char filename[]`.
+    pub exec_filename_loc: u32,
+    /// `sched_process_fork`: static `char parent_comm[16]` (0 for data_loc).
+    pub fork_parent_comm: u32,
+    pub fork_parent_pid: u32,
+    /// `sched_process_fork`: static `char child_comm[16]` (0 for data_loc).
+    pub fork_child_comm: u32,
+    /// `sched_process_fork`: `__data_loc char child_comm[]` (newer kernels).
+    pub fork_child_comm_loc: u32,
+    pub fork_child_pid: u32,
+    /// `raw_syscalls/sys_enter`: `long id`.
+    pub sys_enter_id: u32,
+    /// `raw_syscalls/sys_enter`: `unsigned long args[6]`.
+    pub sys_enter_args: u32,
+}
+
+/// `FileEvent.rule_id` high bit: the low bits are an index into
+/// `CONTAINER_PATH_RULES` rather than a `WATCH_INODES` rule id.
+pub const CONTAINER_RULE_ID_BASE: u32 = 0x8000_0000;
+
+/// Per-CPU scratch used by the container path walk (a 256-byte path cannot
+/// live on the 512-byte BPF stack next to the dentry component arrays).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PathScratch {
+    pub bytes: [u8; consts::SCRATCH_PATH_BYTES],
+    /// Prefix hash of `bytes[..len]` for `len` in `0..=PREFIX_BYTES`.
+    pub hash1: [u64; consts::HASH_SLOTS],
+    pub hash2: [u64; consts::HASH_SLOTS],
+    /// Padding so the verifier can prove `hash2[PREFIX_BYTES]` is in bounds.
+    pub _pad: [u8; 16],
+}
+
+/// `WATCH_INODES` / `EXE_ALLOW` key.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InodeKey {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// `WATCH_INODES` value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchRule {
+    pub rule_id: u32,
+    pub flags: u32,
+    /// `rule_action` value; `BLOCK`/`KILL` make the LSM hooks deny a match.
+    pub action: u32,
+}
+
+/// Prefix hash parameters shared by the compiler and the kernel matcher.
+/// Two independent 64-bit FNV-1a streams make an accidental prefix collision
+/// (which could block the wrong path) effectively impossible, and let the
+/// kernel compare a rule in O(1) instead of a byte loop the verifier must
+/// explore once per (rule, length) pair.
+pub const FNV_PRIME: u64 = 1_099_511_628_211;
+pub const FNV_OFFSET1: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV_OFFSET2: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// FNV-1a of `bytes` (first prefix stream).
+#[must_use]
+pub fn prefix_hash1(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET1;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash = (hash ^ u64::from(bytes[i])).wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// Second, independent FNV-1a stream (byte rotated before mixing).
+#[must_use]
+pub fn prefix_hash2(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET2;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash = (hash ^ u64::from(bytes[i]).rotate_left(1)).wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// `CONTAINER_PATH_RULES` value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PathRule {
+    pub prefix: [u8; consts::PREFIX_BYTES],
+    pub ops_mask: u32,
+    pub len: u16,
+    pub action: u8,
+    pub _pad: u8,
+    /// `prefix_hash1(&prefix[..len])`.
+    pub hash1: u64,
+    /// `prefix_hash2(&prefix[..len])`.
+    pub hash2: u64,
+}
+
+/// `RATE: LruHashMap<tgid, TokenBucket>` value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TokenBucket {
+    pub tokens: u64,
+    pub last_ts_ns: u64,
+    pub rate_per_sec: u64,
+    pub burst: u64,
+}
+
+// ---------------------------------------------------------------------------
+// `aya::Pod` (user space only; aya is Linux-only)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for EventHeader {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for EventKind {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Action {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Mode {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Scope {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for SyscallEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ExecEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for FileEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for SshAuthEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for SshSessionEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ForkEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ExitEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Config {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for KernelOffsets {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for TpOffsets {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for InodeKey {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for WatchRule {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PathRule {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PathScratch {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for TokenBucket {}
+
+// ---------------------------------------------------------------------------
+// Layout asserts: every shared struct must stay stable on both sides.
+// ---------------------------------------------------------------------------
+
+const _: () = {
+    assert!(size_of::<EventHeader>() == 72);
+    assert!(size_of::<SyscallEvent>() == 512);
+    assert!(size_of::<ExecEvent>() == 352);
+    assert!(size_of::<FileEvent>() == 352);
+    assert!(size_of::<SshAuthEvent>() == 80);
+    assert!(size_of::<SshSessionEvent>() == 72);
+    assert!(size_of::<ForkEvent>() == 96);
+    assert!(size_of::<ExitEvent>() == 72);
+    assert!(size_of::<Config>() == 160);
+    assert!(size_of::<KernelOffsets>() == 128);
+    assert!(size_of::<TpOffsets>() == 32);
+    assert!(size_of::<InodeKey>() == 16);
+    assert!(size_of::<WatchRule>() == 12);
+    assert!(size_of::<PathRule>() == 152);
+    assert!(size_of::<PathScratch>() == 4624);
+    assert!(size_of::<TokenBucket>() == 32);
+    assert!(size_of::<EventKind>() == 2);
+    assert!(size_of::<Action>() == 1);
+    assert!(size_of::<Mode>() == 1);
+    assert!(size_of::<Scope>() == 1);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_names_round_trip() {
+        assert_eq!(source_name(event_source::LSM), Some("lsm"));
+        assert_eq!(source_name(event_source::FENTRY), Some("fentry"));
+        assert_eq!(source_name(event_source::KPROBE), Some("kprobe"));
+        assert_eq!(source_name(event_source::TRACEPOINT), Some("tracepoint"));
+        assert_eq!(source_name(0), None);
+        assert_eq!(source_name(0xff), None);
+    }
+
+    #[test]
+    fn config_layout_is_stable() {
+        assert_eq!(size_of::<Config>(), 160);
+        assert_eq!(size_of::<EventHeader>(), 72);
+    }
+
+    #[test]
+    fn enforcement_packing_round_trips() {
+        for action in [rule_action::OBSERVE, rule_action::BLOCK, rule_action::KILL] {
+            for scope in [0u8, 1, 2] {
+                let packed = pack_enforcement(action, scope);
+                assert_eq!(unpack_enforcement(packed), (action, scope));
+            }
+        }
+        assert_eq!(pack_enforcement(rule_action::BLOCK, 0), 1);
+        assert_eq!(pack_enforcement(rule_action::BLOCK, 1), 0b0101);
+    }
+
+    #[test]
+    fn prefix_hashes_are_stable_and_distinct() {
+        assert_eq!(prefix_hash1(b"/usr/bin"), prefix_hash1(b"/usr/bin"));
+        assert_ne!(prefix_hash1(b"/usr/bin"), prefix_hash1(b"/usr/bins"));
+        assert_ne!(prefix_hash1(b"/usr/bin"), prefix_hash2(b"/usr/bin"));
+        assert_eq!(prefix_hash1(b""), FNV_OFFSET1);
+        assert_eq!(prefix_hash2(b""), FNV_OFFSET2);
+    }
+
+    #[test]
+    fn scope_matching_uses_mount_namespaces() {
+        assert!(scope_matches(0, 0, 0));
+        assert!(scope_matches(1, 7, 3));
+        assert!(!scope_matches(1, 3, 3));
+        assert!(!scope_matches(1, 3, 0));
+        assert!(scope_matches(2, 3, 3));
+        assert!(!scope_matches(2, 7, 3));
+    }
+
+    #[test]
+    fn safety_rails_never_block_pid1_agent_or_kthreads() {
+        let enforce = Mode::Enforce as u8;
+        assert!(may_enforce(enforce, 0, 1000, 2000, 0));
+        assert!(!may_enforce(Mode::Audit as u8, 0, 1000, 2000, 0));
+        assert!(!may_enforce(enforce, 1, 1000, 2000, 0), "break glass");
+        assert!(!may_enforce(enforce, 0, 1000, 1000, 0), "agent tgid");
+        assert!(!may_enforce(enforce, 0, 1000, 1, 0), "host pid 1");
+        assert!(!may_enforce(enforce, 0, 1000, 2000, PF_KTHREAD));
+    }
+
+    #[test]
+    fn syscall_string_plans_cover_mount_and_pathnames() {
+        use arch_kind::{AARCH64, X86_64};
+        assert_eq!(
+            syscall_strings::plan(X86_64, 165),
+            &[(0, 0), (1, 1), (2, 2)]
+        );
+        assert_eq!(
+            syscall_strings::plan(AARCH64, 40),
+            &[(0, 0), (1, 1), (2, 2)]
+        );
+        assert_eq!(syscall_strings::plan(AARCH64, 39), &[(0, 0)]);
+        assert_eq!(syscall_strings::plan(X86_64, 257), &[(0, 1)]);
+        assert_eq!(syscall_strings::plan(X86_64, 316), &[(0, 1), (1, 3)]);
+        assert!(syscall_strings::plan(X86_64, 0).is_empty());
+        assert!(syscall_strings::plan(0xff, 165).is_empty());
+    }
+
+    #[test]
+    fn agent_identity_is_tgid_only() {
+        assert!(is_agent(1000, 1000));
+        assert!(!is_agent(1000, 1001));
+        assert!(!is_agent(0, 0), "an unset agent tgid matches nothing");
+        assert!(!is_agent(1000, 0));
+    }
+}

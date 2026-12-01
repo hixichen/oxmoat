@@ -1,0 +1,1359 @@
+//! Load the embedded eBPF object, populate maps, attach the programs in the
+//! plan, and pump events from the selected transport.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use aya::maps::perf::{PerfEvent, PerfEventArray, PerfEventArrayBuffer};
+use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
+use aya::programs::{FEntry, KProbe, Lsm, RawTracePoint, TracePoint};
+use aya::util::online_cpus;
+use aya::{Btf, Ebpf, EbpfLoader};
+use oxmoat_common::{
+    arch_kind, consts, lsm_class, rule_action, stats, Config, KernelOffsets, PathRule, TpOffsets,
+};
+use oxmoat_core::btf;
+use oxmoat_core::caps::{self, AttachPlan, Capabilities, Enforcement, Method, Transport};
+use oxmoat_core::policy::{CompiledPolicy, RuleAction};
+use oxmoat_core::syscalls::Arch;
+use oxmoat_core::tracepoint::{self, Format};
+
+use crate::events::{Handler, KernelStats};
+use crate::fswatch::FileWatch;
+use crate::logging::EbpfLogSink;
+
+struct ProgramSpec {
+    name: &'static str,
+    category: &'static str,
+    event: &'static str,
+}
+
+/// Process lifecycle tracepoints; `on_fork`/`on_exit` are always useful for
+/// session tracking, `on_exec` is only attached when it is the planned method.
+const TRACEPOINTS: &[ProgramSpec] = &[
+    ProgramSpec {
+        name: "on_exec",
+        category: "sched",
+        event: "sched_process_exec",
+    },
+    ProgramSpec {
+        name: "on_fork",
+        category: "sched",
+        event: "sched_process_fork",
+    },
+    ProgramSpec {
+        name: "on_exit",
+        category: "sched",
+        event: "sched_process_exit",
+    },
+];
+
+/// One file hook and its three program variants (DESIGN §14.3).
+struct FileHook {
+    hook: &'static str,
+    lsm: &'static str,
+    fentry: &'static str,
+    kprobe: &'static str,
+    /// Variants for kernels whose `inode_setattr` signature gained a leading
+    /// `struct mnt_idmap *`; empty for every other hook.
+    lsm_idmap: &'static str,
+    fentry_idmap: &'static str,
+    kprobe_idmap: &'static str,
+}
+
+const FILE_HOOKS: &[FileHook] = &[
+    FileHook {
+        hook: "file_open",
+        lsm: "file_open_lsm",
+        fentry: "file_open_fentry",
+        kprobe: "file_open_kprobe",
+        lsm_idmap: "",
+        fentry_idmap: "",
+        kprobe_idmap: "",
+    },
+    FileHook {
+        hook: "inode_unlink",
+        lsm: "inode_unlink_lsm",
+        fentry: "inode_unlink_fentry",
+        kprobe: "inode_unlink_kprobe",
+        lsm_idmap: "",
+        fentry_idmap: "",
+        kprobe_idmap: "",
+    },
+    FileHook {
+        hook: "inode_rename",
+        lsm: "inode_rename_lsm",
+        fentry: "inode_rename_fentry",
+        kprobe: "inode_rename_kprobe",
+        lsm_idmap: "",
+        fentry_idmap: "",
+        kprobe_idmap: "",
+    },
+    FileHook {
+        hook: "path_chmod",
+        lsm: "path_chmod_lsm",
+        fentry: "path_chmod_fentry",
+        kprobe: "path_chmod_kprobe",
+        lsm_idmap: "",
+        fentry_idmap: "",
+        kprobe_idmap: "",
+    },
+    FileHook {
+        hook: "inode_setattr",
+        lsm: "inode_setattr_lsm",
+        fentry: "inode_setattr_fentry",
+        kprobe: "inode_setattr_kprobe",
+        lsm_idmap: "inode_setattr_lsm_idmap",
+        fentry_idmap: "inode_setattr_fentry_idmap",
+        kprobe_idmap: "inode_setattr_kprobe_idmap",
+    },
+    FileHook {
+        hook: "inode_create",
+        lsm: "inode_create_lsm",
+        fentry: "inode_create_fentry",
+        kprobe: "inode_create_kprobe",
+        lsm_idmap: "",
+        fentry_idmap: "",
+        kprobe_idmap: "",
+    },
+];
+
+/// `bprm_check_security` exec variants.
+const EXEC_BPRM_FUNCTION: &str = "security_bprm_check";
+const EXEC_BPRM_PROGRAMS: &[(Method, &str)] = &[
+    (Method::Lsm, "bprm_check_lsm"),
+    (Method::Fentry, "bprm_check_fentry"),
+    (Method::Kprobe, "bprm_check_kprobe"),
+];
+
+#[tracing::instrument(
+    skip_all,
+    fields(mode = %compiled.mode, scope = %compiled.scope, ebpf_debug)
+)]
+pub fn run(
+    mut compiled: CompiledPolicy,
+    ebpf_debug: bool,
+    attach_override: Option<&str>,
+    cli_require_enforcement: bool,
+) -> Result<()> {
+    let capabilities = crate::probe::capabilities();
+    for line in capabilities.lines() {
+        tracing::info!(
+            capability = %line.name,
+            supported = line.supported,
+            detail = %line.detail,
+            "kernel capability"
+        );
+    }
+
+    let mut plan = caps::plan(&capabilities, &compiled);
+    if let Some(spec) = attach_override {
+        let overrides = caps::parse_attach_override(spec).map_err(|err| anyhow!(err))?;
+        caps::apply_override(&mut plan, &overrides, &capabilities, &compiled)
+            .map_err(|err| anyhow!(err))?;
+    }
+    let require_enforcement = cli_require_enforcement || compiled.require_enforcement;
+    if require_enforcement && !plan.downgraded_rules.is_empty() {
+        bail!(
+            "enforcement required, but these rules cannot be enforced with the available attach methods: {}",
+            plan.downgraded_rules.join(", ")
+        );
+    }
+    for rule in &plan.downgraded_rules {
+        tracing::warn!(
+            rule = %rule,
+            "rule downgraded to observe; its events carry would_block=true (DESIGN §14.2)"
+        );
+    }
+    compiled.downgraded_rules = plan.downgraded_rules.clone();
+    tracing::info!(
+        plan = %caps::summary(&plan),
+        exec = plan.exec.method.as_str(),
+        files = plan.files.method.as_str(),
+        syscalls = plan.syscalls.method.as_str(),
+        transport = ?plan.transport,
+        "attach plan"
+    );
+
+    let mut ebpf = load_ebpf(&plan)?;
+
+    let mut config = build_config(&compiled, ebpf_debug, &plan);
+    // Keep the map handles alive until the programs are loaded: map
+    // relocations store the map file descriptors in the program instructions,
+    // so closing a map before `program.load()` makes the verifier see a bad fd.
+    let mut config_map = write_config(&mut ebpf, &config)?;
+    let _filter_map = write_syscall_filter(&mut ebpf, &compiled)?;
+    let tp_map = match write_tp_offsets(&mut ebpf) {
+        Ok((offsets, map)) => {
+            tracing::info!(
+                exec_filename_loc = offsets.exec_filename_loc,
+                fork_child_pid = offsets.fork_child_pid,
+                fork_child_comm_loc = offsets.fork_child_comm_loc,
+                "tracepoint offsets resolved"
+            );
+            Some(map)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "tracepoint format files unavailable; tracepoint programs will not be attached"
+            );
+            None
+        }
+    };
+    let tracepoints_ready = tp_map.is_some();
+
+    // ENFORCE / LSM_ENFORCE map handles must stay alive until the programs
+    // that reference them are loaded (map fd relocations).
+    let mut enforcement_maps = write_enforcement(&mut ebpf, &compiled)?;
+    let mut container_paths = write_container_paths(&mut ebpf, &compiled)?;
+
+    let mut file_watch = FileWatch::new(&mut ebpf, &compiled)?;
+    tracing::info!(
+        watched = file_watch.watched_inodes(),
+        "initial inode watch set"
+    );
+
+    let attached = attach_planned(
+        &mut ebpf,
+        &plan,
+        &config,
+        tracepoints_ready,
+        &capabilities,
+        &compiled,
+        &mut enforcement_maps,
+    );
+    if attached.path_chmod {
+        // Exactly one `chmod` event: `inode_setattr` now skips mode-only
+        // changes and leaves them to `path_chmod`.
+        config.dedupe_chmod = 1;
+    }
+    if !compiled.syscall_enforcement.is_empty()
+        && attached.syscall_enforce_method != config.syscall_enforce_method
+    {
+        tracing::warn!(
+            planned = config.syscall_enforce_method,
+            actual = attached.syscall_enforce_method,
+            "syscall enforcement method changed after attach"
+        );
+        config.syscall_enforce_method = attached.syscall_enforce_method;
+        if config.syscall_enforce_method == 0 {
+            compile_downgrade(&mut compiled, "syscall enforcement hooks failed to attach");
+        }
+    }
+    if !attached.syscall_downgraded.is_empty() {
+        append_downgraded(&mut compiled, &attached.syscall_downgraded);
+    }
+    if !attached.file_downgraded.is_empty() {
+        for rule in &attached.file_downgraded {
+            tracing::warn!(
+                rule = %rule,
+                "file enforcement hook failed to attach; rule downgraded to observe"
+            );
+        }
+        if require_enforcement {
+            bail!(
+                "enforcement required, but these file rules lost their enforcement hook: {}",
+                attached.file_downgraded.join(", ")
+            );
+        }
+        file_watch.downgrade_rules(&attached.file_downgraded)?;
+        append_downgraded(&mut compiled, &attached.file_downgraded);
+    }
+    if !attached.container_downgraded.is_empty() {
+        for rule in &attached.container_downgraded {
+            tracing::warn!(
+                rule = %rule,
+                "file enforcement hook failed to attach; container path rule downgraded to observe"
+            );
+        }
+        if require_enforcement {
+            bail!(
+                "enforcement required, but these container path rules lost their enforcement hook: {}",
+                attached.container_downgraded.join(", ")
+            );
+        }
+        downgrade_container_entries(
+            &mut container_paths,
+            &compiled,
+            &attached.container_downgraded,
+        )?;
+        append_downgraded(&mut compiled, &attached.container_downgraded);
+    }
+    if attached.path_chmod || attached.syscall_enforce_method != plan_method(&plan) {
+        config_map.set(0, &config, 0).context("updating CONFIG")?;
+    }
+    tracing::info!(
+        tracepoints = attached.tracepoints,
+        exec = attached.exec,
+        files = attached.files,
+        syscalls = attached.syscalls,
+        path_chmod = attached.path_chmod,
+        syscall_enforcement = attached.syscall_enforce_method,
+        ssh_uprobes = attached.ssh,
+        "programs attached"
+    );
+
+    let logger = init_ebpf_logger(&mut ebpf);
+    let stats_map: PerCpuArray<MapData, u64> = ebpf
+        .take_map(consts::MAP_STATS)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_STATS))?
+        .try_into()
+        .context("opening STATS")?;
+    let stream = open_event_stream(&mut ebpf, &plan)?;
+    let mut handler = Handler::new(&compiled, config.host_pid_ns, config.host_mnt_ns)?;
+    handler.capabilities(&capabilities, &plan)?;
+    let compiled = Arc::new(compiled);
+
+    tracing::info!(
+        mode = %compiled.mode,
+        scope = %compiled.scope,
+        file_rules = compiled.file_rules.len(),
+        syscall_rules = compiled.syscall_rules.len(),
+        container_path_rules = compiled.container_path_rules.len(),
+        lsm_programs = attached.files,
+        exec_programs = attached.exec,
+        "oxmoat started"
+    );
+
+    let runtime = tokio::runtime::Runtime::new().context("creating the tokio runtime")?;
+    let result = runtime.block_on(async move {
+        let _ebpf = ebpf;
+        let mut config_map = config_map;
+        let break_glass_flag = Arc::new(AtomicBool::new(false));
+        let pump_break_glass = Arc::clone(&break_glass_flag);
+        let mut pump = tokio::task::spawn_blocking(move || {
+            run_pump(
+                stream,
+                handler,
+                file_watch,
+                stats_map,
+                logger,
+                compiled,
+                pump_break_glass,
+            )
+        });
+        let mut break_glass =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
+
+        loop {
+            tokio::select! {
+                result = &mut pump => {
+                    break match result {
+                        Ok(inner) => inner,
+                        Err(join) => Err(anyhow!("event pump stopped: {join}")),
+                    };
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    // Instant break-glass before the programs detach.
+                    config.break_glass = 1;
+                    let _ = config_map.set(0, &config, 0);
+                    tracing::info!("shutting down");
+                    break Ok(());
+                }
+                _ = async {
+                    match break_glass.as_mut() {
+                        Some(signal) => {
+                            signal.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    break_glass_flag.store(true, Ordering::SeqCst);
+                    config.break_glass = 1;
+                    if let Err(err) = config_map.set(0, &config, 0) {
+                        tracing::error!(
+                            error = %err,
+                            "failed to write CONFIG.break_glass"
+                        );
+                    }
+                }
+            }
+        }
+    });
+    // The pump thread never returns on its own; do not wait for it forever.
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    result
+}
+
+#[tracing::instrument(skip_all)]
+fn load_ebpf(plan: &AttachPlan) -> Result<Ebpf> {
+    let mut loader = EbpfLoader::new();
+    if plan.transport == Transport::PerfEventArray {
+        let cpus = online_cpus().map_err(|(_, err)| err)?;
+        let entries = cpus.iter().copied().max().unwrap_or(0) + 1;
+        loader.map_max_entries(consts::MAP_PERF_EVENTS, entries);
+    }
+    loader
+        .load(aya::include_bytes_aligned!(concat!(
+            env!("OUT_DIR"),
+            "/oxmoat-ebpf"
+        )))
+        .context("loading the embedded eBPF object")
+}
+
+enum EventStream {
+    Ring(RingBuf<MapData>),
+    Perf(Vec<PerfEventArrayBuffer>),
+}
+
+#[tracing::instrument(skip_all, fields(transport = ?plan.transport))]
+fn open_event_stream(ebpf: &mut Ebpf, plan: &AttachPlan) -> Result<EventStream> {
+    match plan.transport {
+        Transport::RingBuf => {
+            let events: RingBuf<MapData> = ebpf
+                .take_map(consts::MAP_EVENTS)
+                .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_EVENTS))?
+                .try_into()
+                .context("opening the EVENTS ring buffer")?;
+            Ok(EventStream::Ring(events))
+        }
+        Transport::PerfEventArray => {
+            let mut perf: PerfEventArray<MapData> = ebpf
+                .take_map(consts::MAP_PERF_EVENTS)
+                .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_PERF_EVENTS))?
+                .try_into()
+                .context("opening the PERF_EVENTS map")?;
+            let mut buffers = Vec::new();
+            for cpu in online_cpus().map_err(|(_, err)| err)? {
+                let buffer = PerfEventArrayBuffer::open(cpu, 2)
+                    .with_context(|| format!("opening the perf buffer for CPU {cpu}"))?;
+                perf.set(cpu, &buffer)
+                    .with_context(|| format!("registering the perf buffer for CPU {cpu}"))?;
+                buffers.push(buffer);
+            }
+            tracing::info!(buffers = buffers.len(), "PerfEventArray transport ready");
+            Ok(EventStream::Perf(buffers))
+        }
+    }
+}
+
+#[tracing::instrument(skip_all)]
+fn run_pump(
+    mut stream: EventStream,
+    mut handler: Handler,
+    mut watch: FileWatch,
+    stats_map: PerCpuArray<MapData, u64>,
+    mut logger: Option<aya_log::EbpfLogger<EbpfLogSink>>,
+    compiled: Arc<CompiledPolicy>,
+    break_glass: Arc<AtomicBool>,
+) -> Result<()> {
+    // First report after ~1s so short-lived test runs still see the counters;
+    // later reports keep the 10s cadence from DESIGN §11.
+    let mut last_stats = Instant::now()
+        .checked_sub(Duration::from_secs(9))
+        .unwrap_or_else(Instant::now);
+    let mut break_glass_announced = false;
+    loop {
+        // SIGUSR1 flips the flag; report exactly one WARN + agent event. The
+        // per-record `break_glass` marker comes from the kernel header flag.
+        if !break_glass_announced && break_glass.load(Ordering::SeqCst) {
+            handler.break_glass_engaged()?;
+            break_glass_announced = true;
+        }
+        if let Some(logger) = logger.as_mut() {
+            logger.flush();
+        }
+        let mut idle = true;
+        match &mut stream {
+            EventStream::Ring(events) => {
+                while let Some(item) = events.next() {
+                    idle = false;
+                    handler.handle(&item, &compiled, &mut watch)?;
+                    if handler.take_dirty() {
+                        watch.tick(true)?;
+                    }
+                    watch.tick(false)?;
+                }
+            }
+            EventStream::Perf(buffers) => {
+                let mut error = None;
+                for buffer in buffers.iter_mut() {
+                    buffer.for_each(|event| {
+                        if error.is_some() {
+                            return;
+                        }
+                        match event {
+                            PerfEvent::Sample { head, tail } => {
+                                let result = if tail.is_empty() {
+                                    handler.handle(head, &compiled, &mut watch)
+                                } else {
+                                    let mut record = Vec::with_capacity(head.len() + tail.len());
+                                    record.extend_from_slice(head);
+                                    record.extend_from_slice(tail);
+                                    handler.handle(&record, &compiled, &mut watch)
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        idle = false;
+                                        if handler.take_dirty() {
+                                            let _ = watch.tick(true);
+                                        }
+                                        watch.tick(false).ok();
+                                    }
+                                    Err(err) => error = Some(err),
+                                }
+                            }
+                            PerfEvent::Lost { count } => {
+                                tracing::warn!(count, "perf event buffer lost records");
+                            }
+                        }
+                    });
+                }
+                if let Some(err) = error {
+                    return Err(err);
+                }
+            }
+        }
+        if last_stats.elapsed() >= Duration::from_secs(10) {
+            handler.report_stats(read_stats(&stats_map))?;
+            last_stats = Instant::now();
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn read_stats(map: &PerCpuArray<MapData, u64>) -> KernelStats {
+    KernelStats {
+        events: counter(map, stats::EVENTS),
+        dropped: counter(map, stats::EVENTS_DROPPED),
+        matched: counter(map, stats::FILE_MATCH),
+        syscall_rate_limited: counter(map, stats::SYSCALL_RATE_LIMITED),
+        blocked: counter(map, stats::BLOCKED),
+        killed: counter(map, stats::KILLED),
+    }
+}
+
+fn counter(map: &PerCpuArray<MapData, u64>, index: u32) -> u64 {
+    map.get(&index, 0)
+        .map(|values| values.iter().copied().sum())
+        .unwrap_or(0)
+}
+
+fn init_ebpf_logger(ebpf: &mut Ebpf) -> Option<aya_log::EbpfLogger<EbpfLogSink>> {
+    match aya_log::EbpfLogger::init_with_logger(ebpf, EbpfLogSink) {
+        Ok(logger) => Some(logger),
+        Err(err) => {
+            tracing::warn!(error = %err, "kernel aya-log unavailable");
+            None
+        }
+    }
+}
+
+struct Attached {
+    tracepoints: usize,
+    exec: usize,
+    files: usize,
+    syscalls: usize,
+    path_chmod: bool,
+    /// 0 none, 1 LSM hooks, 2 kprobe override; the value written to CONFIG.
+    syscall_enforce_method: u8,
+    /// Rules whose specific enforcement hook could not be attached.
+    syscall_downgraded: Vec<String>,
+    /// File rules downgraded because a planned file hook failed to attach.
+    file_downgraded: Vec<String>,
+    /// Container path rules downgraded for the same reason.
+    container_downgraded: Vec<String>,
+    /// libpam uprobe programs attached (0 when ssh auth is off/unavailable).
+    ssh: usize,
+}
+
+/// Attach only the programs in `plan` (DESIGN §14.3). Each failure degrades
+/// that hook with a warning; the agent keeps running.
+#[tracing::instrument(skip_all)]
+fn attach_planned(
+    ebpf: &mut Ebpf,
+    plan: &AttachPlan,
+    config: &Config,
+    tracepoints_ready: bool,
+    capabilities: &Capabilities,
+    compiled: &CompiledPolicy,
+    maps: &mut EnforcementMaps,
+) -> Attached {
+    let mut attached = Attached {
+        tracepoints: 0,
+        exec: 0,
+        files: 0,
+        syscalls: 0,
+        path_chmod: false,
+        syscall_enforce_method: 0,
+        syscall_downgraded: Vec::new(),
+        file_downgraded: Vec::new(),
+        container_downgraded: Vec::new(),
+        ssh: 0,
+    };
+    if tracepoints_ready {
+        for spec in TRACEPOINTS {
+            if spec.name == "on_exec" && plan.exec.method != Method::Tracepoint {
+                continue;
+            }
+            match attach_tracepoint(ebpf, spec) {
+                Ok(()) => attached.tracepoints += 1,
+                Err(err) => tracing::warn!(
+                    program = spec.name,
+                    error = %format!("{err:#}"),
+                    "tracepoint unavailable; skipping"
+                ),
+            }
+        }
+    }
+
+    let needs_btf = matches!(plan.files.method, Method::Lsm | Method::Fentry)
+        || matches!(plan.exec.method, Method::Lsm | Method::Fentry)
+        || plan.syscalls_enforcement == Enforcement::Strong;
+    let btf = if needs_btf {
+        match Btf::from_sys_fs() {
+            Ok(btf) => Some(btf),
+            Err(err) => {
+                tracing::warn!(error = %err, "kernel BTF unavailable; BTF-based hooks disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut attached_hooks = Vec::new();
+    if btf.is_some() || plan.files.method == Method::Kprobe {
+        let (files, path_chmod, hooks) = attach_file_hooks(ebpf, plan, config, btf.as_ref());
+        attached.files = files;
+        attached.path_chmod = path_chmod;
+        attached_hooks = hooks;
+    }
+    // A hook that failed to attach cannot veto its operations: downgrade the
+    // rules it covered so their events carry `would_block` and the agent can
+    // honour `--require-enforcement` (DESIGN §14.2).
+    if !compiled.container_path_rules.is_empty() && attached_hooks.is_empty() {
+        tracing::warn!(
+            "containerPaths rules are configured but no file hooks attached; container path monitoring disabled"
+        );
+    }
+    if plan.files_enforcement == Enforcement::Strong {
+        attached.file_downgraded = caps::downgraded_file_rules(compiled, &attached_hooks);
+        attached.container_downgraded =
+            caps::downgraded_container_path_rules(compiled, &attached_hooks);
+    }
+
+    if plan.exec.method != Method::Tracepoint {
+        attached.exec = attach_exec_hook(ebpf, plan, btf.as_ref());
+    }
+
+    attached.syscalls = attach_syscall(ebpf, plan);
+    attached.ssh = attach_ssh_auth(ebpf, plan, compiled);
+    let (method, downgraded) =
+        attach_syscall_enforcement(ebpf, plan, capabilities, compiled, btf.as_ref(), maps);
+    attached.syscall_enforce_method = method;
+    attached.syscall_downgraded = downgraded;
+    attached
+}
+
+/// Attach the syscall-rule enforcement programs (DESIGN §5.3, §14.2):
+/// LSM hooks when the plan says strong, else `bpf_override_return` kprobes for
+/// the syscalls the kernel allows to be overridden. Returns the CONFIG method
+/// value (0 none, 1 LSM, 2 kprobe).
+fn lsm_covered(compiled: &CompiledPolicy, nr: u16) -> bool {
+    ["ptrace", "bpf", "mount"]
+        .iter()
+        .any(|name| compiled.arch.nr(name) == Some(nr))
+}
+
+fn syscall_class_names(class: u32) -> &'static [&'static str] {
+    match class {
+        lsm_class::PTRACE => &["ptrace"],
+        lsm_class::BPF => &["bpf"],
+        lsm_class::MOUNT => &["mount"],
+        _ => &[],
+    }
+}
+
+/// Disable a failed enforcement class and report the rules it covered.
+fn disable_class(maps: &mut EnforcementMaps, compiled: &CompiledPolicy, class: u32) -> Vec<String> {
+    let _ = maps.lsm.set(class, &0u32, 0);
+    let mut rules = Vec::new();
+    for name in syscall_class_names(class) {
+        let Some(nr) = compiled.arch.nr(name) else {
+            continue;
+        };
+        let _ = maps.enforce.set(u32::from(nr), &0u32, 0);
+        for rule in &compiled.syscall_rules {
+            if rule.nr == nr && rule.action == RuleAction::Block {
+                rules.push(rule.rule.clone());
+            }
+        }
+    }
+    rules
+}
+
+fn attach_syscall_enforcement(
+    ebpf: &mut Ebpf,
+    plan: &AttachPlan,
+    capabilities: &Capabilities,
+    compiled: &CompiledPolicy,
+    btf: Option<&Btf>,
+    maps: &mut EnforcementMaps,
+) -> (u8, Vec<String>) {
+    if compiled.syscall_enforcement.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut downgraded = Vec::new();
+    match plan.syscalls_enforcement {
+        Enforcement::Strong => {
+            let Some(btf) = btf else {
+                tracing::warn!("BTF unavailable; syscall LSM enforcement disabled");
+                return (0, Vec::new());
+            };
+            let mut attached = 0;
+            for (program, hook, class) in [
+                (
+                    "ptrace_access_check_lsm",
+                    "ptrace_access_check",
+                    lsm_class::PTRACE,
+                ),
+                ("bpf_lsm", "bpf", lsm_class::BPF),
+                ("sb_mount_lsm", "sb_mount", lsm_class::MOUNT),
+            ] {
+                match attach_lsm(ebpf, btf, program, hook) {
+                    Ok(()) => attached += 1,
+                    Err(err) => {
+                        tracing::warn!(
+                            program,
+                            hook,
+                            error = %format!("{err:#}"),
+                            "syscall LSM hook unavailable; its rules are downgraded"
+                        );
+                        downgraded.extend(disable_class(maps, compiled, class));
+                    }
+                }
+            }
+            // LSM hooks exist only for ptrace/bpf/mount in this milestone.
+            // Block rules for other syscalls cannot be enforced here, so clear
+            // their ENFORCE entries (no false "blocked" verdicts) and report
+            // them as downgraded.
+            for entry in &compiled.syscall_enforcement {
+                if entry.action != RuleAction::Block || lsm_covered(compiled, entry.nr) {
+                    continue;
+                }
+                let _ = maps.enforce.set(u32::from(entry.nr), &0u32, 0);
+                for rule in &compiled.syscall_rules {
+                    if rule.nr == entry.nr && rule.action == RuleAction::Block {
+                        downgraded.push(rule.rule.clone());
+                    }
+                }
+            }
+            if attached == 0 {
+                (0, downgraded)
+            } else {
+                (1, downgraded)
+            }
+        }
+        Enforcement::Weak => {
+            if !capabilities.override_return {
+                return (0, Vec::new());
+            }
+            let allowed = std::fs::read_to_string("/sys/kernel/debug/error_injection/list")
+                .unwrap_or_default();
+            let Some(prefix) = capabilities.syscall_prefix else {
+                return (0, Vec::new());
+            };
+            let program: Result<&mut KProbe> = ebpf
+                .program_mut("syscall_block_kprobe")
+                .ok_or_else(|| anyhow!("eBPF program \"syscall_block_kprobe\" is missing"))
+                .and_then(|program| {
+                    program
+                        .try_into()
+                        .context("syscall_block_kprobe is not a kprobe program")
+                });
+            let Ok(program) = program else {
+                tracing::warn!("syscall_block_kprobe variant unavailable");
+                return (0, Vec::new());
+            };
+            if let Err(err) = program.load() {
+                tracing::warn!(error = %format!("{err:#}"), "loading syscall_block_kprobe");
+                return (0, Vec::new());
+            }
+            let mut attached = 0;
+            for entry in &compiled.syscall_enforcement {
+                if entry.action != RuleAction::Block {
+                    continue;
+                }
+                let Some(name) = compiled.arch.name(entry.nr) else {
+                    continue;
+                };
+                let symbol = format!("{prefix}{name}");
+                let override_allowed = caps::error_injection_has(&allowed, &symbol);
+                let ok = if override_allowed {
+                    match program.attach(&symbol, 0) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            tracing::warn!(
+                                symbol,
+                                error = %format!("{err:#}"),
+                                "attaching the syscall override kprobe failed"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    tracing::warn!(symbol, "syscall wrapper is not in error_injection/list");
+                    false
+                };
+                if ok {
+                    attached += 1;
+                } else {
+                    tracing::warn!(
+                        symbol,
+                        rule.nr = entry.nr,
+                        "syscall wrapper cannot be overridden; rule downgraded"
+                    );
+                    let _ = maps.enforce.set(u32::from(entry.nr), &0u32, 0);
+                    for rule in &compiled.syscall_rules {
+                        if rule.nr == entry.nr && rule.action == RuleAction::Block {
+                            downgraded.push(rule.rule.clone());
+                        }
+                    }
+                }
+            }
+            if attached == 0 {
+                (0, downgraded)
+            } else {
+                (2, downgraded)
+            }
+        }
+        Enforcement::None => (0, Vec::new()),
+    }
+}
+
+fn attach_file_hooks(
+    ebpf: &mut Ebpf,
+    plan: &AttachPlan,
+    config: &Config,
+    btf: Option<&Btf>,
+) -> (usize, bool, Vec<&'static str>) {
+    let mut attached = 0;
+    let mut path_chmod = false;
+    let mut hooks = Vec::new();
+    for hook in FILE_HOOKS {
+        let base = match plan.files.method {
+            Method::Lsm => config.setattr_lsm_base,
+            _ => config.setattr_probe_base,
+        };
+        let program = hook.variant(plan.files.method, base);
+        let result = match plan.files.method {
+            Method::Lsm => btf
+                .ok_or_else(|| anyhow!("BTF unavailable"))
+                .and_then(|btf| attach_lsm(ebpf, btf, program, hook.hook)),
+            Method::Fentry => btf
+                .ok_or_else(|| anyhow!("BTF unavailable"))
+                .and_then(|btf| attach_fentry(ebpf, btf, program, hook.hook_symbol())),
+            Method::Kprobe => attach_kprobe(ebpf, program, hook.hook_symbol()),
+            _ => return (attached, path_chmod, hooks),
+        };
+        match result {
+            Ok(()) => {
+                attached += 1;
+                hooks.push(hook.hook);
+                if hook.hook == "path_chmod" {
+                    path_chmod = true;
+                }
+            }
+            Err(err) => tracing::warn!(
+                program,
+                hook = hook.hook,
+                method = plan.files.method.as_str(),
+                error = %format!("{err:#}"),
+                "file hook unavailable; skipping"
+            ),
+        }
+    }
+    (attached, path_chmod, hooks)
+}
+
+/// G5: attach libpam uprobes when the policy asks for ssh auth and the plan
+/// chose uprobes. A missing libpam disables only this feature (DESIGN §5.6).
+fn attach_ssh_auth(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy) -> usize {
+    if !compiled.ssh.auth {
+        return 0;
+    }
+    if plan.ssh_auth.method != Method::Uprobe {
+        tracing::warn!(
+            method = plan.ssh_auth.method.as_str(),
+            "ssh auth requested but uprobes are unavailable; ssh authentication monitoring disabled"
+        );
+        return 0;
+    }
+    match crate::ssh::attach(ebpf) {
+        Ok(count) => count,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "ssh authentication uprobes unavailable; ssh auth monitoring disabled"
+            );
+            0
+        }
+    }
+}
+
+/// Attach the planned syscall program: raw tracepoint first, tracepoint
+/// fallback (DESIGN §14.2). Failure degrades syscall monitoring with a warning.
+fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan) -> usize {
+    let result = match plan.syscalls.method {
+        Method::RawTracepoint => {
+            let program: Result<&mut RawTracePoint> = ebpf
+                .program_mut("sys_enter_raw")
+                .ok_or_else(|| anyhow!("eBPF program \"sys_enter_raw\" is missing"))
+                .and_then(|program| {
+                    program
+                        .try_into()
+                        .context("sys_enter_raw is not a raw tracepoint program")
+                });
+            program.and_then(|program| -> Result<()> {
+                program.load().context("loading sys_enter_raw")?;
+                program
+                    .attach("sys_enter")
+                    .context("attaching raw_tp/sys_enter")?;
+                Ok(())
+            })
+        }
+        Method::Tracepoint => {
+            let spec = ProgramSpec {
+                name: "sys_enter_tp",
+                category: "raw_syscalls",
+                event: "sys_enter",
+            };
+            attach_tracepoint(ebpf, &spec)
+        }
+        _ => {
+            tracing::warn!(
+                method = plan.syscalls.method.as_str(),
+                "no syscall program variant for the planned method"
+            );
+            return 0;
+        }
+    };
+    match result {
+        Ok(()) => 1,
+        Err(err) => {
+            tracing::warn!(
+                method = plan.syscalls.method.as_str(),
+                error = %format!("{err:#}"),
+                "syscall program unavailable; syscall monitoring disabled"
+            );
+            0
+        }
+    }
+}
+
+impl FileHook {
+    /// Program variant matching the kernel's `inode_setattr` argument layout.
+    fn variant(&self, method: Method, base: u8) -> &'static str {
+        match (method, base) {
+            (Method::Lsm, 1) if !self.lsm_idmap.is_empty() => self.lsm_idmap,
+            (Method::Fentry, 1) if !self.fentry_idmap.is_empty() => self.fentry_idmap,
+            (Method::Kprobe, 1) if !self.kprobe_idmap.is_empty() => self.kprobe_idmap,
+            (Method::Lsm, _) => self.lsm,
+            (Method::Fentry, _) => self.fentry,
+            (Method::Kprobe, _) => self.kprobe,
+            _ => self.lsm,
+        }
+    }
+
+    /// `security_*` symbol shared by fentry and kprobe variants.
+    fn hook_symbol(&self) -> &'static str {
+        match self.hook {
+            "file_open" => "security_file_open",
+            "inode_unlink" => "security_inode_unlink",
+            "inode_rename" => "security_inode_rename",
+            "path_chmod" => "security_path_chmod",
+            "inode_setattr" => "security_inode_setattr",
+            "inode_create" => "security_inode_create",
+            _ => "",
+        }
+    }
+}
+
+fn attach_exec_hook(ebpf: &mut Ebpf, plan: &AttachPlan, btf: Option<&Btf>) -> usize {
+    let Some((_, program)) = EXEC_BPRM_PROGRAMS
+        .iter()
+        .find(|(method, _)| *method == plan.exec.method)
+    else {
+        tracing::warn!(
+            method = plan.exec.method.as_str(),
+            "no exec program variant for the planned method"
+        );
+        return 0;
+    };
+    let result = match plan.exec.method {
+        Method::Lsm => btf
+            .ok_or_else(|| anyhow!("BTF unavailable"))
+            .and_then(|btf| attach_lsm(ebpf, btf, program, "bprm_check_security")),
+        Method::Fentry => btf
+            .ok_or_else(|| anyhow!("BTF unavailable"))
+            .and_then(|btf| attach_fentry(ebpf, btf, program, EXEC_BPRM_FUNCTION)),
+        Method::Kprobe => attach_kprobe(ebpf, program, EXEC_BPRM_FUNCTION),
+        _ => Ok(()),
+    };
+    match result {
+        Ok(()) => 1,
+        Err(err) => {
+            tracing::warn!(
+                method = plan.exec.method.as_str(),
+                error = %format!("{err:#}"),
+                "exec hook unavailable"
+            );
+            0
+        }
+    }
+}
+
+#[tracing::instrument(skip_all, fields(program = spec.name, category = spec.category, event = spec.event))]
+fn attach_tracepoint(ebpf: &mut Ebpf, spec: &ProgramSpec) -> Result<()> {
+    let program: &mut TracePoint = ebpf
+        .program_mut(spec.name)
+        .ok_or_else(|| anyhow!("eBPF program {:?} is missing", spec.name))?
+        .try_into()
+        .with_context(|| format!("{:?} is not a tracepoint program", spec.name))?;
+    program
+        .load()
+        .with_context(|| format!("loading {:?}", spec.name))?;
+    program.attach(spec.category, spec.event).with_context(|| {
+        format!(
+            "attaching {:?} to {}/{}",
+            spec.name, spec.category, spec.event
+        )
+    })?;
+    tracing::debug!("attached tracepoint");
+    Ok(())
+}
+
+#[tracing::instrument(skip_all, fields(program = program_name, hook))]
+fn attach_lsm(ebpf: &mut Ebpf, btf: &Btf, program_name: &str, hook: &str) -> Result<()> {
+    let program: &mut Lsm = ebpf
+        .program_mut(program_name)
+        .ok_or_else(|| anyhow!("eBPF program {program_name:?} is missing"))?
+        .try_into()
+        .with_context(|| format!("{program_name:?} is not an LSM program"))?;
+    program
+        .load(hook, btf)
+        .with_context(|| format!("loading LSM hook {hook}"))?;
+    program
+        .attach()
+        .with_context(|| format!("attaching LSM hook {hook}"))?;
+    tracing::debug!("attached LSM hook");
+    Ok(())
+}
+
+#[tracing::instrument(skip_all, fields(program = program_name, function))]
+fn attach_fentry(ebpf: &mut Ebpf, btf: &Btf, program_name: &str, function: &str) -> Result<()> {
+    let program: &mut FEntry = ebpf
+        .program_mut(program_name)
+        .ok_or_else(|| anyhow!("eBPF program {program_name:?} is missing"))?
+        .try_into()
+        .with_context(|| format!("{program_name:?} is not an fentry program"))?;
+    program
+        .load(function, btf)
+        .with_context(|| format!("loading fentry for {function}"))?;
+    program
+        .attach()
+        .with_context(|| format!("attaching fentry to {function}"))?;
+    tracing::debug!("attached fentry");
+    Ok(())
+}
+
+#[tracing::instrument(skip_all, fields(program = program_name, function))]
+fn attach_kprobe(ebpf: &mut Ebpf, program_name: &str, function: &str) -> Result<()> {
+    let program: &mut KProbe = ebpf
+        .program_mut(program_name)
+        .ok_or_else(|| anyhow!("eBPF program {program_name:?} is missing"))?
+        .try_into()
+        .with_context(|| format!("{program_name:?} is not a kprobe program"))?;
+    program
+        .load()
+        .with_context(|| format!("loading {program_name:?}"))?;
+    program
+        .attach(function, 0)
+        .with_context(|| format!("attaching kprobe to {function}"))?;
+    tracing::debug!("attached kprobe");
+    Ok(())
+}
+
+#[tracing::instrument(skip_all, fields(ebpf_debug))]
+fn build_config(compiled: &CompiledPolicy, ebpf_debug: bool, plan: &AttachPlan) -> Config {
+    let (offsets, setattr_lsm_base, setattr_probe_base, syscall_nr_offset) =
+        match btf::resolve_file(Path::new("/sys/kernel/btf/vmlinux")) {
+            Ok(resolution) => {
+                if !resolution.missing.is_empty() {
+                    tracing::warn!(
+                        missing = ?resolution.missing,
+                        "kernel struct fields missing from BTF; using /proc fallback for them"
+                    );
+                }
+                (
+                    resolution.offsets,
+                    resolution.setattr_lsm_base,
+                    resolution.setattr_probe_base,
+                    resolution.syscall_nr_offset,
+                )
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "kernel BTF unavailable; using /proc attribution fallback"
+                );
+                (KernelOffsets::unresolved(), 0, 0, KernelOffsets::MISSING)
+            }
+        };
+    let host_mnt_ns = ns_inode("/proc/1/ns/mnt");
+    let host_pid_ns = ns_inode("/proc/1/ns/pid");
+    tracing::info!(
+        setattr_lsm_base,
+        setattr_probe_base,
+        "inode_setattr argument layout"
+    );
+    tracing::info!(
+        host_mnt_ns = host_mnt_ns.unwrap_or(0),
+        host_pid_ns = host_pid_ns.unwrap_or(0),
+        agent_tgid = std::process::id(),
+        "process attribution configured"
+    );
+    Config {
+        host_mnt_ns: host_mnt_ns.unwrap_or(0),
+        host_pid_ns: host_pid_ns.unwrap_or(0),
+        agent_tgid: std::process::id(),
+        mode: compiled.mode.to_common() as u8,
+        scope: compiled.scope.to_common() as u8,
+        break_glass: 0,
+        capture_exit: 1,
+        debug: u8::from(ebpf_debug),
+        transport: match plan.transport {
+            Transport::RingBuf => oxmoat_common::transport::RINGBUF,
+            Transport::PerfEventArray => oxmoat_common::transport::PERF_EVENT_ARRAY,
+        },
+        dedupe_chmod: 0,
+        cgroup_scope: 0,
+        arch: match compiled.arch {
+            Arch::X86_64 => arch_kind::X86_64,
+            Arch::Aarch64 => arch_kind::AARCH64,
+        },
+        setattr_lsm_base,
+        setattr_probe_base,
+        container_exec_action: compiled.container_exec.action.to_common() as u8,
+        syscall_enforce_method: match plan.syscalls_enforcement {
+            Enforcement::Strong => 1,
+            Enforcement::Weak => 2,
+            Enforcement::None => 0,
+        },
+        syscall_nr_offset: if syscall_nr_offset == KernelOffsets::MISSING {
+            0
+        } else {
+            syscall_nr_offset
+        },
+        offsets,
+    }
+}
+
+fn ns_inode(path: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = std::fs::metadata(path).ok()?.ino();
+        u32::try_from(inode).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[tracing::instrument(skip_all, fields(map = consts::MAP_CONFIG))]
+fn write_config(ebpf: &mut Ebpf, config: &Config) -> Result<Array<MapData, Config>> {
+    let map = ebpf
+        .take_map(consts::MAP_CONFIG)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_CONFIG))?;
+    let mut array: Array<MapData, Config> = map.try_into().context("opening CONFIG")?;
+    array.set(0, config, 0).context("writing CONFIG")?;
+    Ok(array)
+}
+
+/// ENFORCE / LSM_ENFORCE handles, kept alive until programs are loaded.
+struct EnforcementMaps {
+    enforce: Array<MapData, u32>,
+    lsm: Array<MapData, u32>,
+}
+
+fn plan_method(plan: &AttachPlan) -> u8 {
+    match plan.syscalls_enforcement {
+        Enforcement::Strong => 1,
+        Enforcement::Weak => 2,
+        Enforcement::None => 0,
+    }
+}
+
+/// Record syscall rules whose enforcement hooks failed to attach so their
+/// events carry `would_block: true` (DESIGN §14.2).
+fn append_downgraded(compiled: &mut CompiledPolicy, rules: &[String]) {
+    for rule in rules {
+        if !compiled.downgraded_rules.contains(rule) {
+            compiled.downgraded_rules.push(rule.clone());
+        }
+    }
+    compiled.downgraded_rules.sort();
+    compiled.downgraded_rules.dedup();
+}
+
+fn compile_downgrade(compiled: &mut CompiledPolicy, reason: &str) {
+    let names: Vec<String> = compiled
+        .syscall_enforcement
+        .iter()
+        .flat_map(|entry| {
+            compiled
+                .syscall_rules
+                .iter()
+                .filter(move |rule| rule.nr == entry.nr && rule.action == RuleAction::Block)
+                .map(|rule| rule.rule.clone())
+        })
+        .collect();
+    let before = compiled.downgraded_rules.len();
+    append_downgraded(compiled, &names);
+    if compiled.downgraded_rules.len() != before {
+        tracing::warn!(
+            rules = ?compiled.downgraded_rules,
+            reason,
+            "syscall rules downgraded to observe"
+        );
+    }
+}
+
+#[tracing::instrument(skip_all, fields(map = consts::MAP_ENFORCE))]
+fn write_enforcement(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<EnforcementMaps> {
+    let map = ebpf
+        .take_map(consts::MAP_ENFORCE)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_ENFORCE))?;
+    let mut enforce: Array<MapData, u32> = map.try_into().context("opening ENFORCE")?;
+    for entry in &compiled.syscall_enforcement {
+        enforce
+            .set(u32::from(entry.nr), &entry.packed, 0)
+            .with_context(|| format!("writing ENFORCE[{}]", entry.nr))?;
+    }
+
+    let map = ebpf
+        .take_map(consts::MAP_LSM_ENFORCE)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_LSM_ENFORCE))?;
+    let mut lsm: Array<MapData, u32> = map.try_into().context("opening LSM_ENFORCE")?;
+    for (name, class) in [
+        ("ptrace", lsm_class::PTRACE),
+        ("bpf", lsm_class::BPF),
+        ("mount", lsm_class::MOUNT),
+    ] {
+        let Some(nr) = compiled.arch.nr(name) else {
+            continue;
+        };
+        if let Some(entry) = compiled
+            .syscall_enforcement
+            .iter()
+            .find(|entry| entry.nr == nr)
+        {
+            lsm.set(class, &entry.packed, 0)
+                .with_context(|| format!("writing LSM_ENFORCE[{class}]"))?;
+        }
+    }
+    Ok(EnforcementMaps { enforce, lsm })
+}
+
+#[tracing::instrument(skip_all, fields(map = consts::MAP_CONTAINER_PATH_RULES))]
+fn write_container_paths(
+    ebpf: &mut Ebpf,
+    compiled: &CompiledPolicy,
+) -> Result<Array<MapData, PathRule>> {
+    let map = ebpf
+        .take_map(consts::MAP_CONTAINER_PATH_RULES)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_CONTAINER_PATH_RULES))?;
+    let mut array: Array<MapData, PathRule> =
+        map.try_into().context("opening CONTAINER_PATH_RULES")?;
+    for rule in &compiled.container_path_rules {
+        array
+            .set(u32::from(rule.index), &rule.map_entry(), 0)
+            .with_context(|| format!("writing CONTAINER_PATH_RULES[{}]", rule.index))?;
+    }
+    Ok(array)
+}
+
+/// Change the map action of downgraded container path rules to observe so the
+/// LSM hooks stop denying them (they still emit events).
+fn downgrade_container_entries(
+    map: &mut Array<MapData, PathRule>,
+    compiled: &CompiledPolicy,
+    names: &[String],
+) -> Result<()> {
+    for rule in &compiled.container_path_rules {
+        if !names.contains(&rule.name) {
+            continue;
+        }
+        let mut entry = rule.map_entry();
+        entry.action = rule_action::OBSERVE as u8;
+        map.set(u32::from(rule.index), &entry, 0)
+            .with_context(|| format!("downgrading CONTAINER_PATH_RULES[{}]", rule.index))?;
+    }
+    Ok(())
+}
+
+#[tracing::instrument(skip_all, fields(map = consts::MAP_SYSCALL_FILTER))]
+fn write_syscall_filter(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Array<MapData, u8>> {
+    let map = ebpf
+        .take_map(consts::MAP_SYSCALL_FILTER)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_SYSCALL_FILTER))?;
+    let mut array: Array<MapData, u8> = map.try_into().context("opening SYSCALL_FILTER")?;
+    for entry in &compiled.syscall_filter {
+        array
+            .set(u32::from(entry.nr), &entry.action, 0)
+            .with_context(|| format!("writing SYSCALL_FILTER[{}]", entry.nr))?;
+    }
+    Ok(array)
+}
+
+#[tracing::instrument(skip_all, fields(map = consts::MAP_TP_OFFSETS))]
+fn write_tp_offsets(ebpf: &mut Ebpf) -> Result<(TpOffsets, Array<MapData, TpOffsets>)> {
+    let events = tracefs_events().ok_or_else(|| anyhow!("tracefs is not mounted"))?;
+    let exec = read_format(&events, "sched", "sched_process_exec")?;
+    let fork = read_format(&events, "sched", "sched_process_fork")?;
+    let mut offsets = tracepoint::tp_offsets(&exec, &fork)?;
+    match read_format(&events, "raw_syscalls", "sys_enter") {
+        Ok(format) => {
+            let (id, args) = tracepoint::sys_enter_offsets(&format)?;
+            offsets.sys_enter_id = id;
+            offsets.sys_enter_args = args;
+        }
+        Err(err) => tracing::debug!(
+            error = %err,
+            "raw_syscalls/sys_enter format unavailable; tracepoint fallback disabled"
+        ),
+    }
+    let map = ebpf
+        .take_map(consts::MAP_TP_OFFSETS)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_TP_OFFSETS))?;
+    let mut array: Array<MapData, TpOffsets> = map.try_into().context("opening TP_OFFSETS")?;
+    array.set(0, &offsets, 0).context("writing TP_OFFSETS")?;
+    Ok((offsets, array))
+}
+
+fn tracefs_events() -> Option<PathBuf> {
+    [
+        "/sys/kernel/tracing/events",
+        "/sys/kernel/debug/tracing/events",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_dir())
+}
+
+fn read_format(events: &Path, category: &str, name: &str) -> Result<Format> {
+    let path = events.join(category).join(name).join("format");
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    tracepoint::parse_format(&text).with_context(|| format!("parsing {}", path.display()))
+}

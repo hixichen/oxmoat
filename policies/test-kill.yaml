@@ -1,0 +1,14 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+scope: all
+output:
+  - stdout
+syscalls:
+  rules:
+    - name: no-bpf-syscall
+      syscalls: [bpf]
+      scope: all
+      action: kill
+containerExec:
+  action: observe

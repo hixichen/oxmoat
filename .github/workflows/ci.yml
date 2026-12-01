@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -100,12 +100,11 @@ jobs:
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/oxmoat"
-          file "$bin" | tee /tmp/file.txt
-          grep -q 'statically linked' /tmp/file.txt
-          if ldd "$bin"; then
-            echo "expected ldd to reject the static binary" >&2
-            exit 1
-          fi
+          file "$bin"
+          # static or static-pie (x86_64 musl): no interpreter, no NEEDED libraries.
+          # (`! cmd` is ignored by `set -e`, so test explicitly.)
+          if readelf -lW "$bin" | grep -q INTERP; then echo "dynamic: has INTERP" >&2; exit 1; fi
+          if readelf -dW "$bin" 2>/dev/null | grep -q '(NEEDED)'; then echo "dynamic: NEEDED" >&2; exit 1; fi
           "$bin" version
 
       - uses: actions/upload-artifact@v4

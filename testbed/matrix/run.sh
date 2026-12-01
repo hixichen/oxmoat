@@ -8,6 +8,7 @@
 #   testbed/matrix/run.sh 5.15 7.0        # a subset
 #   BIN=/path/to/static/oxmoat testbed/matrix/run.sh
 #   SUITE=0 testbed/matrix/run.sh         # boot + doctor only
+#   MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current   # a distro VM, its own kernel
 #
 # Safety: only the oxmoat-matrix VM is restarted (never the dev VM `oxmoat`); the repository is
 # mounted read-only inside it; the binary is copied to /tmp in the VM.
@@ -32,7 +33,7 @@ if [ -z "$bin" ]; then
     || "$LIMACTL" shell "$DEV_VM" -- bash -lc 'cat $HOME/target/aarch64-unknown-linux-musl/release/oxmoat' > "$bin"
   chmod +x "$bin"
 fi
-file "$bin" | grep -q "statically linked" || { echo "not a static binary: $bin" >&2; exit 1; }
+file "$bin" | grep -qE "statically linked|static-pie linked" || { echo "not a static binary: $bin" >&2; exit 1; }
 
 vmsh() { "$LIMACTL" shell "$VM" -- bash -lc "$1"; }
 summary="$OUT/summary.tsv"
@@ -40,10 +41,16 @@ printf 'kernel\tuname\tlsm_bpf\tbtf\tdoctor\tload_all\tsuite_pass\tsuite_skip\ts
 
 for k in "${kernels[@]}"; do
   d="$OUT/$k"; mkdir -p "$d"
-  echo "==> [$k] selecting kernel"
-  rel=$(vmsh "sudo /oxmoat/testbed/matrix/boot-kernel.sh $k") || { echo "[$k] cannot select" >&2; continue; }
-  "$LIMACTL" stop "$VM" >/dev/null 2>&1 || true
-  "$LIMACTL" start "$VM" --tty=false >/dev/null 2>&1
+  if [ "$k" = current ]; then
+    # Distro VMs (testbed/matrix/distro/*.yaml): test the running kernel; no switch, no reboot.
+    echo "==> [$k] using the running kernel of $VM"
+    rel=$(vmsh 'uname -r')
+  else
+    echo "==> [$k] selecting kernel"
+    rel=$(vmsh "sudo /oxmoat/testbed/matrix/boot-kernel.sh $k") || { echo "[$k] cannot select" >&2; continue; }
+    "$LIMACTL" stop "$VM" >/dev/null 2>&1 || true
+    "$LIMACTL" start "$VM" --tty=false >/dev/null 2>&1
+  fi
   got=$(vmsh 'uname -r')
   if [ "$got" != "$rel" ]; then
     echo "[$k] booted $got, expected $rel" | tee "$d/error.txt"

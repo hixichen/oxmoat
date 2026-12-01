@@ -115,27 +115,19 @@ cargo build --locked --release --target "$TARGET" -p oxmoat
 [ -x "$BIN" ] || { echo "error: $BIN was not produced" >&2; exit 1; }
 
 echo "==> verifying static linkage"
-FILE_OUT="$(file "$BIN")"
-echo "$FILE_OUT"
-case "$FILE_OUT" in
-  *"statically linked"*) ;;
-  *)
-    echo "error: $BIN is not statically linked" >&2
-    exit 1
-    ;;
-esac
-if LDD_OUT="$(ldd "$BIN" 2>&1)"; then
-  echo "error: ldd found dynamic dependencies:" >&2
-  echo "$LDD_OUT" >&2
+file "$BIN"
+# Decide from the ELF itself, not from `file`/`ldd` wording: x86_64 musl builds are
+# static-pie ("static-pie linked"), which is fully static but not "statically linked".
+# Static means: no program interpreter and no NEEDED shared libraries.
+if readelf -lW "$BIN" | grep -q 'INTERP'; then
+  echo "error: $BIN has a program interpreter (dynamically linked)" >&2
   exit 1
 fi
-case "$LDD_OUT" in
-  *"not a dynamic executable"* | *"statically linked"*) ;;
-  *)
-    echo "error: unexpected ldd output: $LDD_OUT" >&2
-    exit 1
-    ;;
-esac
+if readelf -dW "$BIN" 2>/dev/null | grep -q '(NEEDED)'; then
+  echo "error: $BIN needs shared libraries:" >&2
+  readelf -dW "$BIN" | grep '(NEEDED)' >&2
+  exit 1
+fi
 
 echo "==> verifying the embedded eBPF object keeps .BTF"
 # The object lives in the build script's OUT_DIR; several hashes can exist

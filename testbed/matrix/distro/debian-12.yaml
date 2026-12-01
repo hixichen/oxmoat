@@ -1,0 +1,28 @@
+# Distro-kernel matrix VM: Debian 12 (bookworm) with its stock kernel (6.1 LTS), stock boot
+# parameters (BPF LSM as the distro ships it). Repository mounted READ-ONLY.
+#
+#   sed "s#__REPO__#$PWD#" testbed/matrix/distro/debian-12.yaml > /tmp/oxmoat-debian.yaml
+#   limactl create --name=oxmoat-debian12 /tmp/oxmoat-debian.yaml && limactl start oxmoat-debian12
+#   MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/debian-12
+vmType: vz
+cpus: 2
+memory: 3GiB
+disk: 12GiB
+mounts:
+- location: "__REPO__"
+  mountPoint: /oxmoat
+  writable: false
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y jq curl sshpass podman python3 util-linux bpftool

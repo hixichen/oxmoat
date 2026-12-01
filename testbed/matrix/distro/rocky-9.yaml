@@ -1,0 +1,26 @@
+# Distro-kernel matrix VM: Rocky Linux 9 (RHEL 9 rebuild) with its stock 5.14 kernel (heavily
+# backported BPF), stock boot parameters. Repository mounted READ-ONLY.
+#
+#   sed "s#__REPO__#$PWD#" testbed/matrix/distro/rocky-9.yaml > /tmp/oxmoat-rocky.yaml
+#   limactl create --name=oxmoat-rocky9 /tmp/oxmoat-rocky.yaml && limactl start oxmoat-rocky9
+#   MATRIX_VM=oxmoat-rocky9 testbed/matrix/run.sh current
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/rocky-9
+vmType: vz
+cpus: 2
+memory: 3GiB
+disk: 12GiB
+mounts:
+- location: "__REPO__"
+  mountPoint: /oxmoat
+  writable: false
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    dnf install -y jq curl podman python3 util-linux bpftool

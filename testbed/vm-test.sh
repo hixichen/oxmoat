@@ -36,6 +36,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Portable `jq -e`: jq 1.6 (Debian 12, RHEL 9) takes `-e`'s exit status from the LAST input
+# only, so `jq_e 'select(...)' events.jsonl` fails whenever the final event does not match.
+# Succeed when ANY output is neither false nor null (jq 1.7 semantics for select filters).
+# No `grep -q`: an early exit would SIGPIPE jq and fail the pipeline under pipefail.
+jq_e() { command jq -c "$@" | grep -vxE 'false|null' >/dev/null; }
 cd "$ROOT"
 
 for tool in jq unshare nsenter pgrep python3 timeout podman systemctl systemd-analyze file; do
@@ -334,7 +340,7 @@ run_scenario() {
   echo "==> [$name] stopping agent"
   stop_agent
 
-  jq -e --argjson ppid "$PPID_EXPECTED" --argjson pidns "$PID_NS" --argjson mntns "$MNT_NS" \
+  jq_e --argjson ppid "$PPID_EXPECTED" --argjson pidns "$PID_NS" --argjson mntns "$MNT_NS" \
     'select(.kind == "exec"
             and ((.exec.filename // "") | endswith("/bin/true"))
             and .process.ppid == $ppid
@@ -347,7 +353,7 @@ run_scenario() {
     exit 1
   }
 
-  jq -e --arg source "$expected_source" \
+  jq_e --arg source "$expected_source" \
     'select(.kind == "file"
             and ((.path // "") | contains("/tmp/oxmoat-smoke"))
             and .source == $source)' \
@@ -357,7 +363,7 @@ run_scenario() {
     exit 1
   }
 
-  jq -e 'select(.kind == "container_exec"
+  jq_e 'select(.kind == "container_exec"
             and .via == "nsenter"
             and .exec.flags == 1
             and .exec.vpid > 1)' \
@@ -367,7 +373,7 @@ run_scenario() {
     exit 1
   }
 
-  jq -e 'select(.kind == "agent" and .rule == "capabilities")' "$events" >/dev/null || {
+  jq_e 'select(.kind == "agent" and .rule == "capabilities")' "$events" >/dev/null || {
     echo "[$name] FAIL: no capabilities agent event" >&2
     cat "$events" >&2
     exit 1
@@ -518,20 +524,20 @@ run_pki_scenario() {
   $SUDO rm -f "$kube_exe"
 
   local ca="$pki/ca.key"
-  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "read"
+  jq_e --arg ca "$ca" 'select(.kind == "file" and .op == "read"
       and .process.comm == "cat" and .path == $ca)' "$events" >/dev/null \
     || fail_scenario "$name" "no read event for ca.key by cat" "$events"
 
-  if jq -e 'select(.kind == "file" and .op == "read"
+  if jq_e 'select(.kind == "file" and .op == "read"
               and .process.comm == "kube-apiserver")' "$events" >/dev/null; then
     fail_scenario "$name" "allow-listed kube-apiserver read produced an event" "$events"
   fi
 
-  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "write" and .path == $ca)' \
+  jq_e --arg ca "$ca" 'select(.kind == "file" and .op == "write" and .path == $ca)' \
     "$events" >/dev/null \
     || fail_scenario "$name" "no write event for ca.key" "$events"
 
-  jq -e 'select(.kind == "file" and .op == "rename")' "$events" >/dev/null \
+  jq_e 'select(.kind == "file" and .op == "rename")' "$events" >/dev/null \
     || fail_scenario "$name" "no rename event for cert rotation" "$events"
 
   local reads
@@ -540,7 +546,7 @@ run_pki_scenario() {
   [ "$reads" -ge 2 ] \
     || fail_scenario "$name" "expected a read after rotation (got $reads cat reads)" "$events"
 
-  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "chmod" and .path == $ca)' \
+  jq_e --arg ca "$ca" 'select(.kind == "file" and .op == "chmod" and .path == $ca)' \
     "$events" >/dev/null \
     || fail_scenario "$name" "no chmod event for ca.key" "$events"
   local chmods
@@ -549,7 +555,7 @@ run_pki_scenario() {
   [ "$chmods" -eq 1 ] \
     || fail_scenario "$name" "chmod produced $chmods events (expected exactly 1)" "$events"
 
-  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "chown" and .path == $ca)' \
+  jq_e --arg ca "$ca" 'select(.kind == "file" and .op == "chown" and .path == $ca)' \
     "$events" >/dev/null \
     || fail_scenario "$name" "no chown event for ca.key" "$events"
   local chowns
@@ -558,32 +564,32 @@ run_pki_scenario() {
   [ "$chowns" -eq 1 ] \
     || fail_scenario "$name" "chown produced $chowns events (expected exactly 1)" "$events"
 
-  if jq -e 'select(.kind == "file" and .op == "setattr")' "$events" >/dev/null; then
+  if jq_e 'select(.kind == "file" and .op == "setattr")' "$events" >/dev/null; then
     fail_scenario "$name" "legacy op=setattr event still emitted" "$events"
   fi
 
   local old_name="$pki/old.key"
-  jq -e --arg old "$old_name" 'select(.kind == "file" and .op == "unlink"
+  jq_e --arg old "$old_name" 'select(.kind == "file" and .op == "unlink"
       and .path == $old)' "$events" >/dev/null \
     || fail_scenario "$name" "unlink event does not carry the deleted file path" "$events"
 
   local rename_old="$pki/ca.key.new" rename_new="$pki/ca.key"
-  jq -e --arg old "$rename_old" 'select(.kind == "file" and .op == "rename"
+  jq_e --arg old "$rename_old" 'select(.kind == "file" and .op == "rename"
       and .path == $old)' "$events" >/dev/null \
     || fail_scenario "$name" "rename event does not carry the source path" "$events"
-  jq -e --arg new "$rename_new" 'select(.kind == "file" and .op == "rename"
+  jq_e --arg new "$rename_new" 'select(.kind == "file" and .op == "rename"
       and .path == $new)' "$events" >/dev/null \
     || fail_scenario "$name" "rename event does not carry the destination path" "$events"
 
-  jq -e 'select(.kind == "agent" and ((.message // "") | test("watch_matches=[1-9]")))' \
+  jq_e 'select(.kind == "agent" and ((.message // "") | test("watch_matches=[1-9]")))' \
     "$events" >/dev/null \
     || fail_scenario "$name" "agent stats do not report a positive watch_matches" "$events"
 
-  jq -e --arg ca "$pki/new.key" 'select(.kind == "file" and .op == "create"
+  jq_e --arg ca "$pki/new.key" 'select(.kind == "file" and .op == "create"
       and .path == $ca)' "$events" >/dev/null \
     || fail_scenario "$name" "create event does not carry the full file path" "$events"
 
-  jq -e 'select(.kind == "file" and .rule == "ssh-config" and .op == "chmod")' \
+  jq_e 'select(.kind == "file" and .rule == "ssh-config" and .op == "chmod")' \
     "$events" >/dev/null \
     || fail_scenario "$name" "no ssh-config chmod event" "$events"
 
@@ -593,7 +599,7 @@ run_pki_scenario() {
   [ "$noise" -eq 0 ] \
     || fail_scenario "$name" "$noise self-events from the oxmoat process" "$events"
 
-  jq -e --arg source "$expected_source" 'select(.kind == "file" and .op == "read"
+  jq_e --arg source "$expected_source" 'select(.kind == "file" and .op == "read"
       and .process.comm == "cat" and .source == $source)' "$events" >/dev/null \
     || fail_scenario "$name" "file events do not carry source=$expected_source" "$events"
 
@@ -636,17 +642,17 @@ run_syscall_scenario() {
   stop_agent
   $SUDO rmdir /tmp/oxmoat-mnt 2>/dev/null || true
 
-  jq -e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "unshare"
+  jq_e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "unshare"
       and .source == $src
       and ((.syscall_args[0] // "") | contains("CLONE_NEWPID")))' "$events" >/dev/null \
     || fail_scenario "$name" "no decoded unshare syscall event" "$events"
 
-  jq -e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "setns"
+  jq_e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "setns"
       and .source == $src
       and ((.syscall_args[1] // "") | contains("CLONE_NEWNS")))' "$events" >/dev/null \
     || fail_scenario "$name" "no decoded setns syscall event" "$events"
 
-  jq -e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "mount"
+  jq_e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "mount"
       and .source == $src
       and ((.syscall_args // []) | join(" ") | contains("target=/tmp/oxmoat-mnt"))
       and ((.syscall_args // []) | join(" ") | contains("fstype=tmpfs")))' "$events" >/dev/null \
@@ -658,7 +664,7 @@ run_syscall_scenario() {
   [ "$ptrace_events" -gt 0 ] && [ "$ptrace_events" -le 500 ] \
     || fail_scenario "$name" "ptrace events not rate limited (got $ptrace_events)" "$events"
 
-  jq -e 'select(.kind == "agent" and ((.message // "") | test("syscall_rate_limited=")))
+  jq_e 'select(.kind == "agent" and ((.message // "") | test("syscall_rate_limited=")))
       | ((.message | capture("syscall_rate_limited=(?<n>[0-9]+)").n | tonumber) > 0)' \
     "$events" >/dev/null \
     || fail_scenario "$name" "rate-limit drops missing from agent stats" "$events"
@@ -714,16 +720,16 @@ run_container_paths_scenario() {
   sleep 1
   stop_agent
 
-  jq -e 'select(.kind == "file" and .rule == "bin-drift"
+  jq_e 'select(.kind == "file" and .rule == "bin-drift"
               and .path == "/usr/bin/evil"
               and (.op == "write" or .op == "create")
               and .source == "lsm")' "$events" >/dev/null \
     || fail_scenario "$name" "no in-container bin-drift event for /usr/bin/evil" "$events"
-  jq -e 'select(.kind == "file" and .rule == "serviceaccount-token-read"
+  jq_e 'select(.kind == "file" and .rule == "serviceaccount-token-read"
               and .path == "/var/run/secrets/kubernetes.io/serviceaccount/token"
               and .op == "read" and .source == "lsm")' "$events" >/dev/null \
     || fail_scenario "$name" "no in-container serviceaccount token read" "$events"
-  if jq -e 'select(.kind == "file"
+  if jq_e 'select(.kind == "file"
               and ((.path // "") | contains("oxmoat-host-write")))' "$events" >/dev/null; then
     fail_scenario "$name" "host-side write matched a containerPaths rule" "$events"
   fi
@@ -799,15 +805,15 @@ run_ssh_auth_scenario() {
   $SUDO userdel -r -f "$user" 2>/dev/null || true
   SSH_USER=""
 
-  jq -e --arg user "$user" 'select(.kind == "ssh_auth" and .result == "failure"
+  jq_e --arg user "$user" 'select(.kind == "ssh_auth" and .result == "failure"
               and .user == $user and .rhost == "127.0.0.1"
               and .pam_func == "pam_authenticate")' "$events" >/dev/null \
     || fail_scenario "$name" "no ssh_auth failure for the test user" "$events"
-  jq -e --arg user "$user" 'select(.kind == "ssh_auth" and .result == "success"
+  jq_e --arg user "$user" 'select(.kind == "ssh_auth" and .result == "success"
               and .user == $user and .rhost == "127.0.0.1"
               and .pam_func == "pam_authenticate")' "$events" >/dev/null \
     || fail_scenario "$name" "no ssh_auth success for the test user" "$events"
-  jq -e 'select(.kind == "file" and .rule == "ssh-config" and .op == "write"
+  jq_e 'select(.kind == "file" and .rule == "ssh-config" and .op == "write"
               and ((.path // "") | contains("sshd_config.d/99-oxmoat-vmtest")))' "$events" >/dev/null \
     || fail_scenario "$name" "no ssh-config write event for the drop-in" "$events"
   [ "$success" -eq 1 ] || fail_scenario "$name" "password login did not succeed" "$events"
@@ -842,7 +848,7 @@ run_enforce_scenario() {
   if ! $SUDO "$allow" "$secret" >/dev/null 2>&1; then
     fail_scenario "$name" "allow-listed reader was blocked" "$events"
   fi
-  if jq -e 'select(.kind == "file" and .op == "read"
+  if jq_e 'select(.kind == "file" and .op == "read"
               and .process.comm == "oxmoat-allow-cat")' "$events" >/dev/null; then
     fail_scenario "$name" "allow-listed reader produced a file event" "$events"
   fi
@@ -904,7 +910,7 @@ PY
   echo "==> [$name] stopping agent"
   stop_agent
 
-  jq -e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
+  jq_e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
               and .action == "blocked")' "$events" >/dev/null \
     || fail_scenario "$name" "no blocked file event" "$events"
   local blocked_reads
@@ -912,21 +918,21 @@ PY
       and .process.comm == "cat" and .action == "blocked")] | length' "$events")"
   [ "$blocked_reads" -eq 1 ] \
     || fail_scenario "$name" "expected exactly 1 blocked read, got $blocked_reads" "$events"
-  jq -e 'select(.kind == "syscall" and .syscall == "ptrace" and .action == "blocked")' \
+  jq_e 'select(.kind == "syscall" and .syscall == "ptrace" and .action == "blocked")' \
     "$events" >/dev/null \
     || fail_scenario "$name" "no blocked ptrace event" "$events"
-  jq -e 'select(.kind == "container_exec" and .action == "blocked")' "$events" >/dev/null \
+  jq_e 'select(.kind == "container_exec" and .action == "blocked")' "$events" >/dev/null \
     || fail_scenario "$name" "no blocked container_exec event" "$events"
-  jq -e 'select(.kind == "file" and .op == "read"
+  jq_e 'select(.kind == "file" and .op == "read"
               and (.process.comm == "cat"
                    or ((.process.exe // "") | endswith("/cat")))
               and .would_block == true and .break_glass == true)' "$events" >/dev/null \
     || fail_scenario "$name" "break-glass read is not marked would_block+break_glass" "$events"
-  jq -e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null \
+  jq_e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null \
     || fail_scenario "$name" "no agent event when break-glass was engaged" "$events"
   grep -q "break glass engaged" "$log" \
     || fail_scenario "$name" "no WARN log for break-glass" "$events"
-  if jq -e 'select(.kind == "agent" and ((.message // "") | test("blocked=[1-9]")))' \
+  if jq_e 'select(.kind == "agent" and ((.message // "") | test("blocked=[1-9]")))' \
     "$events" >/dev/null; then
     :
   else
@@ -971,14 +977,14 @@ run_enforce_fmod_scenario() {
   echo "==> [$name] stopping agent"
   stop_agent
 
-  jq -e 'select(.kind == "file" and .op == "read" and .action == "blocked"
+  jq_e 'select(.kind == "file" and .op == "read" and .action == "blocked"
               and .source == "fmod_ret" and .rule == "fmod-block")'     "$events" >/dev/null     || fail_scenario "$name" "no fmod_ret blocked file event" "$events"
   local blocked
   blocked="$(jq -s '[.[] | select(.kind == "file" and .action == "blocked")] | length' "$events")"
   [ "$blocked" -ge 1 ] || fail_scenario "$name" "blocked counter is zero" "$events"
-  jq -e 'select(.kind == "file" and .rule == "fmod-block"
+  jq_e 'select(.kind == "file" and .rule == "fmod-block"
               and .would_block == true and .break_glass == true)'     "$events" >/dev/null     || fail_scenario "$name" "break-glass fmod event is not marked would_block+break_glass" "$events"
-  jq -e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null     || fail_scenario "$name" "no agent event when break-glass was engaged" "$events"
+  jq_e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null     || fail_scenario "$name" "no agent event when break-glass was engaged" "$events"
   echo "==> [$name] PASS (events: $events)"
 }
 
@@ -1030,10 +1036,10 @@ run_enforce_audit_scenario() {
   sleep 1
   stop_agent
 
-  jq -e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
+  jq_e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
               and .action == "observed" and .would_block == true)' "$events" >/dev/null \
     || fail_scenario "$name" "no would_block file event" "$events"
-  jq -e 'select(.kind == "container_exec" and .action == "observed"
+  jq_e 'select(.kind == "container_exec" and .action == "observed"
               and .would_block == true)' "$events" >/dev/null \
     || fail_scenario "$name" "no would_block container_exec event" "$events"
   echo "==> [$name] PASS (events: $events)"
@@ -1067,14 +1073,14 @@ run_enforce_downgrade_scenario() {
   sleep 1
   stop_agent
 
-  jq -e 'select(.kind == "file" and .op == "read" and .source == "kprobe"
+  jq_e 'select(.kind == "file" and .op == "read" and .source == "kprobe"
               and .action == "observed" and .would_block == true)' "$events" >/dev/null \
     || fail_scenario "$name" "no downgraded kprobe file event" "$events"
-  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+  jq_e 'select(.kind == "agent" and .rule == "capabilities")
       | (.message | fromjson).plan.downgraded_rules | index("block-secret-read") != null' \
     "$events" >/dev/null \
     || fail_scenario "$name" "file rule is not reported as downgraded" "$events"
-  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+  jq_e 'select(.kind == "agent" and .rule == "capabilities")
       | (.message | fromjson).plan.downgraded_rules | index("no-ptrace") == null' \
     "$events" >/dev/null \
     || fail_scenario "$name" "file override downgraded the syscall rule" "$events"
@@ -1128,10 +1134,10 @@ PY
   sleep 1
   stop_agent
 
-  jq -e 'select(.kind == "syscall" and .syscall == "ptrace"
+  jq_e 'select(.kind == "syscall" and .syscall == "ptrace"
               and .action == "blocked" and .source == "kprobe")' "$events" >/dev/null \
     || fail_scenario "$name" "no blocked kprobe syscall event" "$events"
-  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+  jq_e 'select(.kind == "agent" and .rule == "capabilities")
       | (.message | fromjson).plan.syscalls_enforcement == "weak"' "$events" >/dev/null \
     || fail_scenario "$name" "plan does not report syscalls=weak" "$events"
   echo "==> [$name] PASS (events: $events)"
@@ -1162,10 +1168,10 @@ run_kill_scenario() {
   sleep 2
   stop_agent
 
-  jq -e 'select(.kind == "syscall" and .syscall == "bpf" and .action == "blocked")' \
+  jq_e 'select(.kind == "syscall" and .syscall == "bpf" and .action == "blocked")' \
     "$events" >/dev/null \
     || fail_scenario "$name" "no blocked bpf syscall event" "$events"
-  jq -e 'select(.kind == "agent" and ((.message // "") | test("killed=[1-9]")))' \
+  jq_e 'select(.kind == "agent" and ((.message // "") | test("killed=[1-9]")))' \
     "$events" >/dev/null \
     || fail_scenario "$name" "kernel killed counter is zero" "$events"
   echo "==> [$name] PASS (events: $events)"
@@ -1208,19 +1214,19 @@ static_binary_for_container() {
       ;;
   esac
   if [ -n "${OXMOAT_STATIC_BIN:-}" ]; then
-    file "$OXMOAT_STATIC_BIN" 2>/dev/null | grep -F 'statically linked' >/dev/null \
+    file "$OXMOAT_STATIC_BIN" 2>/dev/null | grep -E 'statically linked|static-pie linked' >/dev/null \
       || { echo "OXMOAT_STATIC_BIN=$OXMOAT_STATIC_BIN is not static" >&2; return 1; }
     printf '%s\n' "$OXMOAT_STATIC_BIN"
     return 0
   fi
   if [ -n "${OXMOAT_BIN:-}" ] \
-    && file "$OXMOAT_BIN" 2>/dev/null | grep -F 'statically linked' >/dev/null; then
+    && file "$OXMOAT_BIN" 2>/dev/null | grep -E 'statically linked|static-pie linked' >/dev/null; then
     printf '%s\n' "$OXMOAT_BIN"
     return 0
   fi
   candidate="$TARGET_DIR/$triple/release/oxmoat"
   if [ ! -x "$candidate" ] \
-    || ! file "$candidate" 2>/dev/null | grep -F 'statically linked' >/dev/null; then
+    || ! file "$candidate" 2>/dev/null | grep -E 'statically linked|static-pie linked' >/dev/null; then
     echo "==> building a static binary for the container scenario ($triple)" >&2
     "$ROOT/scripts/build-static.sh" --target "$triple" >&2 || return 1
   fi
@@ -1250,7 +1256,7 @@ run_health_scenario() {
 
   status="$(curl -sS -o "$work/readyz" -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/readyz")"
   [ "$status" = 200 ] || fail_scenario "$name" "/readyz returned $status" "$events"
-  jq -e '.files.method != "none" and (.transport | length > 0)' "$work/readyz" >/dev/null \
+  jq_e '.files.method != "none" and (.transport | length > 0)' "$work/readyz" >/dev/null \
     || fail_scenario "$name" "/readyz body is not the attach plan summary" "$events"
 
   curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.before"
@@ -1413,13 +1419,13 @@ EOF
   fi
   assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
 
-  $SUDO jq -e 'select(.kind == "agent" and .rule == "capabilities")
+  $SUDO jq_e 'select(.kind == "agent" and .rule == "capabilities")
       | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
     || fail_scenario "$name" "the attach plan did not select LSM file hooks" "$events"
-  $SUDO jq -e 'select(.kind == "exec"
+  $SUDO jq_e 'select(.kind == "exec"
       and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
     || fail_scenario "$name" "no exec event for /bin/true" "$events"
-  $SUDO jq -e --arg path "$work/watch/event.txt" 'select(.kind == "file"
+  $SUDO jq_e --arg path "$work/watch/event.txt" 'select(.kind == "file"
       and .op == "read" and .path == $path and .source == "lsm"
       and .process.comm == "cat")' "$events" >/dev/null \
     || fail_scenario "$name" "no LSM file read event from the unit" "$events"
@@ -1546,13 +1552,13 @@ run_container_image_scenario() {
   fi
   assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
 
-  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+  jq_e 'select(.kind == "agent" and .rule == "capabilities")
       | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
     || fail_scenario "$name" "the container did not reach the LSM attach plan" "$events"
-  jq -e 'select(.kind == "exec"
+  jq_e 'select(.kind == "exec"
       and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
     || fail_scenario "$name" "no host exec event on the container stdout" "$events"
-  jq -e --arg path "$pki/ca.key" 'select(.kind == "file" and .op == "read"
+  jq_e --arg path "$pki/ca.key" 'select(.kind == "file" and .op == "read"
       and .path == $path and .process.comm == "cat" and .source == "lsm")' "$events" >/dev/null \
     || fail_scenario "$name" "no host PKI read event on the container stdout" "$events"
 
@@ -1637,7 +1643,7 @@ run_degraded_scenario() {
     --attach-override files=kprobe --log-format json --listen "127.0.0.1:$port"
 
   body="$(curl -sS --max-time 2 "http://127.0.0.1:$port/readyz" || true)"
-  echo "$body" | jq -e '.files.degraded == true' >/dev/null \
+  echo "$body" | jq_e '.files.degraded == true' >/dev/null \
     || fail_scenario "$name" "/readyz does not report a degraded file plan" "$events"
   sleep 2
   if ! $SUDO kill -0 "$AGENT_PID" 2>/dev/null; then

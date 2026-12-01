@@ -176,6 +176,9 @@ pub struct Capabilities {
     pub fentry: bool,
     pub kprobe: bool,
     pub override_return: bool,
+    /// `fmod_ret/security_*` can be loaded and attached (BTF + BPF
+    /// trampolines; proven by try-load+attach in the loader, predicted here).
+    pub fmod_ret: bool,
     pub syscall_prefix: Option<SyscallPrefix>,
     pub ring_buffer: bool,
     pub d_path: bool,
@@ -220,6 +223,11 @@ impl Capabilities {
                 },
             ),
             ("fentry", self.fentry, "BTF trampolines".into()),
+            (
+                "fmod_ret",
+                self.fmod_ret,
+                "BPF_MODIFY_RETURN on security_* (needs trampolines)".into(),
+            ),
             ("kprobe", self.kprobe, "kprobe_events".into()),
             (
                 "override_return",
@@ -274,6 +282,7 @@ impl Capabilities {
 pub enum Method {
     None,
     Lsm,
+    FmodRet,
     Fentry,
     Kprobe,
     Tracepoint,
@@ -287,6 +296,7 @@ impl Method {
         match self {
             Self::None => "none",
             Self::Lsm => "lsm",
+            Self::FmodRet => "fmod_ret",
             Self::Fentry => "fentry",
             Self::Kprobe => "kprobe",
             Self::Tracepoint => "tracepoint",
@@ -338,7 +348,40 @@ pub enum Enforcement {
     None,
     /// Can block, but with caveats (kprobe + `bpf_override_return`, TOCTOU).
     Weak,
+    /// `fmod_ret/security_*`: same decision point as LSM, no `lsm=bpf`.
+    FmodRet,
     Strong,
+}
+
+/// How one rule's `block`/`kill` action is enforced on this kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforceMethod {
+    Lsm,
+    FmodRet,
+    KprobeOverride,
+    KillOnly,
+    Audit,
+}
+
+impl EnforceMethod {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lsm => "lsm",
+            Self::FmodRet => "fmod_ret",
+            Self::KprobeOverride => "kprobe_override",
+            Self::KillOnly => "kill",
+            Self::Audit => "audit",
+        }
+    }
+}
+
+/// Per-rule chosen rung (DESIGN §16). Reported by `/readyz` and `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleEnforceMethod {
+    pub rule: String,
+    pub method: EnforceMethod,
 }
 
 impl Enforcement {
@@ -388,6 +431,12 @@ pub struct AttachPlan {
     pub files_enforcement: Enforcement,
     pub exec_enforcement: Enforcement,
     pub syscalls_enforcement: Enforcement,
+    /// Whether the fmod_ret shells are part of the plan.
+    pub files_fmod: bool,
+    pub exec_fmod: bool,
+    pub syscalls_fmod: bool,
+    /// Chosen rung per enforce rule.
+    pub enforce_methods: Vec<RuleEnforceMethod>,
     /// Rules whose `block`/`kill` action must be downgraded to `observe`.
     pub downgraded_rules: Vec<String>,
 }
@@ -417,6 +466,7 @@ pub fn parse_attach_override(text: &str) -> Result<AttachOverride, String> {
             .ok_or_else(|| format!("attach override entry {entry:?} is not feature=method"))?;
         let method = match method.trim() {
             "lsm" => Method::Lsm,
+            "fmod" | "fmod_ret" => Method::FmodRet,
             "fentry" => Method::Fentry,
             "kprobe" => Method::Kprobe,
             "tp" | "tracepoint" => Method::Tracepoint,
@@ -438,6 +488,7 @@ pub fn parse_attach_override(text: &str) -> Result<AttachOverride, String> {
 fn supports(caps: &Capabilities, method: Method) -> bool {
     match method {
         Method::Lsm => caps.bpf_lsm_active,
+        Method::FmodRet => caps.fmod_ret,
         Method::Fentry => caps.fentry,
         Method::Kprobe => caps.kprobe,
         Method::Tracepoint => caps.tracepoints,
@@ -461,6 +512,8 @@ fn first_available(caps: &Capabilities, ladder: &[Method]) -> Method {
 fn file_enforcement(caps: &Capabilities) -> Enforcement {
     if caps.bpf_lsm_active {
         Enforcement::Strong
+    } else if caps.fmod_ret {
+        Enforcement::FmodRet
     } else {
         Enforcement::None
     }
@@ -469,6 +522,8 @@ fn file_enforcement(caps: &Capabilities) -> Enforcement {
 fn exec_enforcement(caps: &Capabilities) -> Enforcement {
     if caps.bpf_lsm_active {
         Enforcement::Strong
+    } else if caps.fmod_ret {
+        Enforcement::FmodRet
     } else {
         Enforcement::None
     }
@@ -477,6 +532,9 @@ fn exec_enforcement(caps: &Capabilities) -> Enforcement {
 fn syscall_enforcement(caps: &Capabilities) -> Enforcement {
     if caps.bpf_lsm_active {
         Enforcement::Strong
+    } else if caps.fmod_ret {
+        // Only ptrace/bpf/mount have an LSM hook this object can mirror.
+        Enforcement::FmodRet
     } else if caps.kprobe && caps.override_return {
         Enforcement::Weak
     } else {
@@ -491,13 +549,28 @@ fn blocks(action: RuleAction) -> bool {
 /// Choose the attach method for each feature (DESIGN §14.2).
 #[must_use]
 pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
-    let files_need_block = policy.file_rules.iter().any(|rule| blocks(rule.action));
+    let files_need_block = policy.file_rules.iter().any(|rule| blocks(rule.action))
+        || policy
+            .container_path_rules
+            .iter()
+            .any(|rule| blocks(rule.action));
     let exec_need_block = blocks(policy.container_exec.action);
+    let syscalls_need_block = policy.syscall_rules.iter().any(|rule| blocks(rule.action));
     let files_enforcement = file_enforcement(caps);
     let exec_enforcement = exec_enforcement(caps);
-    let syscalls_enforcement = syscall_enforcement(caps);
+    let mut syscalls_enforcement = syscall_enforcement(caps);
+    // A syscall rule with an integer argument condition cannot be decided by
+    // the ptrace/bpf/mount LSM hooks (they do not receive the arguments); the
+    // kprobe override can read them, so prefer that rung when available.
+    let has_arg_block = policy
+        .syscall_rules
+        .iter()
+        .any(|rule| blocks(rule.action) && rule.arg.is_some());
+    if has_arg_block && caps.kprobe && caps.override_return {
+        syscalls_enforcement = Enforcement::Weak;
+    }
 
-    let files = if files_need_block && files_enforcement == Enforcement::None {
+    let files = if files_need_block && !files_enforcement.can_block() {
         // No blocking method: still observe with the best rung and report why.
         let method = first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]);
         FeaturePlan::degraded(method, "no enforcement-capable file hook (needs BPF LSM)")
@@ -513,7 +586,7 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         }
     };
 
-    let exec = if exec_need_block && exec_enforcement == Enforcement::None {
+    let exec = if exec_need_block && !exec_enforcement.can_block() {
         let method = first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]);
         FeaturePlan::degraded(method, "no enforcement-capable exec hook (needs BPF LSM)")
     } else if exec_need_block {
@@ -566,12 +639,21 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         FeaturePlan::degraded(Method::None, "uprobes unavailable")
     };
 
-    let downgraded_rules = downgraded_rules(
+    let mut downgraded_rules = downgraded_rules(
         policy,
         files_enforcement,
         exec_enforcement,
         syscalls_enforcement,
     );
+    if has_arg_block && !(caps.kprobe && caps.override_return) {
+        for rule in &policy.syscall_rules {
+            if blocks(rule.action) && rule.arg.is_some() {
+                downgraded_rules.push(rule.rule.clone());
+            }
+        }
+        downgraded_rules.sort();
+        downgraded_rules.dedup();
+    }
 
     AttachPlan {
         exec,
@@ -593,6 +675,17 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         } else {
             PathSource::InodeOnly
         },
+        files_fmod: files_need_block && files_enforcement == Enforcement::FmodRet,
+        exec_fmod: exec_need_block && exec_enforcement == Enforcement::FmodRet,
+        syscalls_fmod: syscalls_need_block && syscalls_enforcement == Enforcement::FmodRet,
+        enforce_methods: rule_methods(
+            policy,
+            caps,
+            files_enforcement,
+            exec_enforcement,
+            syscalls_enforcement,
+            &downgraded_rules,
+        ),
         files_enforcement,
         exec_enforcement,
         syscalls_enforcement,
@@ -605,9 +698,78 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
 fn enforcement_for_method(caps: &Capabilities, feature: &str, method: Method) -> Enforcement {
     match method {
         Method::Lsm => Enforcement::Strong,
+        Method::FmodRet if caps.fmod_ret => Enforcement::FmodRet,
         Method::Kprobe if feature == "syscalls" && caps.override_return => Enforcement::Weak,
         _ => Enforcement::None,
     }
+}
+
+/// The rung each `block`/`kill` rule will use on this kernel.
+fn rule_methods(
+    policy: &CompiledPolicy,
+    caps: &Capabilities,
+    files: Enforcement,
+    exec: Enforcement,
+    syscalls: Enforcement,
+    downgraded: &[String],
+) -> Vec<RuleEnforceMethod> {
+    let mut out = Vec::new();
+    let mut push = |rule: &str, action: RuleAction, method: EnforceMethod| {
+        if action == RuleAction::Observe {
+            return;
+        }
+        let method = if downgraded.iter().any(|name| name == rule) {
+            EnforceMethod::Audit
+        } else {
+            method
+        };
+        out.push(RuleEnforceMethod {
+            rule: rule.to_owned(),
+            method,
+        });
+    };
+    let file_method = match files {
+        Enforcement::Strong => EnforceMethod::Lsm,
+        Enforcement::FmodRet => EnforceMethod::FmodRet,
+        Enforcement::Weak | Enforcement::None => EnforceMethod::Audit,
+    };
+    for rule in &policy.file_rules {
+        push(&rule.name, rule.action, file_method);
+    }
+    for rule in &policy.container_path_rules {
+        push(&rule.name, rule.action, file_method);
+    }
+    let exec_method = match exec {
+        Enforcement::Strong => EnforceMethod::Lsm,
+        Enforcement::FmodRet => EnforceMethod::FmodRet,
+        Enforcement::Weak | Enforcement::None => EnforceMethod::Audit,
+    };
+    push("container-exec", policy.container_exec.action, exec_method);
+    for rule in &policy.syscall_rules {
+        if rule.action == RuleAction::Observe {
+            continue;
+        }
+        let method = if rule.action == RuleAction::Kill {
+            EnforceMethod::KillOnly
+        } else if rule.arg.is_some() {
+            if caps.kprobe && caps.override_return {
+                EnforceMethod::KprobeOverride
+            } else {
+                EnforceMethod::Audit
+            }
+        } else {
+            match syscalls {
+                Enforcement::Strong => EnforceMethod::Lsm,
+                Enforcement::FmodRet => EnforceMethod::FmodRet,
+                Enforcement::Weak => EnforceMethod::KprobeOverride,
+                Enforcement::None => EnforceMethod::Audit,
+            }
+        };
+        push(&rule.rule, rule.action, method);
+    }
+    out.sort_by(|a, b| a.rule.cmp(&b.rule));
+    out.dedup_by(|a, b| a.rule == b.rule && a.method == b.method);
+    out
 }
 
 /// Rules that need `observe` downgrading for the given enforcement levels.
@@ -618,24 +780,24 @@ fn downgraded_rules(
     syscalls: Enforcement,
 ) -> Vec<String> {
     let mut downgraded = Vec::new();
-    if files != Enforcement::Strong {
+    if !files.can_block() {
         for rule in &policy.file_rules {
             if blocks(rule.action) {
                 downgraded.push(rule.name.clone());
             }
         }
     }
-    if files != Enforcement::Strong {
+    if !files.can_block() {
         for rule in &policy.container_path_rules {
             if blocks(rule.action) {
                 downgraded.push(rule.name.clone());
             }
         }
     }
-    if exec != Enforcement::Strong && blocks(policy.container_exec.action) {
+    if !exec.can_block() && blocks(policy.container_exec.action) {
         downgraded.push("container-exec".to_owned());
     }
-    if syscalls == Enforcement::None {
+    if !syscalls.can_block() {
         for rule in &policy.syscall_rules {
             if blocks(rule.action) && !downgraded.iter().any(|name| name == &rule.rule) {
                 downgraded.push(rule.rule.clone());
@@ -745,8 +907,28 @@ pub fn apply_override(
             );
             Ok(())
         };
-    apply("exec", overrides.exec, &mut plan.exec)?;
-    apply("files", overrides.files, &mut plan.files)?;
+    if overrides.exec == Some(Method::FmodRet) {
+        if !caps.fmod_ret {
+            return Err("--attach-override exec=fmod_ret: fmod_ret is not available".to_owned());
+        }
+        plan.exec_enforcement = Enforcement::FmodRet;
+        plan.exec_fmod = true;
+        // Observe with a hook that cannot veto on its own; the fmod shell is
+        // the only blocking path.
+        plan.exec = FeaturePlan::new(first_available(caps, &[Method::Kprobe, Method::Fentry]));
+    } else {
+        apply("exec", overrides.exec, &mut plan.exec)?;
+    }
+    if overrides.files == Some(Method::FmodRet) {
+        if !caps.fmod_ret {
+            return Err("--attach-override files=fmod_ret: fmod_ret is not available".to_owned());
+        }
+        plan.files_enforcement = Enforcement::FmodRet;
+        plan.files_fmod = true;
+        plan.files = FeaturePlan::new(first_available(caps, &[Method::Kprobe, Method::Fentry]));
+    } else {
+        apply("files", overrides.files, &mut plan.files)?;
+    }
     // `syscalls=kprobe` selects the weak enforcement fallback, not a
     // monitoring method: there is no kprobe syscall-monitoring program, so
     // monitoring stays on raw_tp/tp and only the verdict path changes.
@@ -764,10 +946,10 @@ pub fn apply_override(
 
     // Only the overridden feature changes enforcement; a file override must
     // not degrade syscall rules that keep their LSM hooks.
-    if overrides.files.is_some() {
+    if overrides.files.is_some() && overrides.files != Some(Method::FmodRet) {
         plan.files_enforcement = enforcement_for_method(caps, "files", plan.files.method);
     }
-    if overrides.exec.is_some() {
+    if overrides.exec.is_some() && overrides.exec != Some(Method::FmodRet) {
         plan.exec_enforcement = enforcement_for_method(caps, "exec", plan.exec.method);
     }
     if overrides.syscalls == Some(Method::Kprobe) {
@@ -779,12 +961,7 @@ pub fn apply_override(
     } else if overrides.syscalls.is_some() {
         plan.syscalls_enforcement = enforcement_for_method(caps, "syscalls", plan.syscalls.method);
     }
-    plan.downgraded_rules = downgraded_rules(
-        policy,
-        plan.files_enforcement,
-        plan.exec_enforcement,
-        plan.syscalls_enforcement,
-    );
+    refresh_methods(plan, policy, caps);
     Ok(())
 }
 
@@ -811,6 +988,34 @@ pub fn summary(plan: &AttachPlan) -> String {
         plan.exec_enforcement,
         plan.syscalls_enforcement,
     )
+}
+
+/// Recompute per-rule methods after a try-load+attach changed the rung.
+pub fn refresh_methods(plan: &mut AttachPlan, policy: &CompiledPolicy, caps: &Capabilities) {
+    plan.files_fmod = plan.files_enforcement == Enforcement::FmodRet
+        && (policy.file_rules.iter().any(|rule| blocks(rule.action))
+            || policy
+                .container_path_rules
+                .iter()
+                .any(|rule| blocks(rule.action)));
+    plan.exec_fmod =
+        plan.exec_enforcement == Enforcement::FmodRet && blocks(policy.container_exec.action);
+    plan.syscalls_fmod = plan.syscalls_enforcement == Enforcement::FmodRet
+        && policy.syscall_rules.iter().any(|rule| blocks(rule.action));
+    plan.downgraded_rules = downgraded_rules(
+        policy,
+        plan.files_enforcement,
+        plan.exec_enforcement,
+        plan.syscalls_enforcement,
+    );
+    plan.enforce_methods = rule_methods(
+        policy,
+        caps,
+        plan.files_enforcement,
+        plan.exec_enforcement,
+        plan.syscalls_enforcement,
+        &plan.downgraded_rules,
+    );
 }
 
 /// Whether the policy requires refusing to start because it cannot enforce.
@@ -907,6 +1112,7 @@ ffffffff81000200 T security_file_open
             bpf_lsm_compiled: true,
             trampolines: true,
             fentry: true,
+            fmod_ret: true,
             kprobe: true,
             override_return: false,
             syscall_prefix: Some(SyscallPrefix::Arm64),
@@ -978,8 +1184,30 @@ requireEnforcement: true
     }
 
     #[test]
-    fn ubuntu_with_block_rules_downgrades_and_blocks_start() {
+    fn ubuntu_with_block_rules_uses_fmod_ret_without_lsm() {
         let caps = caps_ubuntu_2404();
+        let compiled = policy(BLOCKING);
+        let attach = plan(&caps, &compiled);
+        assert_eq!(attach.files_enforcement, Enforcement::FmodRet);
+        assert_eq!(attach.exec_enforcement, Enforcement::FmodRet);
+        assert!(attach.files_fmod && attach.exec_fmod);
+        assert!(attach.downgraded_rules.is_empty());
+        assert!(enforcement_blocker(&compiled, &attach).is_none());
+        let method = |name: &str| {
+            attach
+                .enforce_methods
+                .iter()
+                .find(|entry| entry.rule == name)
+                .map(|entry| entry.method)
+        };
+        assert_eq!(method("pki"), Some(EnforceMethod::FmodRet));
+        assert_eq!(method("container-exec"), Some(EnforceMethod::FmodRet));
+    }
+
+    #[test]
+    fn no_fmod_ret_falls_back_and_downgrades() {
+        let mut caps = caps_ubuntu_2404();
+        caps.fmod_ret = false;
         let compiled = policy(BLOCKING);
         let attach = plan(&caps, &compiled);
         assert_eq!(attach.files_enforcement, Enforcement::None);
@@ -1091,8 +1319,22 @@ requireEnforcement: true
     }
 
     #[test]
+    fn forcing_a_lower_file_rung_clears_fmod_enforcement() {
+        let caps = caps_ubuntu_2404();
+        let compiled = policy(BLOCKING);
+        let overrides = parse_attach_override("files=kprobe").unwrap();
+        let mut attach = plan(&caps, &compiled);
+        assert!(attach.files_fmod);
+        apply_override(&mut attach, &overrides, &caps, &compiled).unwrap();
+        assert!(!attach.files_fmod);
+        assert_eq!(attach.files_enforcement, Enforcement::None);
+        assert!(attach.downgraded_rules.contains(&"pki".to_owned()));
+    }
+
+    #[test]
     fn syscall_block_uses_the_weak_kprobe_override_without_lsm() {
         let mut caps = caps_ubuntu_2404();
+        caps.fmod_ret = false;
         caps.override_return = true;
         let compiled = policy(BLOCKING);
         let attach = plan(&caps, &compiled);
@@ -1232,8 +1474,9 @@ containerExec:
             vec!["bin-drift", "token-read"]
         );
 
-        // Without BPF LSM the plan itself downgrades them.
-        let caps = caps_ubuntu_2404();
+        // Without BPF LSM or fmod_ret the plan itself downgrades them.
+        let mut caps = caps_ubuntu_2404();
+        caps.fmod_ret = false;
         let attach = plan(&caps, &compiled);
         assert!(attach.downgraded_rules.contains(&"bin-drift".to_owned()));
         assert!(attach.downgraded_rules.contains(&"token-read".to_owned()));

@@ -8,34 +8,10 @@
 use aya_ebpf::macros::{kprobe, lsm};
 use aya_ebpf::programs::{LsmContext, ProbeContext};
 use aya_ebpf::EbpfContext;
-use oxmoat_common::{event_source, lsm_class, rule_action, stats, Config, EPERM};
+use oxmoat_common::{event_source, lsm_class, rule_action, stats, EPERM};
 
+use crate::enforce_core::lsm_verdict;
 use crate::helpers;
-
-#[inline(always)]
-fn deny(config: &Config, value: Option<(u32, u8)>) -> bool {
-    let Some((action, scope)) = value else {
-        return false;
-    };
-    action == rule_action::BLOCK
-        && helpers::rule_scope_allows(config, scope)
-        && helpers::enforcement_active(config)
-}
-
-#[inline(always)]
-fn lsm_verdict(class: u32) -> i32 {
-    let Some(config) = helpers::config_ref() else {
-        return 0;
-    };
-    if helpers::is_agent() {
-        return 0;
-    }
-    let blocked = deny(config, helpers::lsm_enforcement(class));
-    if blocked {
-        helpers::bump(stats::BLOCKED);
-    }
-    helpers::verdict(blocked)
-}
 
 /// `PTRACE_MODE_ATTACH` bit. The same LSM hook also gates `/proc/<pid>/ns/*`
 /// reads with `PTRACE_MODE_READ_*`, so denying every invocation would break
@@ -102,6 +78,9 @@ pub fn syscall_block_kprobe(ctx: ProbeContext) -> i32 {
     // probe owns the blocked record. Read the arguments before overriding.
     let mut args = helpers::zeroed_args();
     helpers::syscall_args_from_regs(regs, config, &mut args);
+    if !helpers::enforce_arg_allows(nr, &args) {
+        return 0;
+    }
     crate::syscall::emit_record(nr, &args, event_source::KPROBE, true, config, ctx.as_ptr());
     helpers::bump(stats::BLOCKED);
     unsafe {

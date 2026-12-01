@@ -416,6 +416,7 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::File => "file",
         EventKind::Exec => "exec",
         EventKind::ContainerExec => "container_exec",
+        EventKind::Exit => "exit",
         EventKind::SshAuth => "ssh_auth",
         EventKind::SshSession => "ssh_session",
         EventKind::Agent => "agent",

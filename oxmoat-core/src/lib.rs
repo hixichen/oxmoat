@@ -4,6 +4,7 @@
 
 pub mod btf;
 pub mod caps;
+pub mod config;
 pub mod container;
 pub mod decode;
 pub mod detect;

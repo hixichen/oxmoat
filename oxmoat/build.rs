@@ -195,8 +195,17 @@ fn build_ebpf() {
         no_default_features: false,
         features: &[],
     };
-    if let Err(err) = aya_build::build_ebpf([package], aya_build::Toolchain::default()) {
-        println!("cargo::error=failed to build oxmoat-ebpf: {err:#}");
+    let fmod_dir = format!("{manifest_dir}/../oxmoat-ebpf-fmod");
+    println!("cargo:rerun-if-changed={fmod_dir}/src");
+    println!("cargo:rerun-if-changed={fmod_dir}/Cargo.toml");
+    let fmod = aya_build::Package {
+        name: "oxmoat-ebpf-fmod",
+        root_dir: &fmod_dir,
+        no_default_features: false,
+        features: &[],
+    };
+    if let Err(err) = aya_build::build_ebpf([package, fmod], aya_build::Toolchain::default()) {
+        println!("cargo::error=failed to build the eBPF objects: {err:#}");
         std::process::exit(1);
     }
     let out_dir = match std::env::var("OUT_DIR") {

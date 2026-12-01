@@ -103,11 +103,10 @@ fn assert_daemonset_invariants(daemonset: &Value) {
         .iter()
         .map(|value| value.as_str().unwrap())
         .collect();
-    assert!(args.contains(&"--policy"));
-    assert!(args.contains(&"/etc/oxmoat/policies/default.yaml"));
-    assert!(args.contains(&"--listen"));
-    assert!(args.contains(&"0.0.0.0:9464"));
-    assert!(args.contains(&"--stats-interval"));
+    assert!(args.contains(&"--config"));
+    assert!(args.contains(&"/etc/oxmoat/oxmoat.yaml"));
+    assert!(args.contains(&"--policy-dir"));
+    assert!(args.contains(&"/etc/oxmoat/policies"));
 
     let security = yaml(container, &["securityContext"]);
     assert!(bool_at(security, &["privileged"]));

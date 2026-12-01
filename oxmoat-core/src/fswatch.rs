@@ -151,10 +151,25 @@ pub fn matches(patterns: &[String], path: &Path) -> bool {
 /// Expand `patterns` against the live filesystem.
 #[tracing::instrument(skip_all, fields(patterns = patterns.len()))]
 pub fn expand(patterns: &[String]) -> Result<Expansion, WatchError> {
+    expand_with_excludes(patterns, &[])
+}
+
+/// Expand `patterns` and drop matches selected by `exclude_paths`
+/// (Tetragon `NotEqual` / `NotPrefix` translation).
+#[tracing::instrument(skip_all, fields(patterns = patterns.len(), excludes = exclude_paths.len()))]
+pub fn expand_with_excludes(
+    patterns: &[String],
+    exclude_paths: &[String],
+) -> Result<Expansion, WatchError> {
     let set = build_globset(patterns)?;
+    let excludes = if exclude_paths.is_empty() {
+        None
+    } else {
+        Some(build_globset(exclude_paths)?)
+    };
     let mut expansion = Expansion::default();
     for root in search_roots(patterns) {
-        walk(&root, &set, &mut expansion);
+        walk(&root, &set, excludes.as_ref(), &mut expansion);
     }
     Ok(expansion)
 }
@@ -197,7 +212,7 @@ fn search_roots(patterns: &[String]) -> BTreeSet<PathBuf> {
     roots
 }
 
-fn walk(root: &Path, set: &GlobSet, expansion: &mut Expansion) {
+fn walk(root: &Path, set: &GlobSet, excludes: Option<&GlobSet>, expansion: &mut Expansion) {
     let mut budget = MAX_ENTRIES;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -205,7 +220,7 @@ fn walk(root: &Path, set: &GlobSet, expansion: &mut Expansion) {
             continue;
         };
         let dir_key = inode_key(&metadata);
-        if set.is_match(&dir) {
+        if set.is_match(&dir) && !excludes.is_some_and(|exclude| exclude.is_match(&dir)) {
             expansion.inodes.insert(dir_key);
             expansion.paths.insert(dir_key, dir.clone());
         }
@@ -225,7 +240,7 @@ fn walk(root: &Path, set: &GlobSet, expansion: &mut Expansion) {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            if set.is_match(&path) {
+            if set.is_match(&path) && !excludes.is_some_and(|exclude| exclude.is_match(&path)) {
                 let key = inode_key(&metadata);
                 expansion.inodes.insert(key);
                 expansion.paths.insert(key, path.clone());
@@ -304,6 +319,24 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         File::create(path).unwrap();
+    }
+
+    #[test]
+    fn exclude_paths_remove_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let keep = root.join("keep");
+        let drop = root.join("drop");
+        write(&keep.join("a"));
+        write(&drop.join("b"));
+        let pattern = format!("{}/**", root.display());
+        let exclude = format!("{}/**", drop.display());
+        let all = expand(std::slice::from_ref(&pattern)).unwrap();
+        let filtered = expand_with_excludes(&[pattern], &[exclude]).unwrap();
+        assert!(all.inodes.contains(&key(&keep.join("a"))));
+        assert!(all.inodes.contains(&key(&drop.join("b"))));
+        assert!(filtered.inodes.contains(&key(&keep.join("a"))));
+        assert!(!filtered.inodes.contains(&key(&drop.join("b"))));
     }
 
     #[test]

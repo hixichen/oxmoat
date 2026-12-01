@@ -67,6 +67,7 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 
 | Claim | Check |
 |---|---|
+| file blocking works without `lsm=bpf` | vm-test `enforce-fmod-ret`: a `fmod_ret/security_file_open` shell returns EPERM with BPF LSM inactive; `doctor --load-all` verifies the 11 fmod_ret programs |
 | every program passes the verifier on supported kernels | `oxmoat doctor --load-all` on each kernel via `testbed/matrix/run.sh` (5.15, 6.3, 6.5, 6.7, 7.0) and on the 6.8 dev VM: 0 failed everywhere; only probe-predicted skips on 5.15 (no arm64 trampolines) |
 | programs vanish when the agent stops or is killed | vm-test leak checks after every scenario (`kill`, `systemd`, `container-image`) |
 | audit mode never blocks | vm-test `enforce-audit` (same rules, operations succeed, `would_block: true`) |
@@ -76,20 +77,27 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | the test suite itself cannot damage the host | `testbed/vm-test.sh` refuses to run if real `/etc/kubernetes/pki` exists, deletes only `mktemp` dirs under `/tmp/oxmoat-*` via `safe_rm_rf` (no mounts below, `--one-file-system`), never bind-mounts host system directories |
 
 Verifier report on the 6.8 baseline (`sudo oxmoat doctor --load-all --json`,
-36 embedded program variants, all loaded and unloaded without attaching):
+47 program variants — 36 in the main object plus 11 `fmod_ret` shells — all loaded and
+unloaded without attaching):
 
 | Metric | Value | Limit |
 |---|---|---|
-| program variants loaded | 36 (0 skipped, 0 failed) | — |
-| max verifier-processed instructions | 260,481 (`inode_setattr_lsm_idmap`, 26 %) | 1,000,000 (target ≤ 500,000) |
+| program variants loaded | 47 (0 skipped, 0 failed) | — |
+| max verifier-processed instructions | 260,446 (`inode_setattr_lsm_idmap`, 26 %) | 1,000,000 (target ≤ 500,000) |
 | max stack use (object instruction scan) | 200 B | 512 B |
 | max jited size | 15,480 B | — |
 | max translated (xlated) size | 20,152 B | — |
 
-Matrix (`testbed/matrix/run.sh`, static binary): 5.15 17 loaded / 19 skipped / 0 failed (9 PASS,
-11 SKIP, 0 FAIL); 6.3 17/19/0 with max 120,686 (9/11/0); 6.5 and 6.7 36/0/0 with max 199,251
-(20/0/0); 7.0 36/0/0 with max 201,173 (20/0/0); 6.8 36/0/0 with max 236,577 (20/0/0 with both
-binaries). Kernels before 5.16 do not expose `verified_insns`, so 5.15 reports no count.
+Matrix (`testbed/matrix/run.sh`, static binary): 5.15 17 loaded / 20 skipped / 0 failed (9 PASS,
+12 SKIP, 0 FAIL); 6.3 17/20/0 with max 150,934 (9/12/0); 6.5 and 6.7 47/0/0 with max 263,845
+(21/0/0); 7.0 47/0/0 with max 386,790 (21/0/0); 6.8 47/0/0 with max 260,446 (21/0/0 with both
+binaries). Kernels before 5.16 do not expose `verified_insns`, so 5.15 reports no count. The
+extra skip on 5.15/6.3 is the fmod_ret object, predicted unavailable without BPF trampolines.
+The `stock` row (Ubuntu 6.8 with `bpf` in `lsm=`) is 47/0/0 with max 260,446 and 21/0/0;
+`stock-nolsm` (same kernel, `bpf` removed from `lsm=`) is 36 loaded / 11 skipped / 0 failed (the
+11 are the LSM variants) with max 260,444 and 14 PASS / 7 SKIP / 0 FAIL. Its `enforce-fmod-ret`
+scenario PASSes: a `fmod_ret/security_file_open` shell denies the read with EPERM with BPF LSM
+inactive.
 
 The instruction count comes from `bpf_prog_info.verified_insns` (kernel ≥5.16);
 `oxmoat-core::verifier` also parses the verifier log's `processed N insns
@@ -106,6 +114,12 @@ expose it; the kernel's 512 B limit remains the hard bound.
   succeed). The previous failures were all *refusals to load*, never runtime instability.
 - Container path rules are capped at **12 prefixes** (DESIGN §19.1) to stay inside the verifier
   budget on 6.3; policies with more are rejected at validation time.
+- **`fmod_ret` needs BPF trampolines.** The `BPF_MODIFY_RETURN` shells are loaded only when
+  the probe predicts BTF + trampolines (arm64 ≥ 6.0, not the 6.3 `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS`
+  build); the loader then proves it with a real load+attach. Without them the file/exec rule
+  degrades to observe/kill and the syscall rung falls back to the kprobe override. The fmod
+  object is loaded through raw `bpf(2)` because aya 0.16 has no fmod_ret type; it reuses the main
+  object's maps and is subject to the same verifier and fail-open rules.
 - **Known kernel hazard: `bpf_override_return` on arm64 5.15.** On the 5.15.0 arm64 mainline kernel,
   the kprobe + `bpf_override_return` syscall rung **livelocks the guest** (all vCPUs at 100 %, SSH
   dead, no lockup report) the first time the override fires (a denied `ptrace`). Bisected by the

@@ -377,6 +377,10 @@ fn example_policies_compile_for_both_arches() {
             "test-container-paths.yaml",
             include_str!("../../../policies/test-container-paths.yaml"),
         ),
+        (
+            "test-fmod.yaml",
+            include_str!("../../../policies/test-fmod.yaml"),
+        ),
     ] {
         let policy = Policy::from_yaml_str(text).unwrap_or_else(|err| panic!("{name}: {err}"));
         for arch in Arch::ALL {

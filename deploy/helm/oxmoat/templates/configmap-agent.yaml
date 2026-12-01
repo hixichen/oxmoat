@@ -7,11 +7,19 @@ metadata:
     {{- include "oxmoat.labels" . | nindent 4 }}
 data:
   oxmoat.yaml: |
-    # Agent configuration. The M8 agent still takes these as flags on the
-    # command line; the file is mounted so M9's --config can adopt it without a
-    # chart change.
+    apiVersion: oxmoat.dev/v1alpha1
+    kind: AgentConfig
     mode: {{ .Values.mode }}
+    output:
+      - stdout
     listen: "{{ .Values.listen.address }}:{{ .Values.listen.port }}"
     statsInterval: {{ .Values.agentConfig.statsInterval }}
-    logLevel: {{ .Values.agentConfig.logLevel }}
-    logFormat: {{ .Values.agentConfig.logFormat }}
+    eventFormat: {{ .Values.agentConfig.eventFormat }}
+    policiesDir: /etc/oxmoat/policies
+    requireEnforcement: {{ .Values.agentConfig.requireEnforcement }}
+    detectors:
+      containerExec:
+        action: observe
+      ssh:
+        config: true
+        auth: true

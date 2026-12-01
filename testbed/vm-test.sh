@@ -184,6 +184,7 @@ cleanup() {
   fi
   safe_rm_rf /tmp/oxmoat-mnt 2>/dev/null || true
   safe_rm_rf /tmp/oxmoat-enforce 2>/dev/null || true
+  safe_rm_rf /tmp/oxmoat-fmod 2>/dev/null || true
 }
 
 # The PKI scenarios write fake keys into /etc/kubernetes/pki and a fake
@@ -230,6 +231,7 @@ caps_have() {
     tracepoint) cap_ok tracepoints ;;
     uprobe) cap_ok uprobes ;;
     override_return) cap_ok override_return ;;
+    fmod_ret) cap_ok fmod_ret ;;
     syscalls) cap_ok raw_tracepoint || cap_ok tracepoints ;;
     *) return 1 ;;
   esac
@@ -933,6 +935,53 @@ PY
   echo "==> [$name] PASS (events: $events)"
 }
 
+# fmod_ret is the enforcement rung when BPF LSM is inactive (stock-nolsm) or
+# when forced; prove a file open is denied with EPERM through BPF_MODIFY_RETURN.
+run_enforce_fmod_scenario() {
+  local name="enforce-fmod-ret"
+  skip_unless "$name" fmod_ret || return 0
+  local work events log secret="/tmp/oxmoat-fmod/secret"
+  work="$(mktemp -d "/tmp/oxmoat-enforce-fmod.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+
+  $SUDO mkdir -p /tmp/oxmoat-fmod
+  echo topsecret | $SUDO tee "$secret" >/dev/null
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log"     --policy policies/test-fmod.yaml --mode enforce --attach-override files=fmod_ret     --log-level info --log-format json
+
+  if $SUDO cat "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "fmod_ret did not deny the read" "$events"
+  fi
+  # A different file (not watched) must remain readable: no collateral denial.
+  if ! $SUDO cat /etc/hostname >/dev/null 2>&1; then
+    fail_scenario "$name" "unrelated file was denied" "$events"
+  fi
+  # Break-glass must disable the fmod_ret verdict too.
+  $SUDO kill -USR1 "$AGENT_PID"
+  sleep 0.5
+  if ! $SUDO cat "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "break-glass did not disable the fmod_ret verdict" "$events"
+  fi
+  sleep 1
+  echo "==> [$name] stopping agent"
+  stop_agent
+
+  jq -e 'select(.kind == "file" and .op == "read" and .action == "blocked"
+              and .source == "fmod_ret" and .rule == "fmod-block")'     "$events" >/dev/null     || fail_scenario "$name" "no fmod_ret blocked file event" "$events"
+  local blocked
+  blocked="$(jq -s '[.[] | select(.kind == "file" and .action == "blocked")] | length' "$events")"
+  [ "$blocked" -ge 1 ] || fail_scenario "$name" "blocked counter is zero" "$events"
+  jq -e 'select(.kind == "file" and .rule == "fmod-block"
+              and .would_block == true and .break_glass == true)'     "$events" >/dev/null     || fail_scenario "$name" "break-glass fmod event is not marked would_block+break_glass" "$events"
+  jq -e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null     || fail_scenario "$name" "no agent event when break-glass was engaged" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
 # Same policy in audit mode: nothing is denied, events carry would_block.
 run_enforce_audit_scenario() {
   local name="enforce-audit"
@@ -1618,6 +1667,7 @@ run_syscall_scenario syscall-raw raw_tp
 run_syscall_scenario syscall-tp tracepoint --attach-override syscalls=tp
 
 run_enforce_scenario
+run_enforce_fmod_scenario
 run_enforce_audit_scenario
 run_enforce_downgrade_scenario
 run_enforce_kprobe_override_scenario

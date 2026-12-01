@@ -32,16 +32,17 @@ policy. Taken after 10 s idle, then again after a 3,000-operation exec/file stor
 
 | Measure | glibc release | static musl |
 |---|---|---|
-| User-space RSS | **48.4 MiB** | **11.4 MiB** |
+| User-space RSS | **46.4 MiB** | **12.0 MiB** |
 | Kernel BPF maps (`memlock`) | **3.0 MiB** | **3.0 MiB** |
-| **Total** | **51.3 MiB** | **14.3 MiB** |
+| **Total** | **49.4 MiB** | **15.0 MiB** |
 | Threads | 2 | 2 |
-| % of the 256 MiB limit | 21 % | 6 % |
+| % of the 256 MiB limit | 19 % | 6 % |
 | 64 MiB goal | **met** | **met** |
 
 RSS varies by ±2 MiB between runs (allocator and page-cache state); the total stays far below
-both limits. Per matrix kernel (static binary, same policy, idle = after storm): 5.15 11.9 MiB (11.2 RSS + 0.6
-BPF); 6.3 13.5 (12.8 + 0.6); 6.5 14.2 (11.2 + 3.0); 6.7 14.3 (11.3 + 3.0); 7.0 15.4 (12.5 + 3.0).
+both limits. Per matrix kernel (static binary, same policy, idle = after storm): 5.15 12.4 MiB (11.7 RSS + 0.7
+BPF); 6.3 14.1 (13.4 + 0.7); 6.5 14.7 (11.8 + 3.0); 6.7 14.8 (11.8 + 3.0); 7.0 15.8 (12.8 + 3.0);
+stock 6.8 and stock-nolsm 15.0 (12.0 + 3.0).
 On 5.15 and 6.3 the summed fdinfo `memlock` is only 0.6 MiB although the same 2 MiB ring buffer is
 created. The cause is not confirmed: 6.3 is newer than 5.16, so "older kernels don't report it" does
 not explain both. Until it is, read those two BPF figures as a lower bound (≤ +2.4 MiB).
@@ -50,6 +51,9 @@ The glibc heap retains ≈ 35 MiB of freed arena even after `malloc_trim(0)`; mu
 blocks outright. This is an allocator difference, not a leak: both are flat under load. Kernel maps:
 2 MiB ring + 8,192 watch inodes, 512 cgroups and 1,024 executable allow entries with
 `BPF_F_NO_PREALLOC` (only live entries), 4,096 preallocated LRU rate buckets.
+
+M9 adds a second embedded object (`oxmoat-ebpf-fmod`, 1.3 MiB) to support `fmod_ret`; it is
+file-backed text, not heap, and the 6.8 measurement above (46.4 MiB RSS) already includes it.
 
 **Verdict: inside budget, goal met.**
 

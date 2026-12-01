@@ -40,14 +40,22 @@ metadata:
     helm.sh/chart: oxmoat-0.1.0
 data:
   oxmoat.yaml: |
-    # Agent configuration. The M8 agent still takes these as flags on the
-    # command line; the file is mounted so M9's --config can adopt it without a
-    # chart change.
+    apiVersion: oxmoat.dev/v1alpha1
+    kind: AgentConfig
     mode: audit
+    output:
+      - stdout
     listen: "0.0.0.0:9464"
     statsInterval: 60
-    logLevel: info
-    logFormat: json
+    eventFormat: oxmoat
+    policiesDir: /etc/oxmoat/policies
+    requireEnforcement: false
+    detectors:
+      containerExec:
+        action: observe
+      ssh:
+        config: true
+        auth: true
 ---
 # Source: oxmoat/templates/configmap-policies.yaml
 apiVersion: v1
@@ -182,7 +190,7 @@ spec:
         app.kubernetes.io/instance: oxmoat
       annotations:
         checksum/policies: c41524e9feee834f5f27febf1e0afca276b0d9b30ef41a9bf787228d0ca41bb0
-        checksum/config: 76879ce9acd2df6c3db2e646bcd62cae45e25ea02ef6d7ae8aea529b9c00e61b
+        checksum/config: ee1471415034b7f95879285d2b01bfd91069f134feac7bcc0e146853cb755dc4
     spec:
       hostPID: true
       serviceAccountName: oxmoat
@@ -200,18 +208,14 @@ spec:
           command: ["/oxmoat"]
           args:
             - run
-            - --policy
-            - /etc/oxmoat/policies/default.yaml
-            - --mode
-            - audit
+            - --config
+            - /etc/oxmoat/oxmoat.yaml
+            - --policy-dir
+            - /etc/oxmoat/policies
             - --log-format
             - json
             - --log-level
             - info
-            - --listen
-            - "0.0.0.0:9464"
-            - --stats-interval
-            - "60"
           ports:
             - name: metrics
               containerPort: 9464

@@ -10,8 +10,8 @@ use oxmoat_common::syscall_action;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ssh_file_rule, ContainerExec, FileOp, FileRule, Mode, Output, Policy, PolicyError, RuleAction,
-    Scope, Severity,
+    ssh_file_rule, ArgOperator, ContainerExec, FileOp, FileRule, Mode, Output, Policy, PolicyError,
+    RuleAction, Scope, Severity, SyscallArgMatch,
 };
 use crate::syscalls::Arch;
 
@@ -39,6 +39,19 @@ pub struct CompiledSyscallRule {
     pub nr: u16,
     pub scope: Scope,
     pub action: RuleAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg: Option<SyscallArgMatch>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress: bool,
+}
+
+/// `SYSCALL_ARG_MATCH` / `ENFORCE_ARG_MATCH` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledArgMatch {
+    pub nr: u16,
+    pub index: u8,
+    pub operator: ArgOperator,
+    pub value: u64,
 }
 
 /// `ENFORCE` map entry for a syscall with a `block`/`kill` rule.
@@ -61,10 +74,16 @@ pub struct CompiledFileRule {
     pub ops: Vec<FileOp>,
     pub ops_mask: u32,
     pub allow_exe: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_exe: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_paths: Vec<String>,
     pub action: RuleAction,
     pub severity: Severity,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress: bool,
 }
 
 /// `CONTAINER_PATH_RULES` entry.
@@ -76,6 +95,8 @@ pub struct CompiledContainerPathRule {
     pub ops_mask: u32,
     pub action: RuleAction,
     pub severity: Severity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress: bool,
 }
 
 impl CompiledContainerPathRule {
@@ -124,6 +145,12 @@ pub struct CompiledPolicy {
     pub syscall_rules: Vec<CompiledSyscallRule>,
     /// Per-syscall enforcement (`block`/`kill`) entries.
     pub syscall_enforcement: Vec<CompiledSyscallEnforcement>,
+    /// `SYSCALL_ARG_MATCH` entries (observation filter).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syscall_arg_matches: Vec<CompiledArgMatch>,
+    /// `ENFORCE_ARG_MATCH` entries (kprobe override filter).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforce_arg_matches: Vec<CompiledArgMatch>,
     pub file_rules: Vec<CompiledFileRule>,
     pub container_path_rules: Vec<CompiledContainerPathRule>,
     pub ssh: CompiledSsh,
@@ -141,19 +168,32 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
     let mut filter = BTreeMap::<u16, u8>::new();
 
     for name in &policy.syscalls.observe {
-        let nr = arch
-            .nr(name)
-            .ok_or_else(|| unavailable("syscalls.observe", name, arch))?;
+        let Some(nr) = arch.nr(name) else {
+            tracing::warn!(
+                arch = %arch,
+                syscall = %name,
+                "syscall does not exist on this architecture; skipped for this target"
+            );
+            continue;
+        };
         raise_level(&mut filter, nr, syscall_action::OBSERVE);
     }
 
     let mut syscall_rules = Vec::new();
     for rule in &policy.syscalls.rules {
         let scope = rule.scope.unwrap_or(policy.scope);
+        let mut emitted = 0usize;
         for name in &rule.syscalls {
-            let nr = arch
-                .nr(name)
-                .ok_or_else(|| unavailable(&rule.name, name, arch))?;
+            let Some(nr) = arch.nr(name) else {
+                tracing::warn!(
+                    rule = %rule.name,
+                    arch = %arch,
+                    syscall = %name,
+                    "syscall does not exist on this architecture; rule skipped for this target"
+                );
+                continue;
+            };
+            emitted += 1;
             raise_level(&mut filter, nr, rule.action.syscall_level());
             syscall_rules.push(CompiledSyscallRule {
                 rule: rule.name.clone(),
@@ -161,7 +201,12 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
                 nr,
                 scope,
                 action: rule.action,
+                arg: rule.arg,
+                suppress: rule.suppress,
             });
+        }
+        if emitted == 0 {
+            tracing::warn!(rule = %rule.name, arch = %arch, "rule has no syscalls on this architecture");
         }
     }
 
@@ -185,6 +230,7 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
                 ops_mask: ops_mask(&rule.ops),
                 action: rule.action,
                 severity: rule.severity,
+                suppress: rule.suppress,
             });
         }
     }
@@ -202,6 +248,24 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
             // Two scopes overlap on this syscall only when they cover every
             // task; a single map value cannot express a partial union.
             entry.1 = Scope::All;
+        }
+    }
+
+    let mut syscall_arg_matches = BTreeMap::<u16, CompiledArgMatch>::new();
+    let mut enforce_arg_matches = BTreeMap::<u16, CompiledArgMatch>::new();
+    for rule in &syscall_rules {
+        let Some(arg) = rule.arg else {
+            continue;
+        };
+        let entry = CompiledArgMatch {
+            nr: rule.nr,
+            index: arg.index,
+            operator: arg.operator,
+            value: arg.value,
+        };
+        syscall_arg_matches.entry(rule.nr).or_insert(entry);
+        if blocks(rule.action) {
+            enforce_arg_matches.entry(rule.nr).or_insert(entry);
         }
     }
 
@@ -225,6 +289,8 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
                 packed: oxmoat_common::pack_enforcement(rule_action(action), scope_value(scope)),
             })
             .collect(),
+        syscall_arg_matches: syscall_arg_matches.into_values().collect(),
+        enforce_arg_matches: enforce_arg_matches.into_values().collect(),
         file_rules,
         container_path_rules,
         ssh: CompiledSsh {
@@ -261,12 +327,6 @@ fn raise_level(filter: &mut BTreeMap<u16, u8>, nr: u16, level: u8) {
         .or_insert(level);
 }
 
-fn unavailable(rule: &str, name: &str, arch: Arch) -> PolicyError {
-    PolicyError::Invalid(format!(
-        "rule {rule:?}: syscall {name:?} is not available on {arch}"
-    ))
-}
-
 fn compile_file_rule(rule: &FileRule, id: u32, builtin: bool) -> CompiledFileRule {
     CompiledFileRule {
         id,
@@ -275,9 +335,12 @@ fn compile_file_rule(rule: &FileRule, id: u32, builtin: bool) -> CompiledFileRul
         ops: rule.ops.clone(),
         ops_mask: ops_mask(&rule.ops),
         allow_exe: rule.allow_exe.clone(),
+        match_exe: rule.match_exe.clone(),
+        exclude_paths: rule.exclude_paths.clone(),
         action: rule.action,
         severity: rule.severity,
         builtin,
+        suppress: rule.suppress,
     }
 }
 
@@ -401,17 +464,21 @@ syscalls:
     }
 
     #[test]
-    fn arch_specific_syscall_is_rejected() {
+    fn arch_specific_syscall_is_skipped_not_rejected() {
+        // DESIGN §23.1: `open` does not exist on aarch64; the policy stays
+        // valid and the syscall is skipped for that target with a WARN.
         let policy = parse(
             r#"
 syscalls:
   observe: [open]
 "#,
         );
-        let err = policy.compile(Arch::Aarch64).unwrap_err().to_string();
-        assert!(err.contains("open"), "{err}");
-        assert!(err.contains("aarch64"), "{err}");
-        assert!(policy.compile(Arch::X86_64).is_ok());
+        assert!(policy.compile(Arch::X86_64).unwrap().syscall_filter.len() == 1);
+        assert!(policy
+            .compile(Arch::Aarch64)
+            .unwrap()
+            .syscall_filter
+            .is_empty());
     }
 
     #[test]

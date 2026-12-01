@@ -14,13 +14,10 @@ image:
 # Global enforcement mode: audit (default) or enforce.
 mode: audit
 
-# Policies are a name -> YAML map so the chart works with the current native
-# `oxmoat.dev/v1alpha1 Policy` format and, from M9 on, with Tetragon
-# `TracingPolicy` documents without a values schema change.
-#
-# Until the agent grows --policy-dir (M9), the DaemonSet passes exactly one
-# policy file to --policy: policyName. Other entries are still rendered into
-# the mounted ConfigMap so an operator can switch without a chart release.
+# Policies are a name -> YAML map. Each entry is written to
+# /etc/oxmoat/policies/<name>.yaml and the agent loads the whole directory with
+# --policy-dir, so both native `oxmoat.dev/v1alpha1 Policy` and Tetragon
+# `cilium.io/v1alpha1 TracingPolicy` documents can be mixed.
 policyName: default
 policies:
   default: |
@@ -98,6 +95,9 @@ agentConfig:
   logLevel: info
   logFormat: json
   statsInterval: 60
+  # oxmoat | tetragon
+  eventFormat: oxmoat
+  requireEnforcement: false
 
 listen:
   address: 0.0.0.0

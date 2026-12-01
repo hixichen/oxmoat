@@ -1,0 +1,13 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ssh-auth
+spec:
+  uprobes:
+    - path: /lib/aarch64-linux-gnu/libpam.so.0
+      symbols:
+        - pam_authenticate
+        - pam_acct_mgmt
+      selectors:
+        - matchActions:
+            - action: Post

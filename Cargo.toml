@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["oxmoat-common", "oxmoat-core", "oxmoat", "oxmoat-ebpf"]
+members = ["oxmoat-common", "oxmoat-core", "oxmoat", "oxmoat-ebpf", "oxmoat-ebpf-fmod"]
 default-members = ["oxmoat-common", "oxmoat-core", "oxmoat"]
 
 [workspace.package]
@@ -43,6 +43,11 @@ strip = "debuginfo"
 
 # Debug line tables in the kernel object make verifier logs legible.
 [profile.release.package.oxmoat-ebpf]
+debug = 2
+codegen-units = 1
+strip = false
+
+[profile.release.package.oxmoat-ebpf-fmod]
 debug = 2
 codegen-units = 1
 strip = false

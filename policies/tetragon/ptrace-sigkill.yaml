@@ -1,0 +1,18 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ptrace-sigkill
+spec:
+  kprobes:
+    - call: sys_ptrace
+      syscall: true
+      args:
+        - index: 0
+          type: int
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Equal
+              values: ["16"]
+          matchActions:
+            - action: Sigkill

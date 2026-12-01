@@ -63,6 +63,9 @@ pub fn capabilities() -> Capabilities {
         bpf_lsm_compiled: config_flag(&config, "CONFIG_BPF_LSM"),
         trampolines,
         fentry: btf && trampolines && symbol("security_file_open"),
+        // Predicted here; the loader proves it with a real load+attach and
+        // degrades with a WARN when the verifier rejects the fmod_ret shell.
+        fmod_ret: btf && trampolines && symbol("security_file_open"),
         kprobe: kprobe_events().is_some() && symbol("security_file_open"),
         // arm64 < 6.0 has no BPF trampolines and the kprobe override path on
         // its syscall wrappers deadlocks the VM in the 5.15 matrix (the agent
@@ -198,6 +201,12 @@ pub fn doctor(policy: Option<CompiledPolicy>, load_all: bool, json: bool) -> Res
             PathSource::InodeOnly => "inode-only",
         },
     );
+    if !plan.enforce_methods.is_empty() {
+        println!("  enforcement rung per rule:");
+        for entry in &plan.enforce_methods {
+            println!("    {:<32} {}", entry.rule, entry.method.as_str());
+        }
+    }
     if !plan.downgraded_rules.is_empty() {
         println!(
             "  rules that cannot be enforced: {}",
@@ -216,7 +225,15 @@ pub fn doctor(policy: Option<CompiledPolicy>, load_all: bool, json: bool) -> Res
         println!("[warn] no BPF ring buffer; the PerfEventArray transport will be used");
     }
     if !capabilities.bpf_lsm_active {
-        println!("[warn] BPF LSM is not active; enforcement needs `lsm=...,bpf`");
+        if capabilities.fmod_ret {
+            println!(
+                "[warn] BPF LSM is not active; file/exec enforcement uses fmod_ret (trampolines)"
+            );
+        } else {
+            println!(
+                "[warn] BPF LSM is not active and fmod_ret is unavailable; enforcement degrades to observe/kill"
+            );
+        }
     }
     if !required_ok {
         bail!("required kernel features are missing");

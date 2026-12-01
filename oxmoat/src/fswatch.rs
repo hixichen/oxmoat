@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use aya::maps::{HashMap as BpfHashMap, MapData};
 use aya::Ebpf;
-use oxmoat_common::{consts, rule_action, InodeKey, WatchRule};
+use oxmoat_common::{consts, rule_action, watch_flags, InodeKey, WatchRule};
 use oxmoat_core::fswatch::{self, Expansion, RecentPaths, WatchDiff};
 use oxmoat_core::policy::CompiledPolicy;
 
@@ -25,9 +25,11 @@ struct Rule {
     id: u32,
     name: String,
     paths: Vec<String>,
+    exclude_paths: Vec<String>,
     ops_mask: u32,
     action: u32,
     allow_exe: Vec<String>,
+    match_exe: Vec<String>,
 }
 
 pub struct FileWatch {
@@ -58,9 +60,11 @@ impl FileWatch {
                     id: rule.id,
                     name: rule.name.clone(),
                     paths: rule.paths.clone(),
+                    exclude_paths: rule.exclude_paths.clone(),
                     ops_mask: rule.ops_mask,
                     action: rule.action.to_common(),
                     allow_exe: rule.allow_exe.clone(),
+                    match_exe: rule.match_exe.clone(),
                 })
                 .collect(),
             watch: watch.try_into().context("opening WATCH_INODES")?,
@@ -156,7 +160,7 @@ impl FileWatch {
         let mut desired = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for rule in &self.rules {
-            let expansion = match fswatch::expand(&rule.paths) {
+            let expansion = match fswatch::expand_with_excludes(&rule.paths, &rule.exclude_paths) {
                 Ok(expansion) => expansion,
                 Err(err) => {
                     tracing::warn!(rule = %rule.id, error = %err, "failed to expand watched paths");
@@ -173,7 +177,12 @@ impl FileWatch {
                     key,
                     WatchRule {
                         rule_id: rule.id,
-                        flags: rule.ops_mask,
+                        flags: rule.ops_mask
+                            | if rule.match_exe.is_empty() {
+                                0
+                            } else {
+                                watch_flags::REQUIRE_EXE
+                            },
                         action: rule.action,
                     },
                 );
@@ -226,14 +235,18 @@ impl FileWatch {
             let Some(bit) = rule_bit(rule.id) else {
                 continue;
             };
-            for path in &rule.allow_exe {
-                match path_inode(path) {
-                    Some(key) => *exe.entry(key).or_insert(0u32) |= bit,
-                    None => tracing::debug!(
+            for path in rule.allow_exe.iter().chain(rule.match_exe.iter()) {
+                let mut any = false;
+                for key in exe_inodes(path) {
+                    any = true;
+                    *exe.entry(key).or_insert(0u32) |= bit;
+                }
+                if !any {
+                    tracing::debug!(
                         rule = %rule.id,
                         path = %path,
-                        "allow_exe path is not present; rule has no allow entry yet"
-                    ),
+                        "exe filter path is not present; rule has no entry yet"
+                    );
                 }
             }
         }
@@ -258,6 +271,20 @@ fn rule_bit(rule_id: u32) -> Option<u32> {
     } else {
         Some(1u32 << (rule_id - 1))
     }
+}
+
+/// Inodes selected by an executable path or a prefix glob
+/// (`/usr/bin/**` from Tetragon `matchBinaries Prefix`).
+fn exe_inodes(pattern: &str) -> Vec<InodeKey> {
+    if pattern
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '[' | '{'))
+    {
+        return fswatch::expand(&[pattern.to_owned()])
+            .map(|expansion| expansion.inodes.into_iter().collect())
+            .unwrap_or_default();
+    }
+    path_inode(pattern).into_iter().collect()
 }
 
 fn path_inode(path: &str) -> Option<InodeKey> {

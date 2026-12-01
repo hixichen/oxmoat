@@ -9,8 +9,9 @@ use oxmoat_common::{
     SyscallEvent, CONTAINER_RULE_ID_BASE,
 };
 use oxmoat_core::caps::{AttachPlan, Capabilities};
+use oxmoat_core::config::EventFormat;
 use oxmoat_core::decode::{decode, Decoded};
-use oxmoat_core::detect::{detect_container_exec, ExecObservation, ExecSessions};
+use oxmoat_core::detect::{detect_with_filter, ExecObservation, ExecSessions};
 use oxmoat_core::event::{
     bytes_to_string, file_op_name, join_child_path, would_block, Action, Container, Event,
     EventKind, ExecInfo, Parent, Process, Severity,
@@ -39,6 +40,7 @@ struct FileRuleInfo {
     name: String,
     severity: Severity,
     action: RuleAction,
+    suppress: bool,
 }
 
 pub struct Handler {
@@ -49,12 +51,13 @@ pub struct Handler {
     /// In-container path rules, keyed by `CONTAINER_RULE_ID_BASE | index`.
     container_rules: HashMap<u32, FileRuleInfo>,
     /// `SYSCALL_FILTER` -> strongest policy rule that asked for the syscall.
-    syscall_rules: HashMap<u16, (String, RuleAction, Scope)>,
+    syscall_rules: HashMap<u16, (String, RuleAction, Scope, bool)>,
     /// Rules the attach plan downgraded to observe; their events carry
     /// `would_block` even in enforce mode (DESIGN §14.2).
     downgraded: HashSet<String>,
     host_pid_ns: u32,
     host_mnt_ns: u32,
+    event_format: EventFormat,
     arch: Arch,
     agent_tgid: u32,
     events_read: u64,
@@ -69,6 +72,7 @@ impl Handler {
         host_pid_ns: u32,
         host_mnt_ns: u32,
         telemetry: Arc<Telemetry>,
+        event_format: EventFormat,
     ) -> Result<Self> {
         let file_rules = compiled
             .file_rules
@@ -80,6 +84,7 @@ impl Handler {
                         name: rule.name.clone(),
                         severity: rule.severity,
                         action: rule.action,
+                        suppress: rule.suppress,
                     },
                 )
             })
@@ -88,9 +93,9 @@ impl Handler {
         for rule in &compiled.syscall_rules {
             let entry = syscall_rules
                 .entry(rule.nr)
-                .or_insert_with(|| (rule.rule.clone(), rule.action, rule.scope));
+                .or_insert_with(|| (rule.rule.clone(), rule.action, rule.scope, rule.suppress));
             if entry.1 == RuleAction::Observe && rule.action != RuleAction::Observe {
-                *entry = (rule.rule.clone(), rule.action, rule.scope);
+                *entry = (rule.rule.clone(), rule.action, rule.scope, rule.suppress);
             }
         }
         let container_rules = compiled
@@ -103,6 +108,7 @@ impl Handler {
                         name: rule.name.clone(),
                         severity: rule.severity,
                         action: rule.action,
+                        suppress: rule.suppress,
                     },
                 )
             })
@@ -111,13 +117,14 @@ impl Handler {
         Ok(Self {
             enricher: Enricher::new(),
             sessions: ExecSessions::new(),
-            sink: Sink::new(&compiled.output)?,
+            sink: Sink::new(&compiled.output, event_format)?,
             file_rules,
             container_rules,
             syscall_rules,
             downgraded,
             host_pid_ns,
             host_mnt_ns,
+            event_format,
             arch: compiled.arch,
             agent_tgid: std::process::id(),
             events_read: 0,
@@ -185,6 +192,17 @@ impl Handler {
                 if exit.hdr.tid == exit.hdr.pid {
                     self.sessions.on_exit(exit.hdr.pid);
                     self.enricher.forget(exit.hdr.pid);
+                    if self.event_format == EventFormat::Tetragon {
+                        // Tetragon consumers expect `process_exit`; the native
+                        // schema does not emit exit records.
+                        let process = self.enricher.process(&exit.hdr);
+                        let host = self.enricher.host().to_owned();
+                        let mut event = Event::new(EventKind::Exit, &host, process);
+                        event.source = source_name(exit.hdr.source).map(str::to_owned);
+                        event.container =
+                            self.enricher.container(exit.hdr.pid).map(Container::from);
+                        self.write_event(&event)?;
+                    }
                 }
                 Ok(())
             }
@@ -244,8 +262,7 @@ impl Handler {
             exe: process.exe.clone(),
             kernel_from_outside,
         };
-        let finding =
-            detect_container_exec(&observation, &compiled.container_exec.ignore_parent_comm);
+        let finding = detect_with_filter(&observation, &compiled.container_exec);
 
         let kind = if finding.is_some() {
             EventKind::ContainerExec
@@ -361,7 +378,10 @@ impl Handler {
         event.syscall_args =
             nr.and_then(|nr| describe_args(self.arch, nr, &syscall.args, &syscall.strs));
         if let Some(nr) = nr {
-            if let Some((rule, action, scope)) = self.syscall_rules.get(&nr) {
+            if let Some((rule, action, scope, suppress)) = self.syscall_rules.get(&nr) {
+                if *suppress {
+                    return Ok(());
+                }
                 let mnt_ns = event.process.mnt_ns.unwrap_or(0);
                 if scope.matches_mnt_ns(mnt_ns, self.host_mnt_ns) {
                     event.would_block = would_block(
@@ -402,6 +422,9 @@ impl Handler {
             );
             return Ok(());
         };
+        if rule.suppress {
+            return Ok(());
+        }
         let process = self.enricher.process(&file.hdr);
         let container = self.enricher.container(file.hdr.pid).map(Container::from);
         let host = self.enricher.host().to_owned();

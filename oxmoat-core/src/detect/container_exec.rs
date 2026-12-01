@@ -117,6 +117,29 @@ pub fn detect(observation: &ExecObservation, ignore_parent_comm: &[String]) -> O
     })
 }
 
+/// `detect`, scoped by the agent config's `containerExec` binary filters
+/// (Tetragon `matchBinaries` translation).
+#[must_use]
+pub fn detect_with_filter(
+    observation: &ExecObservation,
+    filter: &crate::policy::ContainerExec,
+) -> Option<Finding> {
+    if let Some(exe) = &observation.exe {
+        let path = std::path::Path::new(exe);
+        if !filter.binaries.is_empty() && !crate::fswatch::matches(&filter.binaries, path) {
+            return None;
+        }
+        if !filter.exclude_binaries.is_empty()
+            && crate::fswatch::matches(&filter.exclude_binaries, path)
+        {
+            return None;
+        }
+    } else if !filter.binaries.is_empty() {
+        return None;
+    }
+    detect(observation, &filter.ignore_parent_comm)
+}
+
 fn classify(parent_comm: &str) -> Injector {
     let comm = parent_comm.trim();
     if comm.starts_with("runc") || comm.starts_with("crun") || comm.starts_with("conmon") {

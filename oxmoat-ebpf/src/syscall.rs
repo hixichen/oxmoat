@@ -99,7 +99,7 @@ fn sys_enter_verdict(nr: u32, config: &Config) -> (bool, bool) {
 /// (`CONFIG.syscall_enforce_method == 2`). `sys_enter` then stays silent and
 /// the wrapper kprobe emits the blocked record with `source = kprobe`.
 #[inline(always)]
-pub(crate) fn override_owns(nr: u32, config: &Config) -> bool {
+pub(crate) fn override_owns(nr: u32, args: &[u64; 6], config: &Config) -> bool {
     if config.syscall_enforce_method != 2 {
         return false;
     }
@@ -108,6 +108,7 @@ pub(crate) fn override_owns(nr: u32, config: &Config) -> bool {
             action == rule_action::BLOCK
                 && helpers::rule_scope_allows(config, scope)
                 && helpers::enforcement_active(config)
+                && helpers::enforce_arg_allows(nr, args)
         }
         None => false,
     }
@@ -141,7 +142,10 @@ pub(crate) fn emit_record(
 
 #[inline(always)]
 fn emit_syscall(nr: u32, args: [u64; 6], source: u8, config: &Config, ctx: *mut c_void) {
-    if override_owns(nr, config) {
+    if !helpers::syscall_arg_allows(nr, &args) {
+        return;
+    }
+    if override_owns(nr, &args, config) {
         return;
     }
     let (blocked, killed) = sys_enter_verdict(nr, config);

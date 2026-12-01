@@ -30,6 +30,9 @@ pub mod consts {
     /// `LSM_ENFORCE: Array<u32>[4]`, packed action/scope per `lsm_class`.
     pub const LSM_ENFORCE_LEN: u32 = 4;
 
+    /// `SYSCALL_ARG_MATCH` / `ENFORCE_ARG_MATCH` length (one per syscall nr).
+    pub const ARG_MATCH_LEN: u32 = 512;
+
     /// Bounded user string slots carried by `SyscallEvent`.
     pub const SYSCALL_STR_BYTES: usize = 128;
     pub const SYSCALL_STR_SLOTS: usize = 3;
@@ -61,6 +64,10 @@ pub mod consts {
     pub const MAP_STATS: &str = "STATS";
     pub const MAP_ENFORCE: &str = "ENFORCE";
     pub const MAP_LSM_ENFORCE: &str = "LSM_ENFORCE";
+    /// Per-syscall integer argument conditions from Tetragon `matchArgs`.
+    pub const MAP_SYSCALL_ARG_MATCH: &str = "SYSCALL_ARG_MATCH";
+    /// Argument conditions for syscall rules enforced by `bpf_override_return`.
+    pub const MAP_ENFORCE_ARG_MATCH: &str = "ENFORCE_ARG_MATCH";
     /// Maximum number of file rules (each gets a bit in `EXE_ALLOW`).
     pub const MAX_FILE_RULES: usize = 32;
     pub const MAP_TP_OFFSETS: &str = "TP_OFFSETS";
@@ -99,6 +106,16 @@ pub mod syscall_action {
     pub const IGNORE: u8 = 0;
     pub const OBSERVE: u8 = 1;
     pub const ENFORCE: u8 = 2;
+}
+
+/// `WatchRule.flags` bits outside the operation mask.
+pub mod watch_flags {
+    /// Bits 8..15 hold the errno magnitude for `Override` rules.
+    pub const ERRNO_SHIFT: u32 = 8;
+    pub const ERRNO_MASK: u32 = 0xff << ERRNO_SHIFT;
+    /// The rule only matches when the current executable is in `EXE_ALLOW`
+    /// (Tetragon `matchBinaries In/Prefix`).
+    pub const REQUIRE_EXE: u32 = 1 << 31;
 }
 
 /// File operation bitmask (`WatchRule.flags`, `PathRule.ops_mask`).
@@ -290,6 +307,8 @@ pub mod event_source {
     pub const TRACEPOINT: u8 = 4;
     pub const RAW_TP: u8 = 5;
     pub const UPROBE: u8 = 6;
+    /// `BPF_MODIFY_RETURN` (fmod_ret) program.
+    pub const FMOD_RET: u8 = 7;
 }
 
 /// `SshAuthEvent.func` values: which libpam function returned.
@@ -315,6 +334,7 @@ pub const fn source_name(source: u8) -> Option<&'static str> {
         event_source::TRACEPOINT => Some("tracepoint"),
         event_source::RAW_TP => Some("raw_tp"),
         event_source::UPROBE => Some("uprobe"),
+        event_source::FMOD_RET => Some("fmod_ret"),
         _ => None,
     }
 }
@@ -795,6 +815,47 @@ pub struct PathRule {
     pub hash2: u64,
 }
 
+/// Integer argument condition for a syscall rule (Tetragon `matchArgs`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArgMatch {
+    /// 0 = no condition; 1 = enabled.
+    pub enabled: u8,
+    /// Operator value (`arg_match_op`).
+    pub op: u8,
+    /// Syscall argument index 0..5.
+    pub index: u8,
+    pub _pad: u8,
+    pub value: u64,
+}
+
+/// `ArgMatch.op` values.
+pub mod arg_match_op {
+    pub const EQUAL: u8 = 1;
+    pub const NOT_EQUAL: u8 = 2;
+    /// `(arg & value) != 0`.
+    pub const MASK: u8 = 3;
+}
+
+/// Whether `args` satisfies an `ArgMatch` (`None`/disabled always matches).
+#[must_use]
+pub const fn arg_match_allows(match_: ArgMatch, args: &[u64; 6]) -> bool {
+    if match_.enabled == 0 {
+        return true;
+    }
+    let index = match_.index as usize;
+    if index >= 6 {
+        return false;
+    }
+    let value = args[index];
+    match match_.op {
+        arg_match_op::EQUAL => value == match_.value,
+        arg_match_op::NOT_EQUAL => value != match_.value,
+        arg_match_op::MASK => value & match_.value != 0,
+        _ => false,
+    }
+}
+
 /// `RATE: LruHashMap<tgid, TokenBucket>` value.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -859,6 +920,8 @@ unsafe impl aya::Pod for InodeKey {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for WatchRule {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ArgMatch {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PathRule {}
@@ -887,6 +950,7 @@ const _: () = {
     assert!(size_of::<TpOffsets>() == 32);
     assert!(size_of::<InodeKey>() == 16);
     assert!(size_of::<WatchRule>() == 12);
+    assert!(size_of::<ArgMatch>() == 16);
     assert!(size_of::<PathRule>() == 152);
     assert!(size_of::<PathScratch>() == 2624 + consts::SCRATCH_PATH_BYTES);
     assert!(size_of::<TokenBucket>() == 32);
@@ -906,8 +970,35 @@ mod tests {
         assert_eq!(source_name(event_source::FENTRY), Some("fentry"));
         assert_eq!(source_name(event_source::KPROBE), Some("kprobe"));
         assert_eq!(source_name(event_source::TRACEPOINT), Some("tracepoint"));
+        assert_eq!(source_name(event_source::FMOD_RET), Some("fmod_ret"));
         assert_eq!(source_name(0), None);
         assert_eq!(source_name(0xff), None);
+    }
+
+    #[test]
+    fn arg_match_operators() {
+        let args = [7u64, 16, 0, 0, 0, 0];
+        let equal = ArgMatch {
+            enabled: 1,
+            op: arg_match_op::EQUAL,
+            index: 1,
+            _pad: 0,
+            value: 16,
+        };
+        assert!(arg_match_allows(equal, &args));
+        assert!(!arg_match_allows(ArgMatch { value: 17, ..equal }, &args));
+        let not_equal = ArgMatch {
+            op: arg_match_op::NOT_EQUAL,
+            ..equal
+        };
+        assert!(!arg_match_allows(not_equal, &args));
+        let mask = ArgMatch {
+            op: arg_match_op::MASK,
+            value: 0x10,
+            ..equal
+        };
+        assert!(arg_match_allows(mask, &args));
+        assert!(arg_match_allows(ArgMatch::default(), &args));
     }
 
     #[test]

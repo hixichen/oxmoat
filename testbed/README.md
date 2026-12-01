@@ -10,10 +10,10 @@ behind the eBPF claims.
 | Layer | Runs on | Command | What it proves |
 |---|---|---|---|
 | Unit (policy, decode, BTF, tracepoint formats, fswatch, detectors, new HTTP/metrics/health/verifier helpers) | any OS | `cargo test --workspace` (or `blaze test` for the fast loop) | Pure logic, parsing and limits, no kernel needed |
-| CLI contract | any OS | `cargo test -p oxmoat --test cli` | Exit codes, `policy check/compile`, `version`, Linux-only errors |
+| CLI contract | any OS | `cargo test -p oxmoat --test cli` | Exit codes, `policy check/translate/compile`, `version`, Linux-only errors |
 | Manifest/chart invariants | any OS | `cargo test -p oxmoat --test deploy_manifests` | hostPID, privileged/capabilities, read-only host mounts, probes, resources, policy compiles for both arches, golden chart render |
 | Helm lint/render | VM (helm 3.16.3) | `helm lint deploy/helm/oxmoat` and the render-vs-golden diff in `verify.sh` | The chart renders what `deploy/k8s` contains |
-| Verifier report | VM, root | `testbed/verifier-report.sh` | Every program variant passes the verifier; records processed insns, jited/xlated size and stack use |
+| Verifier report | VM, root | `testbed/verifier-report.sh` | Every program variant (main object + fmod_ret) passes the verifier; records processed insns, jited/xlated size and stack use |
 | VM end-to-end | VM, root | `testbed/vm-test.sh` | Real eBPF attach, events, enforcement, packaging, health endpoint |
 | Static binary | VM | `testbed/vm-test.sh` with `OXMOAT_BIN=target/<target>/release/oxmoat` | The musl/static artifact has the same behavior |
 | Kernel matrix | `oxmoat-matrix` Lima VM (repo read-only) | `testbed/matrix/run.sh` (see below) | every program loads (or is skipped by the probe) and every scenario PASSes or SKIPs with a reason on 5.15, 6.3, 6.5, 6.7, 7.0 (+ 6.8 dev VM) |
@@ -79,21 +79,24 @@ SUITE=0 testbed/matrix/run.sh         # boot + doctor + verifier report only (~4
 in the VM, and writes per-kernel `host.txt`, `doctor.txt`, `load-all.txt`, `suite.log` plus
 `summary.tsv` to `$OUT`. `summary.tsv` counts PASS, SKIP and FAIL separately.
 
-M8.5 results (static binary; scanned by `doctor --load-all`, whose per-program verifier log tail is
-printed under the table and included in `--json`):
+M9 results (static binary; scanned by `doctor --load-all`, whose per-program verifier log tail is
+printed under the table and included in `--json`; the count includes the 11 fmod_ret programs):
 
 | Kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
 |---|---|---|---|
-| 5.15 | 17 / 19 / 0 | not exposed before 5.16 | 9 / 11 / 0 |
-| 6.3 | 17 / 19 / 0 | 150,968 (15 %) | 9 / 11 / 0 |
-| 6.5 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
-| 6.7 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
-| 7.0 | 36 / 0 / 0 | 386,129 (39 %) | 20 / 0 / 0 |
-| 6.8 (dev VM) | 36 / 0 / 0 | 260,481 (26 %) | 20 / 0 / 0 (release + static) |
+| 5.15 | 17 / 20 / 0 | not exposed before 5.16 | 9 / 12 / 0 |
+| 6.3 | 17 / 20 / 0 | 150,934 (15 %) | 9 / 12 / 0 |
+| 6.5 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
+| 6.7 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
+| 7.0 | 47 / 0 / 0 | 386,790 (39 %) | 21 / 0 / 0 |
+| stock (6.8 + lsm=bpf) | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 |
+| stock-nolsm (6.8, no bpf in lsm=) | 36 / 11 / 0 | 260,444 (26 %) | 14 / 7 / 0 (`enforce-fmod-ret` PASS) |
+| 6.8 (dev VM) | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 (release + static) |
 
-On 5.15 and 6.3 arm64 the 19 skips are predicted by the probe: LSM and fentry need working BPF
-trampolines (arm64 ≥ 6.0, and Ubuntu mainline 6.3's `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build
-returns ENOTSUPP). Scenarios that need those features report `SKIP: kernel lacks <feature>` instead of failing;
+On 5.15 and 6.3 arm64 the 20 skips are predicted by the probe: LSM, fentry and fmod_ret need
+working BPF trampolines (arm64 ≥ 6.0, and Ubuntu mainline 6.3's
+`CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build returns ENOTSUPP). Scenarios that need those features
+report `SKIP: kernel lacks <feature>` instead of failing;
 the `degraded` scenario asserts that a forced `files=kprobe` plan starts, serves `/readyz` with
 `"degraded": true`, and keeps running. Root causes and design changes: DESIGN §19.1, SAFETY §4.
 
@@ -111,6 +114,7 @@ the static binary run every scenario.
 | `syscall-raw`, `syscall-tp` | raw tracepoint and tracepoint fallback; decoded `unshare`/`setns`/`mount`; per-tgid rate limiting and drop stats |
 | `enforce` | LSM file block (with `allow_exe`), ptrace EPERM, container-exec block, break-glass disables the verdict, blocked counters |
 | `enforce-audit` | the same rules in audit mode never deny; events carry `would_block` |
+| `enforce-fmod-ret` | a file open is denied with EPERM by a `fmod_ret/security_file_open` shell when BPF LSM is inactive (or forced); the blocked event carries `source=fmod_ret`; SKIPs with the probe reason where trampolines are missing |
 | `enforce-kprobe-downgrade` | without BPF LSM a block rule is downgraded to observe and reports `would_block` |
 | `enforce-kprobe-override` | syscall rules use `kprobe` + `bpf_override_return` when forced |
 | `kill` | `Sigkill` rules terminate the task and the kernel kill counter rises |

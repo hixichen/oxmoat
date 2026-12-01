@@ -22,6 +22,7 @@ SHIM
   chmod 0755 /usr/local/sbin/run-parts
 fi
 grep -vE '^\s*(#|$)' "$here/kernels.txt" | while read -r ver dir; do
+  [ "$dir" = - ] && continue   # distro kernel (e.g. stock / stock-nolsm): nothing to download
   if dpkg-query -W -f="${Status}" "linux-image-unsigned-${ver}.0-*-generic" 2>/dev/null | grep -q "install ok installed"; then
     echo "== $ver already installed"; continue
   fi

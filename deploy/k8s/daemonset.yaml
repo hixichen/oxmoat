@@ -43,18 +43,14 @@ spec:
           command: ["/oxmoat"]
           args:
             - run
-            - --policy
-            - /etc/oxmoat/policies/default.yaml
-            - --mode
-            - audit
+            - --config
+            - /etc/oxmoat/oxmoat.yaml
+            - --policy-dir
+            - /etc/oxmoat/policies
             - --log-format
             - json
             - --log-level
             - info
-            - --listen
-            - "0.0.0.0:9464"
-            - --stats-interval
-            - "60"
           ports:
             - name: metrics
               containerPort: 9464

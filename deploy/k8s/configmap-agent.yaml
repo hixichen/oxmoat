@@ -11,11 +11,19 @@ metadata:
     helm.sh/chart: oxmoat-0.1.0
 data:
   oxmoat.yaml: |
-    # Agent configuration. The M8 agent still takes these as flags on the
-    # command line; the file is mounted so M9's --config can adopt it without a
-    # chart change.
+    apiVersion: oxmoat.dev/v1alpha1
+    kind: AgentConfig
     mode: audit
+    output:
+      - stdout
     listen: "0.0.0.0:9464"
     statsInterval: 60
-    logLevel: info
-    logFormat: json
+    eventFormat: oxmoat
+    policiesDir: /etc/oxmoat/policies
+    requireEnforcement: false
+    detectors:
+      containerExec:
+        action: observe
+      ssh:
+        config: true
+        auth: true

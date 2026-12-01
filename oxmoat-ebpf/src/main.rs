@@ -14,9 +14,15 @@
 #[cfg(target_arch = "bpf")]
 mod enforce;
 #[cfg(target_arch = "bpf")]
+mod enforce_core;
+#[cfg(target_arch = "bpf")]
 mod exec;
 #[cfg(target_arch = "bpf")]
+mod exec_core;
+#[cfg(target_arch = "bpf")]
 mod file;
+#[cfg(target_arch = "bpf")]
+mod file_core;
 #[cfg(target_arch = "bpf")]
 mod helpers;
 #[cfg(target_arch = "bpf")]
@@ -31,10 +37,10 @@ use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, PerfEventArray, Ri
 #[cfg(target_arch = "bpf")]
 use oxmoat_common::{
     consts::{
-        CONTAINER_PATH_RULES_MAX, ENFORCE_LEN, EVENTS_BUFFER_BYTES, LSM_ENFORCE_LEN, STATS_LEN,
-        SYSCALL_FILTER_LEN,
+        ARG_MATCH_LEN, CONTAINER_PATH_RULES_MAX, ENFORCE_LEN, EVENTS_BUFFER_BYTES, LSM_ENFORCE_LEN,
+        STATS_LEN, SYSCALL_FILTER_LEN,
     },
-    Config, InodeKey, PathRule, PathScratch, TokenBucket, TpOffsets, WatchRule,
+    ArgMatch, Config, InodeKey, PathRule, PathScratch, TokenBucket, TpOffsets, WatchRule,
 };
 
 /// Loader-provided configuration and BTF-resolved field offsets.
@@ -79,6 +85,16 @@ pub(crate) static ENFORCE: Array<u32> = Array::with_max_entries(ENFORCE_LEN, 0);
 #[cfg(target_arch = "bpf")]
 #[map]
 pub(crate) static LSM_ENFORCE: Array<u32> = Array::with_max_entries(LSM_ENFORCE_LEN, 0);
+
+/// Integer argument filter for syscall observation (Tetragon `matchArgs`).
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static SYSCALL_ARG_MATCH: Array<ArgMatch> = Array::with_max_entries(ARG_MATCH_LEN, 0);
+
+/// Integer argument filter for the kprobe override verdict.
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static ENFORCE_ARG_MATCH: Array<ArgMatch> = Array::with_max_entries(ARG_MATCH_LEN, 0);
 
 /// In-container path prefix rules: evaluated from the task root whenever the
 /// task is in a non-host mount namespace (DESIGN §5.5).

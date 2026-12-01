@@ -18,6 +18,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya.workspace = true
+aya-obj.workspace = true
 libc.workspace = true
 aya-log.workspace = true
 oxmoat-common = { workspace = true, features = ["user"] }

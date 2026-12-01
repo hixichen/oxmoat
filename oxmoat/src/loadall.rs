@@ -104,6 +104,24 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
         }
     }
 
+    if let Some(btf) = btf.as_ref() {
+        for report in crate::fmod::verify(btf, capabilities) {
+            reports.push(ProgramReport {
+                name: format!("fmod:{}", report.name),
+                kind: "fmod_ret".to_owned(),
+                attach: None,
+                status: report.status.to_owned(),
+                reason: report.reason,
+                processed_insns: report.processed_insns,
+                limit_insns: report.processed_insns.map(|_| INSN_LIMIT),
+                stack_bytes: None,
+                jited_bytes: None,
+                xlated_bytes: None,
+                verifier_log: Vec::new(),
+            });
+        }
+    }
+
     emit(&reports, capabilities, json)?;
 
     // Explicit unload: every loaded program is freed before the process exits

@@ -1,0 +1,19 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: read-only-kubelet
+spec:
+  kprobes:
+    - call: security_path_truncate
+      args:
+        - index: 0
+          type: path
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values:
+                - /var/lib/kubelet/pki
+          matchActions:
+            - action: Override
+              argError: -1

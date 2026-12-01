@@ -844,6 +844,24 @@ pub(crate) fn rule_scope_allows(config: &Config, scope: u8) -> bool {
     }
 }
 
+/// Whether the syscall observation filter (`SYSCALL_ARG_MATCH`) allows `nr`.
+#[inline(always)]
+pub(crate) fn syscall_arg_allows(nr: u32, args: &[u64; 6]) -> bool {
+    match crate::SYSCALL_ARG_MATCH.get_ptr(nr) {
+        Some(match_) => oxmoat_common::arg_match_allows(unsafe { *match_ }, args),
+        None => true,
+    }
+}
+
+/// Whether the kprobe override argument filter (`ENFORCE_ARG_MATCH`) allows `nr`.
+#[inline(always)]
+pub(crate) fn enforce_arg_allows(nr: u32, args: &[u64; 6]) -> bool {
+    match crate::ENFORCE_ARG_MATCH.get_ptr(nr) {
+        Some(match_) => oxmoat_common::arg_match_allows(unsafe { *match_ }, args),
+        None => true,
+    }
+}
+
 /// Packed `(action, scope)` for a syscall number from `ENFORCE`.
 #[inline(always)]
 pub(crate) fn syscall_enforcement(nr: u32) -> Option<(u32, u8)> {

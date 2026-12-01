@@ -843,6 +843,39 @@ binary drift, serviceaccount token read). Each has a golden translation test.
 (`KPROBE_ACTION_POST|OVERRIDE|SIGKILL`), `policy_name`, `node_name`, `time`. Oxmoat-only fields
 go under `oxmoat{source, rule, would_block, break_glass}`. Golden tests per event kind.
 
+**Implementation note (M9).** `oxmoat-core::policy::tetragon` parses the subset with
+`deny_unknown_fields` plus a shape pre-pass that reports the exact YAML path of the first
+unsupported field. Translation lowers a selector to a native `FileRule` / `ContainerPathRule` /
+`SyscallRule` / `containerExec`:
+- `matchArgs` path operators become globs (`Equal`, `Prefix`, `Postfix`) or `exclude_paths`
+  (`NotEqual`, `NotPrefix`, `NotPostfix`); in-container selectors accept only `Equal`/`Prefix`
+  because `CONTAINER_PATH_RULES` has no exclusion set.
+- `matchBinaries In`/`Prefix` compile to `match_exe` and set `watch_flags::REQUIRE_EXE`; `NotIn`/
+  `NotPrefix` use the existing `allow_exe` exemption set. `followChildren` is accepted but each
+  process is matched by its own executable (descendants are separate execs); the translation
+  report states this.
+- `matchActions Override` with a negative `argError` is a block. Every errno is returned as
+  EPERM because the single verdict path returns `-EPERM`; a different negative value is reported
+  as a note in the translation report. `NoPost` marks the rule `suppress`, so the kernel decision
+  runs but user space emits no event.
+- Integer `matchArgs` on syscall rules compile to `SYSCALL_ARG_MATCH` (observation) and
+  `ENFORCE_ARG_MATCH` (kprobe override). The ptrace/bpf/mount LSM hooks do not receive the
+  syscall arguments, so a block rule with an argument condition selects the kprobe override rung
+  when available and downgrades otherwise.
+- `occurrences` of `metadata.name` are kept as the rule prefix `<policy>/<n>`; the annotation
+  `oxmoat.dev/mode: audit` forces audit.
+
+`policy check`/`policy translate` print the report; `policies/tetragon/` holds the 16-policy
+corpus and `include_str!` tests compile every document for both architectures. Unsupported
+fields are never ignored.
+
+**Implementation note (M9): AgentConfig and documents.** `oxmoat-core::config` parses
+`kind: AgentConfig` (mode, sinks, listen, stats interval, ring buffer, event format, policies
+directory, `requireEnforcement`, and the `containerExec`/`ssh` detectors). `--config` supplies
+agent settings; `--policy` (repeatable) and `--policy-dir` supply rule documents, and multi-document
+YAML is merged with the most conservative mode winning. `--event-format oxmoat|tetragon` selects
+the sink renderer (`oxmoat-core::event::tetragon`); the default stays the native schema.
+
 ---
 
 ## 16. Enforcement method ladder (per probed kernel)
@@ -870,6 +903,20 @@ Enforcement is chosen **per rule** from what the probe found; nothing is assumed
   decided.
 - Tests: pure plan tests for every capability combination; VM scenarios force each rung with
   `--attach-override` (`files=fmod_ret`, `syscalls=kprobe`, `…=kill`) and assert EPERM/kill.
+
+**Implementation note (M9).** `caps::plan` records `EnforceMethod {Lsm, FmodRet, KprobeOverride,
+KillOnly, Audit}` per rule and `/readyz`, `doctor` and the translation report print it. The
+fmod_ret shells live in a separate crate (`oxmoat-ebpf-fmod`) built by `aya-build`; aya 0.16 has
+no fmod_ret program type, so `oxmoat/src/fmod.rs` loads that object with raw `bpf(2)`
+(`BPF_PROG_LOAD` with `expected_attach_type = BPF_MODIFY_RETURN`, then
+`BPF_RAW_TRACEPOINT_OPEN`). The object is parsed and relocated by `aya-obj` (the same linker aya
+uses): map symbols resolve to the **main object's** existing map fds found by scanning
+`/proc/self/fd`, and BPF-to-BPF calls are linked normally. The try-load+attach is the authority:
+a failed shell degrades the affected rules (or falls back to the kprobe override for syscalls)
+with a WARN, and `--attach-override files=fmod_ret` selects a kprobe/fentry observe hook so the
+fmod shell is the only blocking path. `inode_setattr` attaches only the `(dentry, attr)` or
+`(idmap, dentry, attr)` variant that matches the kernel BTF signature. The fmod object is
+verified by `doctor --load-all` like every other program.
 
 
 ### 16.1 Audit and enforce modes
@@ -989,19 +1036,22 @@ builds, sha256-verified against the mainline `CHECKSUMS`), plus the dev VM's 6.8
 | 6.8 | 36 | — | max 870,776 processed instructions (87 % of the budget). |
 | 7.0 | 35 | `inode_rename_lsm` | exceeded 1,000,000 processed instructions (E2BIG): the container path walk, prefix hashing and 64-rule loop were inlined twice (old and new dentry). |
 
-**After M8.5** (`doctor --load-all`, static binary):
+**After M9** (`doctor --load-all`, static binary; the 47 programs include the 11 fmod_ret
+shells):
 
 | Kernel | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL |
 |---|---|---|---|
-| 5.15 | 17 / 19 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 9 / 11 / 0 |
-| 6.3 | 17 / 19 / 0 | 150,968 (15 %) | 9 / 11 / 0 |
-| 6.5 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
-| 6.7 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
-| 7.0 | 36 / 0 / 0 | 386,129 (39 %) | 20 / 0 / 0 |
-| 6.8 | 36 / 0 / 0 | 260,481 (26 %) | 20 / 0 / 0 (release + static) |
+| 5.15 | 17 / 20 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 9 / 12 / 0 |
+| 6.3 | 17 / 20 / 0 | 150,934 (15 %) | 9 / 12 / 0 |
+| 6.5 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
+| 6.7 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
+| 7.0 | 47 / 0 / 0 | 386,790 (39 %) | 21 / 0 / 0 |
+| stock 6.8 (lsm=bpf) | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 |
+| stock-nolsm (no bpf in lsm=) | 36 / 11 / 0 | 260,444 (26 %) | 14 / 7 / 0 |
+| 6.8 dev VM | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 (release + static) |
 
-The 19 skips on 5.15 and 6.3 are predicted by the probe: all LSM and fentry variants (no arm64
-trampolines before 6.0; Ubuntu mainline 6.3 returns ENOTSUPP because of
+The 20 skips on 5.15 and 6.3 are predicted by the probe: all LSM, fentry and fmod_ret variants
+(no arm64 trampolines before 6.0; Ubuntu mainline 6.3 returns ENOTSUPP because of
 `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS`). The plan selects `files=kprobe`, `exec=tracepoint`,
 `syscalls=raw_tp` (and no override rung), and the vm-test reports exactly those scenarios as SKIP
 with the missing feature, instead of FAIL.

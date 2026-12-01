@@ -1,8 +1,13 @@
 #!/bin/bash
-# Select the kernel for the next boot: boot-kernel.sh <version-prefix, e.g. 6.5 or stock>
+# Select the kernel for the next boot: boot-kernel.sh <version-prefix, e.g. 6.5 or stock>[-nolsm]
+# A "-nolsm" suffix boots the same kernel with `bpf` removed from lsm= (BPF LSM inactive).
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 want="$1"
+lsm="lockdown,capability,landlock,yama,apparmor,bpf"
+case "$want" in *-nolsm) want="${want%-nolsm}"; lsm="${lsm%,bpf}";; esac
+printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=%s"\n' "$lsm" \
+  > /etc/default/grub.d/99-bpf-lsm.cfg
 if [ "$want" = stock ]; then
   rel=$(ls /boot/vmlinuz-*-generic | sed 's#/boot/vmlinuz-##' | grep -vE -- '-0[0-9]{5}-' | sort -V | tail -1)
 else

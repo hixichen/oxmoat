@@ -56,13 +56,14 @@ that limit). Details: [MEMORY.md](MEMORY.md).
 ## Roadmap
 
 Designed in [DESIGN.md](DESIGN.md), not implemented yet:
-- **M9** Tetragon `TracingPolicy`-compatible policies (§15), Tetragon event format, per-policy/per-rule
-  audit ↔ enforce modes switchable at runtime with a promotion report (§16.1), enforcement ladder with
+- **M9 (done)** Tetragon `TracingPolicy`-compatible policies and translation report (§15), Tetragon
+  event format, `AgentConfig`, policy directories, and the per-rule enforcement ladder with
   `fmod_ret` so file blocking works without `lsm=bpf` (§16).
 - **M10** comprehensive tests: property, fuzz, golden, fault injection, false-positive, performance,
   soak, kernel matrix, coverage (§12.1).
 - **M11** process snapshot & drift alerts (§20), container-escape detection (§21), listening-port
-  monitoring with "widely open" flagging (§22).
+  monitoring with "widely open" flagging (§22), and runtime audit ↔ enforce switching with a
+  promotion report (§16.1).
 - **M12** ARM64/multi-arch hardening incl. 32-bit compat syscall bypass (§23), footprint budget,
   cgroup egress/device enforcement for hosts without BPF LSM, preflight, Tetragon comparison (§24).
 
@@ -166,6 +167,53 @@ podman build -f deploy/Containerfile -t localhost/oxmoat:dev \
 ```
 
 
+## Policies
+
+Two document formats load side by side:
+
+- **Tetragon `TracingPolicy`** (`apiVersion: cilium.io/v1alpha1`) — the documented
+  format. The supported subset is kprobes, LSM hooks, syscall tracepoints and the
+  libpam uprobes, with `matchArgs` (path and integer operators), `matchBinaries`,
+  `matchNamespaces` and `matchActions` (`Post`, `NoPost`, `Sigkill`, `Override`,
+  `NotifyEnforcer`). Anything else is a validation error naming its YAML path.
+- **Native `oxmoat.dev/v1alpha1 Policy`** — the internal IR, still accepted and used
+  by the shipped examples.
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: k8s-pki
+spec:
+  lsmhooks:
+    - hook: file_open
+      args: [{ index: 0, type: file }]
+      selectors:
+        - matchArgs:
+            - { index: 0, operator: Prefix, values: [/etc/kubernetes/pki] }
+          matchActions: [{ action: Post }]
+```
+
+The hook name is semantic, not an attach point: the agent picks LSM, `fmod_ret`,
+kprobe override or kill-only from what the running kernel can do (DESIGN §16), and
+`/readyz`, `doctor` and the translation report name the rung per rule. A policy only
+enforces when the agent mode is `enforce` **and** the policy does not carry the
+annotation `oxmoat.dev/mode: audit`; the most conservative level wins.
+
+```bash
+oxmoat policy check policies/tetragon/k8s-pki.yaml     # validate + translation summary
+oxmoat policy translate policies/tetragon/ --json      # per-selector translation report
+oxmoat policy compile policies/default.yaml --arch aarch64
+oxmoat run --config /etc/oxmoat/oxmoat.yaml --policy-dir /etc/oxmoat/policies.d
+oxmoat run --policy policies/default.yaml --event-format tetragon
+```
+
+`AgentConfig` (`kind: AgentConfig`) carries agent settings — mode, sinks, listen
+address, limits, event format, policy directory and the Oxmoat-only `containerExec`
+and `ssh` detectors — separately from rule policies. `--event-format tetragon`
+writes Tetragon-compatible `process_exec`/`process_kprobe`/`process_uprobe` JSON
+with Oxmoat-only fields under `oxmoat`; the default remains the native schema.
+
 ## Operating
 
 Oxmoat exposes a deliberately small local endpoint (loopback by default;
@@ -217,7 +265,9 @@ safety argument and the verification commands.
 ```bash
 sudo ./target/release/oxmoat run --policy policies/default.yaml          # audit
 sudo ./target/release/oxmoat run --policy policies/k8s-control-plane.yaml --mode enforce
+sudo ./target/release/oxmoat run --config /etc/oxmoat/oxmoat.yaml --policy-dir /etc/oxmoat/policies.d
 oxmoat policy check policies/default.yaml
+oxmoat policy translate policies/tetragon/ptrace-sigkill.yaml
 oxmoat doctor
 ```
 
@@ -235,6 +285,7 @@ Events are written as JSON Lines:
 |---|---|
 | `oxmoat-common` | `no_std` types shared between the kernel and user space |
 | `oxmoat-ebpf` | eBPF programs (tracepoints, LSM, kprobes, uprobes) |
+| `oxmoat-ebpf-fmod` | `fmod_ret/security_*` variants loaded by the raw BPF syscall loader |
 | `oxmoat-core` | Platform-independent logic: policy, decoding, detectors |
 | `oxmoat` | Agent and CLI |
 

@@ -14,7 +14,8 @@ use aya::programs::{FEntry, KProbe, Lsm, RawTracePoint, TracePoint};
 use aya::util::online_cpus;
 use aya::{Btf, Ebpf, EbpfLoader};
 use oxmoat_common::{
-    arch_kind, consts, lsm_class, rule_action, stats, Config, KernelOffsets, PathRule, TpOffsets,
+    arch_kind, consts, lsm_class, rule_action, stats, ArgMatch, Config, KernelOffsets, PathRule,
+    TpOffsets,
 };
 use oxmoat_core::btf;
 use oxmoat_core::caps::{self, AttachPlan, Capabilities, Enforcement, Method, Transport};
@@ -140,10 +141,11 @@ pub fn run(
     ebpf_debug: bool,
     attach_override: Option<&str>,
     cli_require_enforcement: bool,
-    listen: &str,
-    stats_interval: Duration,
-    ringbuf_bytes: u32,
+    settings: &crate::cli::RunSettings,
 ) -> Result<()> {
+    let listen = settings.listen.as_str();
+    let stats_interval = settings.stats_interval;
+    let ringbuf_bytes = settings.ringbuf_size;
     let capabilities = crate::probe::capabilities();
     for line in capabilities.lines() {
         tracing::info!(
@@ -219,6 +221,7 @@ pub fn run(
     // ENFORCE / LSM_ENFORCE map handles must stay alive until the programs
     // that reference them are loaded (map fd relocations).
     let mut enforcement_maps = write_enforcement(&mut ebpf, &compiled)?;
+    let _arg_maps = write_arg_matches(&mut ebpf, &compiled)?;
     let mut container_paths = write_container_paths(&mut ebpf, &compiled)?;
 
     let mut file_watch = FileWatch::new(&mut ebpf, &compiled)?;
@@ -229,7 +232,7 @@ pub fn run(
 
     let attached = attach_planned(
         &mut ebpf,
-        &plan,
+        &mut plan,
         &config,
         tracepoints_ready,
         &capabilities,
@@ -351,6 +354,7 @@ pub fn run(
         config.host_pid_ns,
         config.host_mnt_ns,
         Arc::clone(&telemetry),
+        settings.event_format,
     )?;
     handler.capabilities(&capabilities, &plan)?;
     let compiled = Arc::new(compiled);
@@ -533,7 +537,11 @@ fn build_facts(
         };
         enforce_methods.insert(rule.to_owned(), method.to_owned());
     };
-    let file_method = plan.files.method.as_str();
+    let file_method = match plan.files_enforcement {
+        Enforcement::FmodRet => "fmod_ret",
+        Enforcement::Strong => "lsm",
+        _ => plan.files.method.as_str(),
+    };
     for rule in &compiled.file_rules {
         record(&rule.name, rule.action, file_method);
     }
@@ -542,16 +550,22 @@ fn build_facts(
     }
     let syscall_method = match plan.syscalls_enforcement {
         Enforcement::Strong => "lsm",
+        Enforcement::FmodRet => "fmod_ret",
         Enforcement::Weak => "kprobe_override",
         Enforcement::None => "none",
     };
     for rule in &compiled.syscall_rules {
         record(&rule.rule, rule.action, syscall_method);
     }
+    let exec_method = match plan.exec_enforcement {
+        Enforcement::FmodRet => "fmod_ret",
+        Enforcement::Strong => "lsm",
+        _ => plan.exec.method.as_str(),
+    };
     record(
         "container-exec",
         compiled.container_exec.action,
-        plan.exec.method.as_str(),
+        exec_method,
     );
 
     Ok(Facts {
@@ -566,7 +580,8 @@ fn build_facts(
             + attached.exec
             + attached.files
             + attached.syscalls
-            + attached.ssh) as u64,
+            + attached.ssh
+            + attached.fmod.programs.len()) as u64,
         policy_rules: policy_rules.into_iter().collect(),
         attach_methods: vec![
             (
@@ -820,6 +835,18 @@ struct Attached {
     container_downgraded: Vec<String>,
     /// libpam uprobe programs attached (0 when ssh auth is off/unavailable).
     ssh: usize,
+    /// fmod_ret programs and their raw-tracepoint links. Dropping them
+    /// detaches enforcement exactly like the main object's links.
+    fmod: AttachedFmod,
+}
+
+/// Handles for the fmod_ret programs and their raw-tracepoint links.
+#[derive(Default)]
+pub struct AttachedFmod {
+    pub programs: Vec<std::os::fd::OwnedFd>,
+    pub links: Vec<std::os::fd::OwnedFd>,
+    pub attached: Vec<String>,
+    pub reason: Option<String>,
 }
 
 /// Attach only the programs in `plan` (DESIGN §14.3). Each failure degrades
@@ -827,7 +854,7 @@ struct Attached {
 #[tracing::instrument(skip_all)]
 fn attach_planned(
     ebpf: &mut Ebpf,
-    plan: &AttachPlan,
+    plan: &mut AttachPlan,
     config: &Config,
     tracepoints_ready: bool,
     capabilities: &Capabilities,
@@ -845,6 +872,7 @@ fn attach_planned(
         file_downgraded: Vec::new(),
         container_downgraded: Vec::new(),
         ssh: 0,
+        fmod: AttachedFmod::default(),
     };
     if tracepoints_ready {
         for spec in TRACEPOINTS {
@@ -864,7 +892,10 @@ fn attach_planned(
 
     let needs_btf = matches!(plan.files.method, Method::Lsm | Method::Fentry)
         || matches!(plan.exec.method, Method::Lsm | Method::Fentry)
-        || plan.syscalls_enforcement == Enforcement::Strong;
+        || plan.syscalls_enforcement == Enforcement::Strong
+        || plan.files_fmod
+        || plan.exec_fmod
+        || plan.syscalls_fmod;
     let btf = if needs_btf {
         match Btf::from_sys_fs() {
             Ok(btf) => Some(btf),
@@ -877,8 +908,20 @@ fn attach_planned(
         None
     };
 
+    // With fmod_ret as the file rung, a policy made only of block rules does
+    // not need the observe hooks too: the fmod shells emit the blocked event.
+    let files_need_observe = compiled
+        .file_rules
+        .iter()
+        .any(|rule| rule.action == RuleAction::Observe)
+        || compiled
+            .container_path_rules
+            .iter()
+            .any(|rule| rule.action == RuleAction::Observe);
     let mut attached_hooks = Vec::new();
-    if btf.is_some() || plan.files.method == Method::Kprobe {
+    if (!plan.files_fmod || files_need_observe)
+        && (btf.is_some() || plan.files.method == Method::Kprobe)
+    {
         let (files, path_chmod, hooks) = attach_file_hooks(ebpf, plan, config, btf.as_ref());
         attached.files = files;
         attached.path_chmod = path_chmod;
@@ -892,16 +935,68 @@ fn attach_planned(
             "containerPaths rules are configured but no file hooks attached; container path monitoring disabled"
         );
     }
-    if plan.files_enforcement == Enforcement::Strong {
-        attached.file_downgraded = caps::downgraded_file_rules(compiled, &attached_hooks);
-        attached.container_downgraded =
-            caps::downgraded_container_path_rules(compiled, &attached_hooks);
-    }
-
     if plan.exec.method != Method::Tracepoint {
         attached.exec = attach_exec_hook(ebpf, plan, btf.as_ref());
     }
 
+    // fmod_ret shells need BTF and the main object's maps, both ready here.
+    if plan.files_fmod || plan.exec_fmod || plan.syscalls_fmod {
+        if let Some(btf) = btf.as_ref() {
+            attached.fmod = crate::fmod::attach(
+                btf,
+                capabilities,
+                plan.files_fmod,
+                plan.exec_fmod,
+                plan.syscalls_fmod,
+                config.setattr_probe_base != 0,
+            );
+        } else {
+            attached.fmod.reason = Some("kernel BTF unavailable".to_owned());
+        }
+        if let Some(reason) = &attached.fmod.reason {
+            tracing::warn!(reason = %reason, "fmod_ret enforcement degraded");
+        }
+    }
+    // The try-load+attach is the authority: if an fmod shell did not attach,
+    // the rung it represented is gone. Fall back to the next rung before the
+    // downgrade lists and the syscall enforcement method are computed.
+    if plan.files_fmod && !crate::fmod::active(&attached.fmod, "files") {
+        tracing::warn!("fmod_ret file shells unavailable; file block rules downgraded");
+        plan.files_enforcement = Enforcement::None;
+        plan.files_fmod = false;
+        attached.file_downgraded = all_file_block_rules(compiled);
+        attached.container_downgraded = all_container_block_rules(compiled);
+    } else if plan.files_enforcement == Enforcement::Strong {
+        attached.file_downgraded = caps::downgraded_file_rules(compiled, &attached_hooks);
+        attached.container_downgraded =
+            caps::downgraded_container_path_rules(compiled, &attached_hooks);
+    }
+    if plan.exec_fmod && !crate::fmod::active(&attached.fmod, "exec") {
+        tracing::warn!("fmod_ret exec shell unavailable; container-exec downgraded");
+        plan.exec_enforcement = Enforcement::None;
+        plan.exec_fmod = false;
+        if compiled.container_exec.action != RuleAction::Observe {
+            attached.file_downgraded.push("container-exec".to_owned());
+        }
+    }
+    if plan.syscalls_fmod && !crate::fmod::active(&attached.fmod, "syscalls") {
+        tracing::warn!(
+            override_return = capabilities.override_return,
+            "fmod_ret syscall shells unavailable; falling back"
+        );
+        plan.syscalls_enforcement = if capabilities.kprobe && capabilities.override_return {
+            Enforcement::Weak
+        } else {
+            Enforcement::None
+        };
+        plan.syscalls_fmod = false;
+    }
+    caps::refresh_methods(plan, compiled, capabilities);
+
+    if plan.files_fmod && !files_need_observe {
+        attached.files = attached.fmod.attached.len();
+        attached.path_chmod = true;
+    }
     attached.syscalls = attach_syscall(ebpf, plan);
     attached.ssh = attach_ssh_auth(ebpf, plan, compiled);
     let (method, downgraded) =
@@ -909,6 +1004,30 @@ fn attach_planned(
     attached.syscall_enforce_method = method;
     attached.syscall_downgraded = downgraded;
     attached
+}
+
+fn all_file_block_rules(compiled: &CompiledPolicy) -> Vec<String> {
+    let mut rules: Vec<String> = compiled
+        .file_rules
+        .iter()
+        .filter(|rule| rule.action != RuleAction::Observe)
+        .map(|rule| rule.name.clone())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    rules
+}
+
+fn all_container_block_rules(compiled: &CompiledPolicy) -> Vec<String> {
+    let mut rules: Vec<String> = compiled
+        .container_path_rules
+        .iter()
+        .filter(|rule| rule.action != RuleAction::Observe)
+        .map(|rule| rule.name.clone())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    rules
 }
 
 /// Attach the syscall-rule enforcement programs (DESIGN §5.3, §14.2):
@@ -1009,6 +1128,23 @@ fn attach_syscall_enforcement(
             } else {
                 (1, downgraded)
             }
+        }
+        Enforcement::FmodRet => {
+            // The fmod_ret shells are attached by `attach_planned`; sys_enter
+            // reports their verdicts through method 1 (LSM-like).
+            let mut downgraded = Vec::new();
+            for entry in &compiled.syscall_enforcement {
+                if entry.action != RuleAction::Block || lsm_covered(compiled, entry.nr) {
+                    continue;
+                }
+                let _ = maps.enforce.set(u32::from(entry.nr), &0u32, 0);
+                for rule in &compiled.syscall_rules {
+                    if rule.nr == entry.nr && rule.action == RuleAction::Block {
+                        downgraded.push(rule.rule.clone());
+                    }
+                }
+            }
+            (1, downgraded)
         }
         Enforcement::Weak => {
             if !capabilities.override_return {
@@ -1402,7 +1538,7 @@ fn build_config(compiled: &CompiledPolicy, ebpf_debug: bool, plan: &AttachPlan) 
         setattr_probe_base,
         container_exec_action: compiled.container_exec.action.to_common() as u8,
         syscall_enforce_method: match plan.syscalls_enforcement {
-            Enforcement::Strong => 1,
+            Enforcement::Strong | Enforcement::FmodRet => 1,
             Enforcement::Weak => 2,
             Enforcement::None => 0,
         },
@@ -1447,7 +1583,9 @@ struct EnforcementMaps {
 
 fn plan_method(plan: &AttachPlan) -> u8 {
     match plan.syscalls_enforcement {
-        Enforcement::Strong => 1,
+        // fmod_ret shells mirror the LSM hooks and read LSM_ENFORCE, so
+        // sys_enter reports a blocked record exactly as for LSM.
+        Enforcement::Strong | Enforcement::FmodRet => 1,
         Enforcement::Weak => 2,
         Enforcement::None => 0,
     }
@@ -1512,6 +1650,12 @@ fn write_enforcement(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Enfor
         let Some(nr) = compiled.arch.nr(name) else {
             continue;
         };
+        // A rule with an argument condition cannot be decided by these LSM
+        // hooks (they do not receive the syscall arguments); that rule uses
+        // the kprobe override rung instead (DESIGN §15.2, §16).
+        if compiled.enforce_arg_matches.iter().any(|arg| arg.nr == nr) {
+            continue;
+        }
         if let Some(entry) = compiled
             .syscall_enforcement
             .iter()
@@ -1522,6 +1666,49 @@ fn write_enforcement(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Enfor
         }
     }
     Ok(EnforcementMaps { enforce, lsm })
+}
+
+/// Write the integer syscall argument filters.
+#[tracing::instrument(skip_all, fields(map = consts::MAP_SYSCALL_ARG_MATCH))]
+fn write_arg_matches(
+    ebpf: &mut Ebpf,
+    compiled: &CompiledPolicy,
+) -> Result<(Array<MapData, ArgMatch>, Array<MapData, ArgMatch>)> {
+    let map = ebpf
+        .take_map(consts::MAP_SYSCALL_ARG_MATCH)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_SYSCALL_ARG_MATCH))?;
+    let mut observe: Array<MapData, ArgMatch> =
+        map.try_into().context("opening SYSCALL_ARG_MATCH")?;
+    let map = ebpf
+        .take_map(consts::MAP_ENFORCE_ARG_MATCH)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_ENFORCE_ARG_MATCH))?;
+    let mut enforce: Array<MapData, ArgMatch> =
+        map.try_into().context("opening ENFORCE_ARG_MATCH")?;
+    let write = |map: &mut Array<MapData, ArgMatch>, nr: u16, entry| -> Result<()> {
+        map.set(u32::from(nr), &entry, 0)
+            .with_context(|| format!("writing argument filter for syscall {nr}"))
+    };
+    for entry in &compiled.syscall_arg_matches {
+        let value = ArgMatch {
+            enabled: 1,
+            op: entry.operator.common(),
+            index: entry.index,
+            _pad: 0,
+            value: entry.value,
+        };
+        write(&mut observe, entry.nr, value)?;
+    }
+    for entry in &compiled.enforce_arg_matches {
+        let value = ArgMatch {
+            enabled: 1,
+            op: entry.operator.common(),
+            index: entry.index,
+            _pad: 0,
+            value: entry.value,
+        };
+        write(&mut enforce, entry.nr, value)?;
+    }
+    Ok((observe, enforce))
 }
 
 #[tracing::instrument(skip_all, fields(map = consts::MAP_CONTAINER_PATH_RULES))]

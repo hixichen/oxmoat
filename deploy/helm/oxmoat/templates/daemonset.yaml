@@ -37,18 +37,14 @@ spec:
           command: ["/oxmoat"]
           args:
             - run
-            - --policy
-            - /etc/oxmoat/policies/{{ .Values.policyName }}.yaml
-            - --mode
-            - {{ .Values.mode }}
+            - --config
+            - /etc/oxmoat/oxmoat.yaml
+            - --policy-dir
+            - /etc/oxmoat/policies
             - --log-format
             - {{ .Values.agentConfig.logFormat }}
             - --log-level
             - {{ .Values.agentConfig.logLevel }}
-            - --listen
-            - "{{ .Values.listen.address }}:{{ .Values.listen.port }}"
-            - --stats-interval
-            - {{ .Values.agentConfig.statsInterval | quote }}
           ports:
             - name: metrics
               containerPort: {{ .Values.listen.port }}

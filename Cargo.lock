@@ -685,6 +685,7 @@ dependencies = [
  "aya",
  "aya-build",
  "aya-log",
+ "aya-obj",
  "clap",
  "libc",
  "log",
@@ -726,6 +727,15 @@ dependencies = [
 
 [[package]]
 name = "oxmoat-ebpf"
+version = "0.1.0"
+dependencies = [
+ "aya-ebpf",
+ "aya-log-ebpf",
+ "oxmoat-common",
+]
+
+[[package]]
+name = "oxmoat-ebpf-fmod"
 version = "0.1.0"
 dependencies = [
  "aya-ebpf",

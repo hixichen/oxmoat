@@ -4,5 +4,6 @@
 pub mod container_exec;
 
 pub use container_exec::{
-    detect as detect_container_exec, ExecObservation, ExecSessions, Finding, Injector,
+    detect as detect_container_exec, detect_with_filter, ExecObservation, ExecSessions, Finding,
+    Injector,
 };

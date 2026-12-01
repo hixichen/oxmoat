@@ -1,0 +1,23 @@
+[package]
+name = "oxmoat-ebpf-fmod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "fmod_ret variants of the Oxmoat enforcement hooks"
+publish = false
+
+[target.'cfg(target_arch = "bpf")'.dependencies]
+aya-ebpf.workspace = true
+oxmoat-common.workspace = true
+aya-log-ebpf.workspace = true
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[[bin]]
+name = "oxmoat-ebpf-fmod"
+path = "src/main.rs"
+test = false
+bench = false

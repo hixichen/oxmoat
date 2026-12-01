@@ -4,6 +4,7 @@
 //! form is a set of plain map entries the Linux loader writes into BPF maps.
 
 mod compile;
+pub mod tetragon;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -255,6 +256,44 @@ pub struct Syscalls {
     pub rules: Vec<SyscallRule>,
 }
 
+/// Integer argument condition for a syscall rule (Tetragon `matchArgs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArgOperator {
+    Equal,
+    NotEqual,
+    Mask,
+}
+
+impl ArgOperator {
+    #[must_use]
+    pub const fn common(self) -> u8 {
+        match self {
+            Self::Equal => oxmoat_common::arg_match_op::EQUAL,
+            Self::NotEqual => oxmoat_common::arg_match_op::NOT_EQUAL,
+            Self::Mask => oxmoat_common::arg_match_op::MASK,
+        }
+    }
+}
+
+impl fmt::Display for ArgOperator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Equal => "Equal",
+            Self::NotEqual => "NotEqual",
+            Self::Mask => "Mask",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyscallArgMatch {
+    pub index: u8,
+    pub operator: ArgOperator,
+    pub value: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyscallRule {
@@ -263,6 +302,12 @@ pub struct SyscallRule {
     #[serde(default)]
     pub scope: Option<Scope>,
     pub action: RuleAction,
+    /// Only match when this syscall argument satisfies the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg: Option<SyscallArgMatch>,
+    /// Tetragon `NoPost`: evaluate the rule but emit no event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress: bool,
 }
 
 /// A host file watch rule.
@@ -272,11 +317,23 @@ pub struct FileRule {
     pub name: String,
     pub paths: Vec<String>,
     pub ops: Vec<FileOp>,
+    /// Executables excluded from the rule (native `allow_exe` semantics and
+    /// Tetragon `matchBinaries NotIn/NotPrefix`).
     #[serde(default)]
     pub allow_exe: Vec<String>,
+    /// Executables the rule is restricted to (Tetragon `matchBinaries
+    /// In/Prefix`). Mutually exclusive with `allow_exe`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_exe: Vec<String>,
+    /// Paths excluded from `paths` (Tetragon `NotEqual`/`NotPrefix`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_paths: Vec<String>,
     pub action: RuleAction,
     #[serde(default)]
     pub severity: Severity,
+    /// Tetragon `NoPost`: evaluate the rule but emit no event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress: bool,
 }
 
 /// A path-prefix rule evaluated inside containers (DESIGN §5.5).
@@ -289,6 +346,8 @@ pub struct ContainerPathRule {
     pub action: RuleAction,
     #[serde(default)]
     pub severity: Severity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress: bool,
 }
 
 /// `ssh` section.
@@ -309,6 +368,12 @@ pub struct ContainerExec {
     pub action: RuleAction,
     #[serde(default)]
     pub ignore_parent_comm: Vec<String>,
+    /// Only these executables are considered (Tetragon `matchBinaries In`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binaries: Vec<String>,
+    /// These executables are exempt (Tetragon `matchBinaries NotIn`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_binaries: Vec<String>,
 }
 
 /// The parsed policy document.
@@ -338,6 +403,24 @@ pub struct Policy {
     /// available attach methods (DESIGN §14.2).
     #[serde(default, rename = "requireEnforcement")]
     pub require_enforcement: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            api_version: API_VERSION.to_owned(),
+            kind: KIND.to_owned(),
+            mode: Mode::Audit,
+            scope: Scope::All,
+            output: default_output(),
+            syscalls: Syscalls::default(),
+            files: Vec::new(),
+            container_paths: Vec::new(),
+            ssh: Ssh::default(),
+            container_exec: ContainerExec::default(),
+            require_enforcement: false,
+        }
+    }
 }
 
 impl Policy {
@@ -395,6 +478,14 @@ impl Policy {
                 )));
             }
             validate_syscall_list(&rule.name, &rule.syscalls)?;
+            if let Some(arg) = rule.arg {
+                if arg.index >= 6 {
+                    return Err(invalid(format!(
+                        "syscall rule {:?}: matchArgs index {} is out of range (0..5)",
+                        rule.name, arg.index
+                    )));
+                }
+            }
         }
         check_syscall_conflicts(self)?;
 
@@ -422,6 +513,21 @@ impl Policy {
                     &format!("file rule {:?}: allow_exe", rule.name),
                     Path::new(exe),
                 )?;
+            }
+            if !rule.match_exe.is_empty() && !rule.allow_exe.is_empty() {
+                return Err(invalid(format!(
+                    "file rule {:?}: allow_exe and match_exe cannot be combined",
+                    rule.name
+                )));
+            }
+            for exe in &rule.match_exe {
+                require_absolute(
+                    &format!("file rule {:?}: match_exe", rule.name),
+                    Path::new(exe),
+                )?;
+            }
+            for pattern in &rule.exclude_paths {
+                require_glob(&rule.name, pattern)?;
             }
         }
         if self.ssh.config {
@@ -501,6 +607,14 @@ impl Policy {
                 )));
             }
         }
+        for path in self
+            .container_exec
+            .binaries
+            .iter()
+            .chain(self.container_exec.exclude_binaries.iter())
+        {
+            require_absolute("containerExec binary", Path::new(path))?;
+        }
 
         Ok(())
     }
@@ -528,8 +642,11 @@ pub(super) fn ssh_file_rule() -> FileRule {
             FileOp::Chown,
         ],
         allow_exe: Vec::new(),
+        match_exe: Vec::new(),
+        exclude_paths: Vec::new(),
         action: RuleAction::Observe,
         severity: Severity::High,
+        suppress: false,
     }
 }
 
@@ -539,10 +656,10 @@ fn register_name(names: &mut BTreeSet<String>, name: &str) -> Result<(), PolicyE
     }
     if !name
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
     {
         return Err(invalid(format!(
-            "rule name {name:?} may only contain ASCII letters, digits, '-', '_', and '.'"
+            "rule name {name:?} may only contain ASCII letters, digits, '-', '_', '.', and '/'"
         )));
     }
     if !names.insert(name.to_owned()) {
@@ -677,3 +794,206 @@ fn check_container_path_conflicts(policy: &Policy) -> Result<(), PolicyError> {
 
 #[cfg(test)]
 mod tests;
+
+// ---------------------------------------------------------------------------
+// Documents, directories, and merging (DESIGN §15.1, §15.3)
+// ---------------------------------------------------------------------------
+
+/// One parsed policy document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDocument {
+    Native(Policy),
+    Tetragon(tetragon::Translation),
+}
+
+impl PolicyDocument {
+    /// Effective mode of this document before the agent level is applied.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        match self {
+            Self::Native(policy) => policy.mode,
+            Self::Tetragon(translation) => translation.report.mode,
+        }
+    }
+}
+
+/// Rule policies loaded from files and directories, merged for the loader.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedPolicies {
+    pub policy: Policy,
+    /// Mode of every document, combined with the agent level by the caller.
+    pub document_modes: Vec<Mode>,
+    pub reports: Vec<tetragon::TranslationReport>,
+}
+
+/// Parse every document in a multi-document YAML string.
+///
+/// # Errors
+/// Unknown `kind`/`apiVersion`, or validation failure in any document.
+pub fn parse_documents(text: &str) -> Result<Vec<PolicyDocument>, PolicyError> {
+    let mut documents = Vec::new();
+    for document in serde_yaml::Deserializer::from_str(text) {
+        let value = serde_yaml::Value::deserialize(document)?;
+        if value.is_null() {
+            continue;
+        }
+        let kind = value
+            .get("kind")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| invalid("document has no kind"))?;
+        match kind {
+            KIND => {
+                let policy: Policy = serde_yaml::from_value(value)?;
+                policy.validate()?;
+                documents.push(PolicyDocument::Native(policy));
+            }
+            "TracingPolicy" | "TracingPolicyNamespaced" => {
+                let parsed = tetragon::TracingPolicy::from_value(value)?;
+                documents.push(PolicyDocument::Tetragon(parsed.translate()?));
+            }
+            other => {
+                return Err(invalid(format!(
+                    "unsupported kind {other:?} (expected {KIND}, TracingPolicy, or TracingPolicyNamespaced)"
+                )))
+            }
+        }
+    }
+    if documents.is_empty() {
+        return Err(invalid("no policy documents found"));
+    }
+    Ok(documents)
+}
+
+/// Load a policy file or every `*.yaml`/`*.yml` file in a directory.
+///
+/// # Errors
+/// A read error, a parse/validation error (with the file name), or an empty
+/// directory.
+pub fn load_path(path: &Path) -> Result<Vec<PolicyDocument>, PolicyError> {
+    let mut files = Vec::new();
+    if path.is_dir() {
+        let entries = fs::read_dir(path).map_err(|source| PolicyError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| PolicyError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let entry_path = entry.path();
+            if !entry_path.is_file() {
+                continue;
+            }
+            let extension = entry_path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            if extension == "yaml" || extension == "yml" {
+                files.push(entry_path);
+            }
+        }
+        files.sort();
+    } else {
+        files.push(path.to_path_buf());
+    }
+    if files.is_empty() {
+        return Err(invalid(format!(
+            "policy directory {} contains no *.yaml or *.yml files",
+            path.display()
+        )));
+    }
+    let mut documents = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(&file).map_err(|source| PolicyError::Read {
+            path: file.clone(),
+            source,
+        })?;
+        let mut parsed = parse_documents(&text).map_err(|err| match err {
+            PolicyError::Invalid(message) => {
+                PolicyError::Invalid(format!("{}: {message}", file.display()))
+            }
+            other => other,
+        })?;
+        documents.append(&mut parsed);
+    }
+    Ok(documents)
+}
+
+/// Merge documents into one rule policy. Agent settings come from
+/// `AgentConfig`; only the detectors that Tetragon cannot express and the
+/// conservative mode are carried here.
+///
+/// # Errors
+/// Duplicate rule names after merging, or an invalid merged document.
+pub fn merge_documents(documents: &[PolicyDocument]) -> Result<LoadedPolicies, PolicyError> {
+    let mut merged = Policy::default();
+    let mut modes = Vec::new();
+    let mut reports = Vec::new();
+    let mut output_seen = false;
+    for document in documents {
+        modes.push(document.mode());
+        match document {
+            PolicyDocument::Native(policy) => {
+                if !output_seen && policy.output != default_output() {
+                    merged.output = policy.output.clone();
+                    output_seen = true;
+                }
+                merged.merge_from(policy)?;
+            }
+            PolicyDocument::Tetragon(translation) => {
+                reports.push(translation.report.clone());
+                merged.merge_from(&translation.policy)?;
+            }
+        }
+    }
+    // DESIGN §16.1: the most conservative level wins.
+    merged.mode = modes.iter().copied().min().unwrap_or(Mode::Audit);
+    merged.validate()?;
+    Ok(LoadedPolicies {
+        policy: merged,
+        document_modes: modes,
+        reports,
+    })
+}
+
+impl Policy {
+    /// Append the rule sections of `other` to this document.
+    ///
+    /// # Errors
+    /// Duplicate rule names or conflicting detector actions.
+    pub fn merge_from(&mut self, other: &Policy) -> Result<(), PolicyError> {
+        self.syscalls
+            .observe
+            .extend(other.syscalls.observe.iter().cloned());
+        self.syscalls
+            .rules
+            .extend(other.syscalls.rules.iter().cloned());
+        self.files.extend(other.files.iter().cloned());
+        self.container_paths
+            .extend(other.container_paths.iter().cloned());
+        self.ssh.config |= other.ssh.config;
+        self.ssh.auth |= other.ssh.auth;
+        self.require_enforcement |= other.require_enforcement;
+        // Strongest action wins; lists are unioned.
+        if other.container_exec.action > self.container_exec.action {
+            self.container_exec.action = other.container_exec.action;
+        }
+        self.container_exec
+            .ignore_parent_comm
+            .extend(other.container_exec.ignore_parent_comm.iter().cloned());
+        self.container_exec
+            .binaries
+            .extend(other.container_exec.binaries.iter().cloned());
+        self.container_exec
+            .exclude_binaries
+            .extend(other.container_exec.exclude_binaries.iter().cloned());
+        self.container_exec.ignore_parent_comm.sort();
+        self.container_exec.ignore_parent_comm.dedup();
+        self.container_exec.binaries.sort();
+        self.container_exec.binaries.dedup();
+        self.container_exec.exclude_binaries.sort();
+        self.container_exec.exclude_binaries.dedup();
+        Ok(())
+    }
+}

@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use oxmoat_common::EventHeader;
 use serde::{Deserialize, Serialize};
 
+pub mod tetragon;
+
 /// Schema version carried in every event.
 pub const SCHEMA_VERSION: u8 = 1;
 
@@ -21,6 +23,7 @@ pub enum EventKind {
     File,
     Exec,
     ContainerExec,
+    Exit,
     SshAuth,
     SshSession,
     Agent,

@@ -6,6 +6,8 @@ mod enrich;
 #[cfg(target_os = "linux")]
 mod events;
 #[cfg(target_os = "linux")]
+mod fmod;
+#[cfg(target_os = "linux")]
 mod fswatch;
 #[cfg(target_os = "linux")]
 mod loadall;

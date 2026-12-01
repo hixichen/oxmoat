@@ -105,10 +105,10 @@ oxmoat/
 │       ├── sinks.rs           # stdout JSONL, file, (later) OTLP/webhook
 │       └── probe.rs           # `oxmoat doctor`: kernel feature detection
 ├── policies/                  # example policies (default.yaml, k8s-control-plane.yaml, test-smoke.yaml)
-├── scripts/vm-test.sh         # Linux-VM release/static smoke test (all scenarios)
+├── testbed/                   # VM definition, verify.sh, vm-test.sh, verifier report (§19)
 ├── scripts/build-static.sh    # static musl build with the embedded eBPF object
 ├── scripts/install.sh         # host install/uninstall (binary + unit + policy)
-├── deploy/                    # Containerfile, k8s/ manifests, systemd unit + env
+├── deploy/                    # Containerfile, helm chart, k8s/ rendered manifests, systemd
 └── docs/
 ```
 
@@ -407,7 +407,7 @@ User space detector (`oxmoat-core::detect::container_exec`):
   such as `nsenter`/`unshare` in plain pid namespaces, classified by parent
   comm (`via: "nsenter"`). Container id/runtime from `/proc/<pid>/cgroup` stays
   enrichment only (absent for such namespaces, so `container` is `null`).
-  `scripts/vm-test.sh` exercises exactly this path with
+  `testbed/vm-test.sh` exercises exactly this path with
   `unshare --fork --pid` + `nsenter -t <pid> -p -m /bin/true`.
 
 ---
@@ -495,8 +495,10 @@ Kernel-backed events also carry `"source": "lsm" | "fentry" | "kprobe" | "tracep
 ## 9. CLI
 
 ```
-oxmoat run     --policy policies/default.yaml [--mode audit|enforce] [--json]
-oxmoat doctor                     # kernel features: BTF, LSM, ringbuf, override_return, libpam path
+oxmoat run     --policy policies/default.yaml [--mode audit|enforce]
+               [--listen 127.0.0.1:9464|off] [--stats-interval 60]
+oxmoat doctor [--policy <file>]   # kernel features: BTF, LSM, ringbuf, override_return, libpam path
+oxmoat doctor --load-all [--json] # load every program variant, print verifier statistics
 oxmoat policy check <file>        # validate + print compiled summary (works on any OS)
 oxmoat policy compile <file>      # dump compiled map entries as JSON (works on any OS)
 oxmoat version
@@ -520,10 +522,12 @@ oxmoat version
   `CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`
   (`CAP_MAC_ADMIN` is not needed for BPF LSM on the 6.8 baseline). It only enables/starts with
   `--now`; `--uninstall` removes the unit, binary and env file and keeps a modified policy.
-- Kubernetes: `deploy/k8s/` contains the namespace, a no-RBAC ServiceAccount (token not
-  automounted), the policy ConfigMap and a DaemonSet with `hostPID: true`, `privileged: true`,
-  host paths mounted read-only at their real paths, writable `/sys/fs/bpf`, tolerations for all
-  taints, resource limits, a `/oxmoat version` liveness probe and events to stdout.
+- Kubernetes: `deploy/helm/oxmoat` is the source of truth; `deploy/k8s/` is its default render as
+  plain YAML. It contains the namespace, a no-RBAC ServiceAccount (token not automounted), an agent
+  config ConfigMap and a policies ConfigMap, a headless metrics Service, and a DaemonSet with
+  `hostPID: true`, `privileged: true`, host paths mounted read-only at their real paths, writable
+  `/sys/fs/bpf`, tolerations for all taints, resource limits, `httpGet` `/healthz` and `/readyz`
+  probes on port 9464 (`--listen 0.0.0.0:9464`) and events to stdout.
   The image is `deploy/Containerfile` (`FROM scratch`, exec-form entrypoint, policy baked in at
   `/etc/oxmoat/policy.yaml`). `deploy/k8s/*.yaml` is covered by Rust tests (security invariants,
   ConfigMap policy compilation for both arches).
@@ -548,6 +552,32 @@ oxmoat version
   with `ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges` and only the eBPF
   capabilities; the image is `scratch` with an exec-form (non-shell) entrypoint.
 
+### 11.1 Memory: measured, and expectations
+
+Measured on the 6.8 aarch64 dev VM (4 CPUs, 4 KiB pages), release binary, `k8s-control-plane.yaml`,
+after 10 s idle and again after 6,000 exec + file-open operations (no growth under load):
+
+| Component | Measured | Cause |
+|---|---|---|
+| user-space RSS | **92 MiB** (heap 49 MiB, bpf-map mappings 32 MiB, binary text 7.4 MiB) | heap: kernel BTF (6.8 MB) parsed into memory at startup and never returned by glibc malloc; mappings: the 16 MiB ring buffer is mapped twice for wrap-around |
+| kernel BPF memory (`memlock`, 18 maps) | **24.5 MiB** | 16 MiB ring buffer + preallocated hash maps (64 K watch inodes, LRU rate table) |
+| threads | 6 | multi-thread tokio runtime |
+| **total charged to the pod memcg (≥5.11)** | **≈ 117 MiB** | over the 64 MiB budget (§24.1) |
+
+Expected after the §24.1 changes (targets, to be re-measured by testbed L9):
+
+| Change | Saves (approx.) |
+|---|---|
+| ring buffer 16 → 2 MiB | 14 MiB kernel + ~28 MiB mapped RSS |
+| parse kernel BTF once, drop it after offset resolution and program load, `malloc_trim(0)` | ~40 MiB heap |
+| `BPF_F_NO_PREALLOC` + node-scale `max_entries` on user-populated hash maps | ~5–8 MiB kernel |
+| `current_thread` tokio runtime | ~1–2 MiB, 4 fewer threads |
+
+Expected envelope: **user RSS 15–25 MiB, kernel maps 4–8 MiB, total ≈ 20–35 MiB** on a 4-CPU node;
+per-CPU structures add ≈ 0.5 KiB/CPU (≈ 100 KiB at 192 CPUs) and the PerfEventArray fallback one
+page per CPU (64 KiB/CPU with 64 KiB pages — size it from the page size, §23). Until re-measured, the
+honest statement is the measured row: **≈ 117 MiB today**.
+
 ---
 
 ## 12. Testing strategy
@@ -560,9 +590,35 @@ oxmoat version
 | fswatch expansion/diff | `tempfile` trees | any OS |
 | eBPF programs | `cargo build` of ebpf crate + load test in VM | Linux ≥5.15 with BTF+LSM |
 | Integration | `tests/integration/*.sh` in a Lima/kind VM: cat a PKI file, `kubectl exec`, edit sshd_config, ssh wrong password; assert JSONL | Linux VM / CI |
-| Smoke | `scripts/vm-test.sh`: release agent, `/bin/true`, read a file under `/tmp/oxmoat-smoke`, assert exec+file JSONL with `jq` | Linux VM |
+| VM e2e | `testbed/vm-test.sh`: release and static agents, exec/file/PKI/syscall/enforcement/ssh/health scenarios, packaging, leak check | Linux VM |
+| Verifier | `oxmoat doctor --load-all` + `testbed/verifier-report.sh`: every program variant loads without attaching | Linux VM, root |
 | CLI | `oxmoat/tests/*.rs` against `CARGO_BIN_EXE_oxmoat`: version, policy check/compile, exit codes | macOS + Linux |
 | Packaging | Rust tests parse `deploy/k8s/*.yaml` (hostPID, capabilities, read-only mounts, policy compiles both arches); vm-test `systemd` and `container-image` scenarios | macOS + Linux VM |
+
+### 12.1 Comprehensive test plan (applies to every milestone from M8 on)
+
+Every feature ships with tests at **every layer that applies**, listed in
+`testbed/TEST-MATRIX.md` (feature → test IDs). A feature without a matrix row is not done;
+`testbed/check-matrix.sh` fails CI if a `DESIGN.md` feature ID has no test ID.
+
+| Layer | What | Tooling | Gate |
+|---|---|---|---|
+| L1 unit | every pure function; table-driven; error paths | `cargo test` / `blaze test` | all pass macOS + Linux |
+| L2 property | parsers & compilers never panic and round-trip: policy YAML (native + Tetragon), verifier stats, `/proc` and tracefs parsers, HTTP request parsing, Prometheus rendering, baseline diff, path/glob matching | `proptest` (dev-dependency) | 1k cases/property in CI, 10k nightly |
+| L3 fuzz | untrusted inputs: policy files, HTTP requests, ring-buffer record decoding (`decode.rs`), BTF parsing | `cargo fuzz` (nightly, VM) | 10 min/target nightly; corpus checked in; no crash |
+| L4 golden | Tetragon translation reports, both event formats, Helm render, `policy compile` output | snapshot files + `UPDATE_GOLDEN=1` | byte-identical |
+| L5 CLI / manifests | binary exit codes & output; k8s/Helm invariants | `oxmoat/tests/*.rs` | all pass |
+| L6 kernel e2e | **scenario matrix**: feature × attach method (every rung, forced via `--attach-override`) × mode (observe / audit / enforce / break-glass) × binary (glibc / static) | `testbed/vm-test.sh`, table-driven scenario list | all PASS, zero leaks |
+| L7 negative / false positives | benign workload while every policy is enforcing: package install, compile, ssh login, podman run, log rotation, kubeadm-like PKI rotation by allowed exes → **zero** unexpected events/blocks | `testbed/benign.sh` | 0 false positives |
+| L8 fault injection | SIGKILL / OOM of the agent mid-enforce; ring buffer full; rate-limit flood; missing BTF / LSM / ringbuf (simulated via probe overrides); unreadable policy; port already in use; sink write errors | vm-test `fault-*` scenarios | fail-open + no leaks + correct WARN/metric |
+| L9 performance | syscall/exec/file-open micro-benchmarks with vs without the agent (overhead %), event throughput until drops, agent RSS and BPF map memlock at idle and under load | `testbed/perf.sh` → JSON | regression budget: ≤5 % overhead on the benchmarks, documented memory envelope (§11) |
+| L10 soak | 1 h mixed workload, memory/fd/map growth must plateau, no drops at nominal rate | `testbed/soak.sh` | no growth trend, no crash |
+| L11 kernel matrix | L6 subset + `doctor --load-all` on Ubuntu 22.04 (5.15), Debian 12 (6.1), Rocky 9 (5.14), Ubuntu 24.04 with and without `lsm=bpf` | `testbed/lima/kernels/*` | every program verifies or degrades with a reason |
+| Coverage | line coverage of `oxmoat-core` and `oxmoat` user space | `cargo llvm-cov` | `oxmoat-core` ≥ 85 %, reported per PR |
+
+Rules: tests never read the workspace at runtime (fixtures via `include_str!`/`tempfile`); VM tests
+obey the testbed safety guards (SAFETY.md §3); every e2e scenario asserts both the positive event
+**and** the absence of collateral events/blocks, and ends with the leak check.
 
 CI: GitHub Actions ubuntu-24.04 (kernel 6.8, BPF LSM requires `lsm=` boot param → integration
 for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration runs directly).
@@ -581,8 +637,22 @@ for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration 
 8. **M3.5 capability probing & fallback (§14)**: probes, `AttachPlan`, per-method program variants, PerfEventArray fallback; retrofit M1/M2 programs.
 9. **M7 packaging (done)**: `scripts/build-static.sh` (static musl, embedded eBPF, `.BTF`
    checked), systemd unit + `scripts/install.sh`, scratch Containerfile + `deploy/k8s`, CLI and
-   manifest tests, CI with a pinned prebuilt `bpf-linker`. `scripts/vm-test.sh` runs the full suite
+   manifest tests, CI with a pinned prebuilt `bpf-linker`. `testbed/vm-test.sh` runs the full suite
    (including `systemd` and `container-image`) with both the release and the static binary.
+10. **M8 operability (done)**: `testbed/` (§19), `SAFETY.md`, health/readiness/metrics/logs
+    (§17), Helm chart (§18), `oxmoat doctor --load-all` verifier report.
+10a. **M8.5 kernel portability + footprint (blocking)**: fix the §19.1 matrix failures; verifier
+    budget ≤ 50 % of 1M on every matrix kernel; capability-aware vm-test scenarios; matrix green;
+    the §11.1 memory fixes (ring buffer, BTF heap, NO_PREALLOC, current_thread) re-measured ≤ 64 MiB.
+11. **M9 policies & enforcement**: Tetragon `TracingPolicy` subset + translation report +
+    corpus (§15), Tetragon event format (§15.4), `AgentConfig`, per-rule enforcement ladder with
+    `fmod_ret` (§16).
+12. **M10 test expansion**: §12.1 layers L2–L11 for everything built so far, `TEST-MATRIX.md`,
+    coverage gate, compat (32-bit) bypass tests, x86_64 QEMU VM.
+13. **M11 detection features**: process snapshot & drift (§20), container escape (§21), listening
+    ports (§22), modes model (§16.1).
+14. **M12 multi-arch & footprint**: §23 items, §24 memory budget changes, cgroup egress/device
+    enforcement, preflight, Tetragon comparison benchmark.
 
 ---
 
@@ -685,3 +755,450 @@ Rules:
 
 Supported baseline therefore becomes: **observe on Linux ≥5.4 with BTF (degraded without BTF);
 full enforcement on ≥5.15 with BPF LSM active.** This supersedes the single-baseline note in §4.
+
+---
+
+## 15. Policies: Tetragon `TracingPolicy` compatibility
+
+**Decision.** Rule policies are written in **Tetragon's `TracingPolicy` format** (`apiVersion:
+cilium.io/v1alpha1`, `kind: TracingPolicy | TracingPolicyNamespaced`). Operators who know Tetragon
+need to learn nothing new, and existing Tetragon policies either load unchanged or fail with a
+precise error naming the unsupported field. The native `oxmoat.dev/v1alpha1 Policy` (§7) stays
+supported as the internal IR and for backwards compatibility, but it is no longer the documented
+format.
+
+**Semantics: intent, not attach point.** In Tetragon, `call: security_file_open` means "put a
+kprobe there". In Oxmoat the hook names a *semantic operation*; the attach method comes from the
+probe ladder (§14, §16), so the same policy runs on LSM, fmod_ret, fentry, kprobe or tracepoint
+kernels. Events report the method actually used (`source`). This is the main deliberate
+difference and it is documented in README and the `policy check` translation report.
+
+### 15.1 Split: rule policies vs agent config
+- **Rule policies** (Tetragon format): files in `--policy-dir` (default `/etc/oxmoat/policies.d`),
+  multi-document YAML allowed. Also `--policy <file>` (repeatable).
+- **Agent config** (`--config /etc/oxmoat/oxmoat.yaml`, `kind: AgentConfig`): global mode
+  (`audit` default | `enforce`), outputs, health/metrics listen address, `requireEnforcement`,
+  and the Oxmoat **detectors**, which have no Tetragon equivalent: `containerExec` (G6) and
+  `ssh.config` (sshd config/key watch). The ssh auth feature is expressible as a Tetragon `uprobes`
+  policy on libpam and is shipped as one.
+- A policy enforces only if the agent mode is `enforce` **and** the policy does not carry the
+  annotation `oxmoat.dev/mode: audit`. Audit is always the default.
+
+### 15.2 Supported subset (anything else → validation error with a YAML path; never ignored)
+| Tetragon | Oxmoat meaning |
+|---|---|
+| `kprobes[].call` ∈ {`security_file_open`, `security_file_permission`, `fd_install`, `security_mmap_file`} with `matchArgs` on the `file` arg | file read/write rules (`security_file_permission` arg 1 `Mask` 4=read, 2=write; others = read/open) |
+| `kprobes[].call` ∈ {`security_path_unlink`/`security_inode_unlink`, `security_path_rename`/`security_inode_rename`, `security_path_chmod`, `security_inode_setattr`, `security_path_truncate`, `security_inode_create`/`security_path_mknod`} | the corresponding file op |
+| `lsmhooks[].hook` ∈ {`file_open`, `file_permission`, `inode_unlink`, `path_unlink`, `inode_rename`, `path_rename`, `path_chmod`, `inode_setattr`, `path_truncate`, `inode_create`, `bprm_check_security`, `ptrace_access_check`, `bpf`, `sb_mount`} | same as above / exec / syscall-equivalent rules |
+| `kprobes[].call: sys_<name>` with `syscall: true` (and `__x64_sys_*`/`__arm64_sys_*` spellings) | syscall rule for `<name>`; `matchArgs` supported only on integer args with `Equal`/`NotEqual`/`Mask` (enough for e.g. `ptrace` request) |
+| `tracepoints`: `raw_syscalls/sys_enter` with `matchArgs` index 4 (`id`) `Equal`; `syscalls/sys_enter_<name>` | syscall rules (observe or Sigkill) |
+| `uprobes` on libpam `pam_authenticate`/`pam_acct_mgmt` | ssh auth feature (G5) |
+| `matchArgs` operators on paths: `Equal`, `Prefix`, `Postfix`, `NotEqual`, `NotPrefix`, `NotPostfix` | exact / dir-prefix / suffix path patterns, exclusions |
+| `matchBinaries` `In`/`NotIn`/`Prefix`/`NotPrefix` (+`followChildren` In/NotIn) | exe allow/deny scoping |
+| `matchNamespaces: [{namespace: Mnt\|Pid, operator: NotIn, values: [host_ns]}]` | container-only scope; paths are then **in-container** paths (G4 container paths) |
+| `matchNamespaces ... In [host_ns]` | host-only scope |
+| `matchActions: Post` (default) / `NoPost` | observe / suppress |
+| `matchActions: Override` with `argError: -1` (or another negative errno) | **block** (enforce ladder §16) with that errno |
+| `matchActions: Sigkill` | **kill** (any hook, §16) |
+| `matchActions: NotifyEnforcer` | accepted as Override (Tetragon's enforcer pattern) |
+| Limits | Tetragon's: ≤5 selectors per hook, ≤5 matchArgs per selector, ≤8 values (file), prefix ≤256 B |
+
+Not supported in v0 (error): `matchCapabilities`, `matchCapabilityChanges`, `matchNamespaceChanges`,
+`matchPIDs`, `matchCEL`, `matchData`, `matchReturnArgs`, `returnArg`, network/sock args and
+operators (`SAddr`, `DPort`, …), `GetUrl`, `DnsLookup`, `Signal` (non-KILL), `Set`, `UpdateState`,
+`TrackSock`, `options`, `podSelector`/`containerSelector` (no Kubernetes API client in v0), arbitrary
+kernel functions not listed above.
+
+### 15.3 Translation
+`oxmoat_core::policy::tetragon` parses the CRD subset (serde, `deny_unknown_fields` on every
+struct so typos fail) and **translates** to the existing `Policy` IR, preserving the
+TracingPolicy `metadata.name` as the rule name prefix (`<policy>/<hook-index>/<selector-index>`).
+`oxmoat policy check <file|dir>` prints a translation report: for each hook/selector, the Oxmoat
+rule produced, its action, and the attach ladder it will use. Corpus: `policies/tetragon/` holds
+Tetragon-format equivalents of every shipped policy plus the classic Tetragon examples
+(sensitive file access, `sys_ptrace` Sigkill, kernel module load, `bpf`, `mount`, container
+binary drift, serviceaccount token read). Each has a golden translation test.
+
+### 15.4 Events
+`--event-format oxmoat` (default, §8) or `tetragon`: a compatible subset of Tetragon's JSON export
+(`process_exec`, `process_exit`, `process_kprobe`, `process_tracepoint`, `process_lsm`,
+`process_uprobe`) with `process{pid, uid, binary, arguments, cwd?, start_time, pod?/docker?}`,
+`parent`, `function_name`, `args[]` (`file_arg{path}`, `int_arg`, …), `action`
+(`KPROBE_ACTION_POST|OVERRIDE|SIGKILL`), `policy_name`, `node_name`, `time`. Oxmoat-only fields
+go under `oxmoat{source, rule, would_block, break_glass}`. Golden tests per event kind.
+
+---
+
+## 16. Enforcement method ladder (per probed kernel)
+
+Enforcement is chosen **per rule** from what the probe found; nothing is assumed.
+
+| Rung | Mechanism | Prevents the operation? | Requirements | Strength |
+|---|---|---|---|---|
+| 1 | `lsm/<hook>` returning `-errno` | yes, race-free | BPF LSM active (`lsm=…,bpf`), BTF | strong |
+| 2 | `fmod_ret/security_<hook>` (BPF_MODIFY_RETURN) returning `-errno` | yes, same decision point as LSM | BTF + trampoline (x86_64 ≥5.7, arm64 ≥6.0); verifier allows `security_*` and error-injectable functions; **probed by try-load+attach** | strong |
+| 3 | `kprobe` + `bpf_override_return` on the syscall wrapper | yes (syscall rules only) | `CONFIG_BPF_KPROBE_OVERRIDE`, symbol in `error_injection/list` | weak (syscall entry) |
+| 4 | any observe hook (LSM/fentry/kprobe/raw_tp/tracepoint) + `bpf_send_signal(SIGKILL)` | **no** — the task is killed; the current operation may complete | `bpf_send_signal` (≥5.3) | kill-only |
+
+- `Override` (block) rules use rungs 1→2→3. If none is available the rule is downgraded to observe
+  with `would_block: true` and a WARN (or refusal with `requireEnforcement`).
+- `Sigkill` rules use rung 4 on whichever hook the observe ladder picked (tracepoint included), so
+  **tracepoint-based enforcement is kill-only**; this is stated in `doctor` and the plan.
+- A rule with both `Override` and `Sigkill` blocks via 1–3 and also kills.
+- File ops: rung 1 or 2 (rung 3 cannot veto `security_*`). Exec (container exec block):
+  `bprm_check_security` rung 1 or 2. Syscall-equivalents (ptrace/bpf/mount/module): rung 1 or 2 on
+  the LSM hook, else rung 3 on the syscall wrapper.
+- The fmod_ret programs reuse the LSM verdict code (`verdict()`, safety rails, break-glass,
+  audit) — one decision function, several attach shells. `AttachPlan` gains `EnforceMethod
+  {Lsm, FmodRet, KprobeOverride, KillOnly, None}` per rule; events carry the `source` that
+  decided.
+- Tests: pure plan tests for every capability combination; VM scenarios force each rung with
+  `--attach-override` (`files=fmod_ret`, `syscalls=kprobe`, `…=kill`) and assert EPERM/kill.
+
+
+### 16.1 Audit and enforce modes
+
+- **Three levels, most conservative wins**: agent mode (`AgentConfig.mode` / `--mode`) → policy mode
+  (annotation `oxmoat.dev/mode: audit|enforce` on a TracingPolicy) → optional per-selector override.
+  A rule enforces only if every level resolves to `enforce`. Default at every level: `audit`.
+- **Audit = enforce decision without the verdict**: the kernel runs the same verdict function and
+  only skips returning the errno / sending the signal; events carry `would_block: true`. Tests assert
+  identical decisions for the same rule set in both modes.
+- **Runtime switch without restart**: `oxmoat mode set audit|enforce [--policy <name>]` over a
+  root-only Unix socket `/run/oxmoat.sock` (0600, `SO_PEERCRED` uid 0 check); the agent flips the
+  per-rule mode bits in the CONFIG/rule maps atomically. Every change → `agent` event + INFO log
+  (peer pid/uid, old → new). The HTTP endpoint stays read-only.
+- **Promotion report**: `oxmoat audit report --events <file> --since 7d` → per rule: would-block
+  count, distinct exes/containers, samples; flags "candidate for enforce" (0 hits) and "needs tuning".
+  Same counts as metrics (`oxmoat_verdicts_total{rule,action}`).
+- **Startup grace**: `--enforce-grace <dur>` keeps everything in audit until the attach plan is fully
+  applied and healthy for that duration.
+- **Visibility**: effective mode per policy/rule in `/readyz`, `doctor`, `oxmoat_mode{policy,rule}`,
+  and a `mode` field on every event.
+- Safety rails, break-glass and `requireEnforcement` apply unchanged.
+
+---
+
+## 17. Health, metrics, logs
+
+- **HTTP endpoint** (`--listen 127.0.0.1:9464` default; the Helm chart sets `0.0.0.0:9464`):
+  minimal hand-written HTTP/1.1 on the existing tokio runtime (no new crates): GET only,
+  request head ≤ 4 KiB, 2 s read timeout, `Connection: close`, at most 16 concurrent connections.
+  - `/healthz` (liveness): 200 while the event loop has ticked within 10 s and the ring buffer
+    reader task is alive; 503 otherwise.
+  - `/readyz` (readiness): 200 once policies are loaded and the attach plan is applied; body is
+    the JSON plan summary; 503 during startup or after a fatal attach error.
+  - `/metrics`: Prometheus text exposition 0.0.4.
+- **Metrics** (prefix `oxmoat_`): `build_info{version,commit,target,static}`,
+  `start_time_seconds`, `kernel_info{release,arch}`, `events_total{kind,action,source,severity}`,
+  `events_dropped_total{reason=ringbuf|rate_limit|sink}`, `verdicts_total{action=blocked|killed|would_block}`,
+  `attach_method{feature,method,degraded}` (gauge 1), `enforce_method{rule,method}`,
+  `programs_attached`, `policies_loaded`, `policy_rules{action}`, `mode{mode}`, `break_glass`,
+  `process_cache_entries`, `sink_errors_total{sink}`, `event_loop_last_tick_seconds`.
+  Label cardinality is bounded (no pids/paths in labels).
+- **Logs**: `tracing`, JSON to stderr by default under systemd/K8s (`--log-format json|text`),
+  `RUST_LOG` / `--log-level`; startup line (§M7), one INFO per attached feature with method, WARN on
+  every downgrade, a periodic `stats` INFO line (60 s) mirroring the counters. Events never go to
+  the log stream.
+- **Implementation note (M8).** Request parsing, the metric registry/renderer and the health state
+  machine are pure `oxmoat-core` modules (`http`, `metrics`, `health`) with unit tests for malformed
+  and oversized heads, 404/405, escaping, sorting and stale ticks. The agent's `telemetry` module
+  holds the bounded counters shared by the blocking pump and the tokio server; `server` uses
+  `tokio::net` (no new crates). `--listen` defaults to `127.0.0.1:9464` and accepts `off`;
+  `/readyz` returns the serialized `AttachPlan`. The default log format is JSON when stderr is not a
+  TTY. The 10 s `agent` stats event from §11 is unchanged; the 60 s `stats` INFO line is separate
+  (`--stats-interval`).
+
+---
+
+## 18. Helm chart
+
+`deploy/helm/oxmoat` (Helm 3, `apiVersion: v2`): DaemonSet (same security posture as
+`deploy/k8s`), ServiceAccount (no RBAC), ConfigMap with `oxmoat.yaml` agent config, ConfigMap
+with the TracingPolicies from `values.policies` (map name → YAML) plus `values.extraPolicies`,
+headless metrics Service, optional `ServiceMonitor` (`metrics.serviceMonitor.enabled`),
+`httpGet` liveness/readiness probes on `/healthz`/`/readyz`, `mode` value (default `audit`),
+image/tag/pullPolicy, resources, tolerations (default all), nodeSelector, priorityClassName,
+`securityContext.privileged` (default true) with an alternative capability set, `hostMounts`
+list. A checksum annotation rolls pods when policies change. Verified with `helm lint`,
+`helm template` → golden file `deploy/helm/oxmoat/tests/golden/default.yaml` checked by the Rust
+manifest-invariant tests (same invariants as `deploy/k8s`), and the testbed compares a fresh render
+with the golden file. `deploy/k8s` is generated from the chart's default render.
+- **Implementation note (M8).** The chart lives at `deploy/helm/oxmoat` with
+  `tests/golden/default.yaml`; `oxmoat/tests/deploy_manifests.rs` parses the golden render and the
+  generated `deploy/k8s` files (same hostPID/capability/read-only-mount invariants, httpGet probes
+  on the `metrics` port, checksum annotations, and the policy ConfigMap compiling for both arches).
+  **Deviation:** the agent accepts one `--policy` file, so the DaemonSet passes the entry selected
+  by `values.policyName`; all `values.policies`/`extraPolicies` entries are still rendered into the
+  mounted `oxmoat-policies` ConfigMap, and `values.policyName` switches between them until M9 adds
+  `--policy-dir`. The `oxmoat-config` ConfigMap is mounted for M9's `--config`.
+
+---
+
+## 19. Testbed
+
+`testbed/` is the single place that explains and runs verification:
+- `testbed/README.md`: test layers (unit → blaze/cargo, CLI, manifests, VM e2e, static, kernel
+  matrix), exact commands, what each scenario proves, how to read failures, cleanup guarantees.
+- `testbed/lima/oxmoat.yaml`: the Lima VM definition (Ubuntu 24.04, `lsm=…,bpf`, toolchains,
+  bpf-linker 0.13.0, musl, podman, helm) so the VM is reproducible; `testbed/lima/kernels/*.yaml`
+  for the kernel matrix (Ubuntu 22.04 5.15, Debian 12 6.1, Rocky 9 5.14, Ubuntu 24.04 without
+  `lsm=bpf`).
+- `testbed/vm-test.sh` (moved from `scripts/`, which keeps a forwarding stub) and
+  `testbed/verify.sh`: the full gate in order (fmt, clippy, cargo test, release build, static build,
+  helm lint + render-vs-golden diff, verifier report, vm-test with both binaries, leak check) with a
+  PASS/FAIL table; `--quick` skips the two suites. (`blaze test` is the macOS fast loop, not part of
+  the VM gate.)
+- `testbed/verifier-report.sh` → `oxmoat doctor --load-all`: loads every program variant
+  **without attaching** and prints verifier-processed instruction counts and stack usage per
+  program; used to prove every program verifies on each matrix kernel (§SAFETY).
+
+### 19.1 Kernel matrix (implemented)
+`testbed/matrix/` runs the static binary on **5.15, 6.3, 6.5, 6.7 and 7.0** (Ubuntu mainline arm64
+builds, sha256-verified against the mainline `CHECKSUMS`), plus the dev VM's 6.8:
+- `matrix.yaml`: one Lima VM `oxmoat-matrix` (Ubuntu 24.04 userland, BPF LSM on the cmdline of every
+  kernel) with the repository mounted **read-only**; nothing run there can modify the source tree.
+- `install-kernels.sh` installs the kernels listed in `kernels.txt` (idempotent); `boot-kernel.sh`
+  selects the next boot kernel via GRUB.
+- `run.sh` (macOS): for each kernel, select → restart only `oxmoat-matrix` (never the dev VM) →
+  confirm `uname -r` → copy the static binary → `doctor`, `doctor --load-all`, full vm-test →
+  per-kernel logs and a summary table. `SUITE=0` runs boot + doctor + load-all only.
+
+First run (M8 binary) — every kernel boots with BPF LSM and BTF; `doctor --load-all` results:
+
+| Kernel | Loaded / 36 | Failure |
+|---|---|---|
+| 5.15 | 11 (8 skipped) | file hooks and `sys_enter_raw/tp` fail (under investigation) |
+| 6.3, 6.5, 6.7 | 15 | all 21 file-hook variants (lsm/fentry/kprobe): verifier `reg type unsupported for arg#0 function <prog>` — the handler body is emitted as a separate global BTF function with a pointer-to-Rust-struct argument, which pre-6.8 verifiers reject for global subprograms |
+| 6.8 | 36 | — (max 870,776 processed instructions: 13 % headroom) |
+| 7.0 | 35 | `inode_rename_lsm` exceeds the 1M processed-instruction limit (E2BIG) |
+
+Conclusion: until fixed, file monitoring only works on 6.8. Fixing these (inline handler bodies so
+no global subprograms with ctx-struct arguments are emitted; cut verifier complexity of the file
+hooks to ≤ 50 % of the 1M budget on every matrix kernel; diagnose 5.15) is milestone **M8.5**, gated
+by the matrix: every program loads (or is skipped with a probe reason) on every kernel, and the vm-test
+suite passes on each kernel with scenarios declaring the capabilities they need.
+
+See `SAFETY.md` for the safety argument and evidence.
+
+**Implementation note (M8).** `testbed/lima/oxmoat.yaml` is the reproducible
+instance (Ubuntu 24.04, `lsm=…,bpf`, Rust stable+nightly+rust-src, pinned
+bpf-linker 0.13.0 and helm 3.16.3); `testbed/lima/kernels/` holds the 5.15,
+6.1, 5.14 and no-BPF-LSM matrix definitions. `testbed/verify.sh` runs the gate
+in order (fmt, clippy, `cargo test`, release build, static build, helm lint +
+render-vs-golden, verifier report, vm-test release/static, leak check) with a
+PASS/FAIL table; `testbed/verifier-report.sh` saves the JSON report. The
+verifier numbers for 6.8 are in `SAFETY.md` §3.
+
+---
+
+## 20. Process snapshot & drift mode
+
+**Goal.** Capture what normally runs on a node (or in a workload), then emit a message whenever
+something outside that snapshot appears.
+
+- **Capture.** `oxmoat baseline capture -o baseline.yaml` walks `/proc` (host pid ns) and writes
+  one entry per distinct *process identity*:
+  `{scope: host|container, exe, exe_ino/dev, parent_exe, user, cmd_pattern?}`. Containers are keyed
+  by exe + parent exe inside the container (pod/container IDs are not stable across restarts). The
+  file is plain YAML, sorted and reviewable, meant to live in Git/ConfigMap.
+- **Learn.** `oxmoat run --baseline learn=<file> --learn-for 24h` starts from a capture and adds
+  every observed exec identity (from the exec events already produced) until the window ends, then
+  writes the file and switches to detect. Learning never alerts.
+- **Detect.** `--baseline detect=<file>`: every exec (kernel event) and every process found by a
+  periodic `/proc` re-scan (default 5 min; catches anything started before the agent) is checked
+  against the baseline. Anything not in it → one `process_drift` event
+  `{reason: new_exe|new_parent|new_user|exe_replaced (same path, different inode), identity, process, container}`,
+  a WARN log line, and `oxmoat_drift_total{reason,scope}`. Each new identity is reported once per
+  agent run (bounded LRU of reported keys), so a looping process cannot flood.
+- **Enforce (later, opt-in).** Containers only: deny exec of identities outside the baseline via
+  `bprm_check_security` (LSM / fmod_ret rungs, §16). Off by default; audit first.
+- **Messages.** Drift events go through the normal outputs (stdout/journal/file, Tetragon format if
+  selected), so existing log pipelines (Fluent Bit, Vector, Loki, a SIEM) turn them into alerts.
+  A `webhook` output (plain HTTP POST of the JSON event to an in-cluster relay, bounded queue,
+  drop + count on failure) is planned; no TLS client in v0.
+- Pure logic (identity normalization, diff, learn merge, report dedup) lives in
+  `oxmoat-core::baseline` with unit tests.
+
+---
+
+## 21. Container escape detection
+
+Container-escape signals that Oxmoat watches for, built on the existing attribution (task
+`mnt_ns`/`pid_ns` vs the host's, cgroup → container) and hooks. Each signal is a detector in
+`AgentConfig.detectors.containerEscape` (on by default, observe); where Tetragon can express it, the
+same rule also ships as a TracingPolicy in `policies/tetragon/container-escape.yaml`.
+
+| Signal (from a task inside a container) | Hook (ladder) | Severity | Can block? |
+|---|---|---|---|
+| joins a **host** namespace (`setns`/`nsenter -t 1`): the task's nsproxy switches to a host ns inode | `fentry`/`kprobe` `switch_task_namespaces` (+ `raw_tp sys_exit` of `setns`/`unshare` to confirm) | critical | kill |
+| **escaped process**: cgroup says container, but `mnt_ns` == host mnt ns, or exec of a binary reached via `/proc/<pid>/root` | exec path (§5.7) | critical | kill |
+| `mount` from a container (block devices, `cgroup`, `proc`/`sysfs` remount, bind of host paths) | `lsm/sb_mount` → fmod_ret → kprobe | high | yes (rungs 1–2) |
+| write to host-escape knobs: cgroup v1 `release_agent`/`notify_on_release`, `/proc/sys/kernel/core_pattern`, `/proc/sys/kernel/modprobe`, `/sys/kernel/uevent_helper` | file hooks (`file_open` write / `file_permission`) | critical | yes |
+| `open_by_handle_at` (the "shocker" breakout) | syscall rule | critical | yes (rung 1–3) |
+| access to runtime sockets: `docker.sock`, `containerd.sock`, `crio.sock`, `kubelet` dirs | file hooks / `socket_connect` (LSM) on AF_UNIX paths | high | yes |
+| access to `/proc/1/root`, `/proc/<host-pid>/root` or `/proc/*/mem` of non-container pids | file hooks + ptrace hook | high | yes |
+| kernel attack surface: `init_module`/`finit_module`, `bpf`, `kexec_load`, `keyctl`, `userfaultfd`, `ptrace` of a non-container pid | existing syscall / LSM rules | high | yes |
+| privileged capability use: `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH` | `lsm/capable` → fentry `cap_capable` → kprobe | medium | observe (blocking `capable` is too broad) |
+
+Events are `container_escape {signal, detail, process, container}` and roll up into
+`oxmoat_container_escape_total{signal}`. VM tests reproduce each signal with
+`unshare --mount --pid --fork` "containers" (same technique as `container-paths`) and, where it
+is safe, a podman container; tests never perform a real escape against the host.
+
+---
+
+## 22. Listening port monitoring
+
+**Goal.** Know which ports are open on each node, by which process/container, and flag ones that
+are **widely open** (bound to all interfaces).
+
+- **Events.** `port_listen` when a socket enters LISTEN (TCP) or binds (UDP), `port_close` when it
+  stops: `{proto: tcp|udp, family, addr, port, exposure: wildcard|specific|loopback, netns: host|<inode>,
+  process, container, allowed: bool, rule?}`.
+- **Hooks (ladder).** TCP: `tp/sock/inet_sock_set_state` (stable tracepoint, ≥4.16; `→ TCP_LISTEN`
+  and `TCP_LISTEN →`) → `kprobe/inet_csk_listen_start`. UDP: `lsm/socket_bind` → `fentry/security_socket_bind`
+  → `kprobe/inet_bind`. Socket fields come from the tracepoint format or BTF offsets.
+- **Inventory.** At startup and every 60 s the agent reads `/proc/net/{tcp,tcp6,udp,udp6}` for the host
+  netns (`/proc/1/net/*`) and each container netns (one representative pid per netns), maps socket
+  inodes to processes via `/proc/<pid>/fd`, and reconciles with the event stream (catches sockets
+  opened before the agent). `GET /ports` on the health endpoint (§17) returns the inventory as JSON.
+- **Policy.** `AgentConfig.ports`: `allow: [{port, proto?, exe?, addr?}]`; a wildcard listener on the
+  **host netns** (including `hostNetwork` pods) that matches no allow entry → `port_listen` with
+  `allowed: false`, severity high, WARN log, `oxmoat_ports_unexpected` gauge. Optional
+  `action: block` for containers via `lsm/socket_listen` / `socket_bind` (rungs 1–2) — audit first.
+- **Metrics.** `oxmoat_listening_ports{proto,exposure,netns_kind}` gauge, `oxmoat_ports_unexpected`
+  gauge; per-port detail only via `/ports` and events (keeps label cardinality bounded).
+- **Honest limit.** "Widely open" means bound to `0.0.0.0`/`::`. Whether the port is reachable from
+  outside also depends on host firewall (nftables/iptables), cloud security groups and Kubernetes
+  NetworkPolicy, which Oxmoat does not evaluate in v0.
+
+
+---
+
+## 23. ARM64 and multi-arch
+
+Development and all runtime verification so far are on aarch64 (6.8). Platform facts that shape
+the design:
+
+1. **Syscall portability.** arm64 uses the generic table: no `open`, `stat`, `lstat`, `fork`,
+   `vfork`, `chmod`, `chown`, `mkdir`, `rmdir`, `unlink`, `rename`, `dup2`, `poll`, `select`, … (only
+   the `*at`/newer forms). A syscall name that does not exist on an architecture is a **per-arch
+   WARN and skipped** for that arch, not a policy error (today it is an error — fix in M9). Tetragon
+   `sys_*` names follow the same rule.
+2. **Compat (32-bit) tasks — enforcement bypass.** arm64 kernels with `CONFIG_COMPAT` (and CPUs
+   with AArch32 EL0) run ARMv7 binaries whose syscall numbers differ (e.g. `ptrace` = 26, which is
+   `inotify_init1` in the arm64 table) and which enter via `__arm64_compat_sys_*`, so number-based
+   rules and wrapper kprobe overrides miss them. x86_64 has the same issue with ia32/`int 0x80`.
+   The kernel side detects compat tasks (thread-info flag via BTF), maps them through the
+   compat table (`oxmoat-core::syscalls` gains arm/i386 tables), and the policy option
+   `compat: observe|deny` (default `deny` inside containers in enforce mode, `observe` elsewhere)
+   decides what happens to compat syscalls. LSM-based rules are unaffected (semantic hooks).
+3. **No trampolines before arm64 6.0** → no BPF LSM, fentry or fmod_ret on 5.x arm64 kernels
+   (Ubuntu 22.04 arm64, RHEL/Rocky 9, AL2, Jetson) even with `lsm=bpf`. The ladder degrades to
+   kprobe/tracepoint; file blocking is unavailable there (kill-only), syscall blocking uses kprobe
+   override where `error_injection` allows. `doctor` states this explicitly.
+4. **No-BTF kernels** (Raspberry Pi OS, Jetson, vendor kernels): `--btf <file>` loads external BTF
+   (e.g. BTFHub) for offsets; without it features degrade as today.
+5. **Page size** 4K / 16K / 64K: ring buffer and perf buffers are sized from the runtime page size
+   (16 MiB ring buffer is valid on all three); memory figures (§11) list 4K and 64K.
+6. **Tagged user pointers** (TBI/MTE): user pointers are untagged (top byte cleared) before
+   `bpf_probe_read_user*`.
+7. **Emulated binaries** (binfmt_misc: qemu-user for amd64 images on arm64 nodes, Rosetta in
+   Lima): exec identity records both the interpreter and the original binary
+   (`bprm->filename` vs `bprm->interp`); `matchBinaries`, drift baselines and the G6 parent check
+   use the original binary.
+8. **Big-endian aarch64** is rejected by `doctor` with a clear message (object is `bpfel`).
+9. **Multi-arch delivery**: one image manifest (amd64+arm64) built natively on both CI runners;
+   static musl binaries for both; Helm chart has no arch pinning.
+10. **Verification gap (reverse)**: x86_64 kernel paths (`__x64_sys_*`, x86 `pt_regs`, ia32) have never
+    run. CI x86 runners run the observe e2e subset; a Lima QEMU x86_64 VM runs LSM/enforce scenarios.
+    The kernel matrix includes Ubuntu 22.04 arm64 (5.15, no trampoline), a 64K-page kernel
+    (Rocky 9 `kernel-64k`), and x86_64.
+11. **Performance** is measured on real ARM server hardware (e.g. one Graviton instance) as well as
+    the VM; big.LITTLE boards report per-core-type overhead.
+
+---
+
+## 24. Footprint budget, cgroup enforcement and deployment profiles
+
+Inputs: an external review of "Rust eBPF runtime probe vs tuning Tetragon" for GPU inference nodes on
+vendor-managed (neocloud) hosts with a **64 MiB per-node agent memory budget**. Accepted points are
+design below; rejected ones are recorded with the reason.
+
+### 24.1 Memory model and budget
+- **Budget: ≤ 64 MiB per node, kernel side included.** Since Linux 5.11 BPF map memory is charged to the
+  memcg of the creating process, so in Kubernetes the DaemonSet's memory limit covers maps + ring buffer
+  + user space. Budget split target: user-space RSS ≤ 24 MiB idle / ≤ 32 MiB under load; kernel maps +
+  ring buffer ≤ 16 MiB at default sizes on a 192-CPU node.
+- **What actually costs memory** (and does not go away with Rust): preallocated hash maps, per-CPU maps
+  and perf buffers (× CPU count — GPU nodes have 100–400 CPUs), the ring buffer, the process cache, and
+  (if ever added) Kubernetes informers.
+- Changes this implies:
+  - Ring buffer default **2 MiB** (was 16 MiB), `--ringbuf-size` (power of two, ≥ page size, validated
+    against the runtime page size, §23). Drops are counted, so undersizing is visible.
+  - Hash maps populated from user space (`WATCH_INODES`, `CGROUP_SCOPE`, `EXE_ALLOW`, rule maps) use
+    `BPF_F_NO_PREALLOC`; LRU maps (`RATE`) stay preallocated (kernel requirement) and are sized from
+    config. `max_entries` come from `AgentConfig.limits` with node-scale defaults (watched inodes 8192,
+    cgroups = 2 × max pods, rate buckets 4096) instead of fixed 64 K.
+  - Per-CPU maps hold only small values (`STATS`); per-CPU scratch (`PATH_SCRATCH`, 448 B) is
+    accepted (≈ 86 KiB at 192 CPUs). PerfEventArray fallback uses 1 page per CPU by default.
+  - Tokio `current_thread` runtime (event reader, fswatch, HTTP and sinks are I/O-bound), no thread pool.
+  - Process/enrichment cache bounded (10 k entries, LRU) — already the case; exposed as a metric.
+  - **No Kubernetes informers in v0.** If pod metadata is added later: node-scoped
+    (`fieldSelector=spec.nodeName=<node>`), metadata-only watch, never a cluster-wide pod cache.
+- **Verification:** testbed L9 measures, per scenario, user RSS (`/proc/<pid>/status`), kernel map
+  memory (`memlock` in `/proc/<pid>/fdinfo/<map fd>`, summed), and the pod's memcg usage in the
+  container-image scenario; results are written to §11 with CPU count and page size. A regression over
+  budget fails `testbed/perf.sh`.
+
+### 24.2 Baseline comparison with Tetragon (keeps us honest)
+The review's first recommendation — "profile and tune Tetragon before building" — is right for a team
+choosing a tool. For Oxmoat it becomes a **benchmark**: `testbed/compare-tetragon.sh` (VM, opt-in)
+runs Tetragon with equivalent TracingPolicies (the §15 corpus is valid Tetragon input) and tuned
+settings (only needed policies, small ring buffer and process cache), and records memory, CPU overhead
+and event parity next to Oxmoat's numbers. If tuned Tetragon meets a deployment's needs, the docs say so.
+
+### 24.3 Enforcement without BPF LSM: cgroup programs and fmod_ret
+Vendor hosts often cannot change kernel boot parameters, so `lsm=…,bpf` may be unavailable. Two
+mechanisms enforce without it and are added to the §16 ladder:
+
+| Goal | Mechanism | Needs LSM? | Notes |
+|---|---|---|---|
+| **Egress control per container/pod** | `cgroup/connect4`, `cgroup/connect6`, `cgroup/sendmsg4/6` (sock_addr) attached to the workload's cgroup | no (cgroup v2 BPF, ≥ 4.17) | Deny by destination CIDR/port; no event stream needed (counter + sampled events). Attach with `BPF_F_ALLOW_MULTI`; verify interaction with programs the CNI/runtime attach. |
+| **Device access** (e.g. `/dev/nvidia*`) | `cgroup/dev` program on the workload's cgroup | no | runc/crun already attach one; cgroup v2 runs all attached device programs and denies if any denies — **verify on the target runtime before enabling**. |
+| **File access on sensitive dirs** (e.g. model weights) | `lsm/file_open` → **`fmod_ret/security_file_open`** | fmod_ret: no LSM, needs BPF trampoline (x86_64 ≥ 5.7, arm64 ≥ 6.0) | The verifier allows `BPF_MODIFY_RETURN` on `security_*` functions independent of `lsm=` — must be proven in the VM with `bpf` removed from `lsm=` before it is relied on. |
+| **Exec session audit** | tracepoints (`sched_process_exec/fork/exit`) | no | Extend G6: once a `container_exec` (kubectl exec / nsenter) is detected, follow that process subtree and emit every exec in the session with a `session_id`; low volume. |
+
+Policy surface: egress and device rules live in `AgentConfig` (`egress:`, `devices:`), scoped by
+container cgroup / pod label resolved from the cgroup path; Tetragon has no equivalent CRD for these.
+
+### 24.4 Deployment profile: GPU / high-core-count nodes on vendor hosts
+- Minimal policy set (egress, devices, sensitive dirs, exec session audit), `mode: audit` rollout.
+- Pre-flight without installing anything: `testbed/preflight.sh` (POSIX sh, read-only): kernel
+  release + arch, `/sys/kernel/security/lsm`, BTF presence, `CONFIG_BPF_LSM`, cgroup v2, trampoline
+  expectation by arch/version, error-injection list presence, page size, CPU count → prints which
+  §16 rungs will be available. `oxmoat doctor` remains the authoritative check.
+- arm64 GPU nodes (Grace-based) follow §23: BPF LSM / fentry / fmod_ret only on ≥ 6.0.
+
+### 24.5 Points reviewed and not adopted
+- **"Write the kernel side in C (Aya's Rust CO-RE is weak)."** True that Rust eBPF lacks clang's
+  `preserve_access_index` relocations; Oxmoat compensates by resolving every kernel field offset from
+  the running kernel's BTF in user space and passing it through `CONFIG`/`TP_OFFSETS` (DESIGN §2, §5.1),
+  verified on 6.8 aarch64 with and without LSM. Rewriting working, tested programs is not justified.
+  **Re-open trigger:** if a program needs relocation features we cannot emulate (field-existence checks,
+  type-dependent layouts across kernel versions) or the offset plumbing exceeds ~40 fields, write *that*
+  program in C (`clang -target bpf`, embedded and loaded by Aya, which loads C objects unchanged).
+- **"v1 = egress + device only; no policy engine."** Narrow scope is right for a single-purpose
+  deployment, but this project's requirements include syscall/file/PKI/sshd/container monitoring and
+  Tetragon-compatible policies. We keep the scope, but the §24.4 profile ships only the narrow set, and
+  there is still **no CRD controller** (policies are files/ConfigMaps).
+- **"Go GC is not the problem."** Agreed — adopted as §24.1's cost model rather than as a reason to
+  switch languages.
+- **"Per-arch `vmlinux.h` / `PT_REGS_PARM*` macros."** C-toolchain concerns; Oxmoat reads BTF at
+  runtime per host and resolves `pt_regs` layout from BTF, so one object serves both arches.
+
+### 24.6 Main risk
+Owning a kernel component across several vendors' kernels. Mitigations already in the plan: probe +
+ladder (§14/§16), fail-open verdicts, audit-first rollout, and the kernel/arch CI matrix (§12.1 L11,
+§23) — which must include the actual vendor kernels before a production rollout.

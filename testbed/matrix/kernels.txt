@@ -1,0 +1,6 @@
+# version  mainline-dir  (Ubuntu mainline arm64 builds, https://kernel.ubuntu.com/mainline/)
+5.15  v5.15
+6.3   v6.3
+6.5   v6.5
+6.7   v6.7
+7.0   v7.0

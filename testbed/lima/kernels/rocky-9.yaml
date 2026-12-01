@@ -1,0 +1,22 @@
+# Kernel matrix: Rocky Linux 9, kernel 5.14, BPF LSM active (DESIGN §19).
+vmType: vz
+cpus: 2
+memory: 4GiB
+disk: 30GiB
+mounts:
+  - location: "{{.Dir}}/../../.."
+    mountPoint: /oxmoat
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      dnf install -y jq curl grub2-tools
+      grubby --update-kernel=ALL --args="lsm=lockdown,capability,landlock,yama,selinux,bpf"
+minimumLimaVersion: 2.0.0
+images:
+  - location: "https://dl.rockylinux.org/pub/rocky/9/images/aarch64/Rocky-9-GenericCloud-Base.latest.aarch64.qcow2"
+    arch: "aarch64"
+  - location: "https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2"
+    arch: "x86_64"

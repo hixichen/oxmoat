@@ -1,12 +1,16 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: oxmoat-policy
+  name: oxmoat-policies
   namespace: oxmoat
   labels:
     app.kubernetes.io/name: oxmoat
+    app.kubernetes.io/instance: oxmoat
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: oxmoat-0.1.0
 data:
-  policy.yaml: |
+  default.yaml: |
     apiVersion: oxmoat.dev/v1alpha1
     kind: Policy
     mode: audit

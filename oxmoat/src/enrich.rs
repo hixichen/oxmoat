@@ -56,6 +56,11 @@ impl Enricher {
         self.cache.remove(&pid);
     }
 
+    /// Number of cached `/proc` entries (bounded by `CACHE_LIMIT`).
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
     /// Process record for an event. Kernel-attributed fields (ppid) win; the
     /// `/proc` cache fills in fields the kernel cannot provide (exe, cmdline).
     #[tracing::instrument(level = "trace", skip_all, fields(pid = header.pid))]

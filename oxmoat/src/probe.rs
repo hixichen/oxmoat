@@ -131,9 +131,13 @@ fn tracepoint_id(relative: &str) -> Option<u32> {
     caps::parse_tracepoint_id(&text)
 }
 
-/// `oxmoat doctor`: probe, print the capability table and the attach plan.
-pub fn doctor(policy: Option<CompiledPolicy>) -> Result<()> {
+/// `oxmoat doctor`: probe, print the capability table and the attach plan,
+/// optionally loading every program variant for verifier statistics.
+pub fn doctor(policy: Option<CompiledPolicy>, load_all: bool, json: bool) -> Result<()> {
     let capabilities = capabilities();
+    if json && load_all {
+        return crate::loadall::report(&capabilities, true);
+    }
     for line in capabilities.lines() {
         let status = if line.supported { "[ok]  " } else { "[warn]" };
         println!("{status} {:<20} {}", line.name, line.detail);
@@ -200,6 +204,10 @@ pub fn doctor(policy: Option<CompiledPolicy>) -> Result<()> {
     }
     if !required_ok {
         bail!("required kernel features are missing");
+    }
+    if load_all {
+        println!();
+        crate::loadall::report(&capabilities, false)?;
     }
     Ok(())
 }

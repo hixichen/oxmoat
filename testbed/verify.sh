@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Full verification gate (DESIGN §19). Run inside the Linux VM from the
+# repository root, or from macOS with --from-mac:
+#
+#   testbed/verify.sh                 # everything
+#   testbed/verify.sh --quick         # skip the two vm-test suites
+#   testbed/verify.sh --from-mac --quick
+#
+# Steps: fmt -> clippy -> cargo test -> release build -> static build ->
+# helm lint + render-vs-golden diff -> doctor --load-all -> vm-test (release)
+# -> vm-test (static) -> leak check. Prints a PASS/FAIL table and exits
+# non-zero if any step failed. Per-step logs stay under /tmp/oxmoat-verify-*.
+
+set -uo pipefail
+
+if [ "${1:-}" = "--from-mac" ]; then
+  shift
+  REMOTE="cd /oxmoat && ./testbed/verify.sh"
+  if [ "$#" -gt 0 ]; then
+    printf -v REMOTE '%s %q' "$REMOTE" "$@"
+  fi
+  exec limactl shell oxmoat -- bash -lc "$REMOTE"
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+QUICK=0
+case "${1:-}" in
+  --quick) QUICK=1 ;;
+  "") ;;
+  *)
+    echo "unknown argument: $1 (expected --quick)" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "verify.sh must run inside the Linux VM (use --from-mac on macOS)" >&2
+  exit 2
+fi
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/target}"
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  SUDO="sudo -E env PATH=$PATH"
+fi
+
+TARGET="${OXMOAT_TARGET:-$(uname -m | sed -e 's/arm64/aarch64/' -e 's/amd64/x86_64/')-unknown-linux-musl}"
+RELEASE_BIN="$CARGO_TARGET_DIR/release/oxmoat"
+STATIC_BIN="$CARGO_TARGET_DIR/$TARGET/release/oxmoat"
+HELM="$HOME/.local/bin/helm"
+
+RUN_DIR="$(mktemp -d /tmp/oxmoat-verify.XXXXXX)"
+NAMES=()
+RESULTS=()
+FAILED=0
+
+run_step() {
+  local name="$1"
+  shift
+  local log="$RUN_DIR/${name//[^A-Za-z0-9_.-]/_}.log"
+  echo "==> $name"
+  if "$@" >"$log" 2>&1; then
+    NAMES+=("$name")
+    RESULTS+=("PASS")
+    echo "    PASS ($log)"
+  else
+    NAMES+=("$name")
+    RESULTS+=("FAIL")
+    FAILED=1
+    echo "    FAIL ($log)"
+    tail -30 "$log" | sed 's/^/      /'
+  fi
+}
+
+baseline_progs() {
+  command -v bpftool >/dev/null 2>&1 || return 0
+  $SUDO bpftool prog list 2>/dev/null | awk '
+    /^[0-9]+:/ { id=$1; sub(":", "", id); name="";
+      for (i=1;i<=NF;i++) if ($i == "name") name=$(i+1);
+      print id, name }' | sort -n
+}
+BASELINE_PROGS="$(baseline_progs)"
+
+fmt() { cargo fmt --all --check; }
+clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
+tests() { cargo test --workspace; }
+release_build() { cargo build --release -p oxmoat; }
+static_build() { ./scripts/build-static.sh --target "$TARGET"; }
+helm_lint() { "$HELM" lint deploy/helm/oxmoat; }
+helm_golden() {
+  "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat >"$RUN_DIR/render.yaml" &&
+    diff -u deploy/helm/oxmoat/tests/golden/default.yaml "$RUN_DIR/render.yaml"
+}
+verifier() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/verifier-report.sh; }
+vm_test_release() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/vm-test.sh; }
+vm_test_static() { OXMOAT_BIN="$STATIC_BIN" ./testbed/vm-test.sh; }
+
+run_step fmt fmt
+run_step clippy clippy
+run_step test tests
+run_step release-build release_build
+run_step static-build static_build
+run_step helm-lint helm_lint
+run_step helm-golden helm_golden
+run_step verifier verifier
+if [ "$QUICK" != 1 ]; then
+  run_step vm-test-release vm_test_release
+  run_step vm-test-static vm_test_static
+fi
+
+echo "==> leak check"
+LEAKS=""
+if pgrep -x oxmoat >/dev/null 2>&1; then
+  LEAKS+="oxmoat process; "
+fi
+if $SUDO test -e /etc/systemd/system/oxmoat-vmtest.service; then
+  LEAKS+="oxmoat-vmtest.service; "
+fi
+if $SUDO podman ps -a --format '{{.Names}}' 2>/dev/null | grep -qx oxmoat-vmtest; then
+  LEAKS+="container; "
+fi
+if $SUDO podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -qx 'localhost/oxmoat:vmtest'; then
+  LEAKS+="image; "
+fi
+if command -v bpftool >/dev/null 2>&1; then
+  NEW_PROGS="$(comm -13 <(printf '%s\n' "$BASELINE_PROGS") <(baseline_progs) | awk '{print $2}' | grep -v '^sd_' || true)"
+  [ -z "$NEW_PROGS" ] || LEAKS+="BPF programs: $NEW_PROGS; "
+fi
+if [ -n "$LEAKS" ]; then
+  NAMES+=("leak-check")
+  RESULTS+=("FAIL")
+  FAILED=1
+  echo "    FAIL ($LEAKS)"
+else
+  NAMES+=("leak-check")
+  RESULTS+=("PASS")
+  echo "    PASS"
+fi
+
+echo
+echo "=============================== verify summary ==============================="
+printf '%-24s %s\n' "STEP" "RESULT"
+for i in "${!NAMES[@]}"; do
+  printf '%-24s %s\n' "${NAMES[$i]}" "${RESULTS[$i]}"
+done
+echo "logs: $RUN_DIR"
+if [ "$FAILED" -ne 0 ]; then
+  echo "verify: FAIL"
+  exit 1
+fi
+echo "verify: PASS"

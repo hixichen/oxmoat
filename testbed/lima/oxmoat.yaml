@@ -1,0 +1,98 @@
+# Reproducible Lima instance for the oxmoat testbed (DESIGN §19).
+#
+#   limactl start --name=oxmoat testbed/lima/oxmoat.yaml
+#
+# Ubuntu 24.04 aarch64/x86_64, kernel 6.8 with BPF LSM active, Rust stable +
+# nightly + rust-src, bpf-linker 0.13.0 (prebuilt, sha256-pinned), musl-tools,
+# podman, jq and helm 3.16.3 (sha256-pinned). The repository is mounted at
+# /oxmoat writable; no host system directory is mounted.
+#
+# The VM is a throwaway verification host. Do not run this on a production
+# machine; see SAFETY.md for the test-suite guards.
+
+vmType: vz
+cpus: 4
+memory: 6GiB
+disk: 40GiB
+
+mounts:
+  - location: "{{.Dir}}/../.."
+    mountPoint: /oxmoat
+    writable: true
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        build-essential pkg-config clang llvm libelf-dev jq zstd curl \
+        ca-certificates linux-tools-common linux-tools-$(uname -r) bpftool \
+        musl-tools podman python3 \
+        || apt-get install -y --no-install-recommends \
+        build-essential pkg-config clang llvm libelf-dev jq zstd curl \
+        ca-certificates musl-tools podman python3
+      # BPF LSM is compiled in on Ubuntu but inactive until it is listed in
+      # lsm=. Add it once, persistently, without touching other boot options.
+      if ! grep -q 'lsm=.*bpf' /etc/default/grub /etc/default/grub.d/* 2>/dev/null; then
+        echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=lockdown,capability,landlock,yama,apparmor,bpf"' \
+          > /etc/default/grub.d/99-bpf-lsm.cfg
+        update-grub
+      fi
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux
+      if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal
+      fi
+      . "$HOME/.cargo/env"
+      rustup toolchain install stable --component clippy,rustfmt
+      rustup toolchain install nightly --component rust-src
+      rustup default stable
+      arch="$(uname -m)"
+      case "$arch" in
+        aarch64) rustup target add aarch64-unknown-linux-musl
+                 bpf_sha=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+                 helm_arch=arm64
+                 helm_sha=5bd34ed774df6914b323ff84a0a156ea6ff2ba1eaf0113962fa773f3f9def798 ;;
+        x86_64)  rustup target add x86_64-unknown-linux-musl
+                 bpf_sha=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+                 helm_arch=amd64
+                 helm_sha=f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea ;;
+        *) echo "unsupported architecture $arch" >&2; exit 1 ;;
+      esac
+      # bpf-linker 0.13.0 prebuilt (same pinned assets as CI).
+      bpf_asset="bpf-linker-${arch}-unknown-linux-musl.tar.zst"
+      curl -fsSL -o "/tmp/$bpf_asset" \
+        "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/$bpf_asset"
+      echo "$bpf_sha  /tmp/$bpf_asset" | sha256sum -c -
+      mkdir -p "$HOME/.cargo/bin"
+      tar --zstd -xOf "/tmp/$bpf_asset" bpf-linker >"$HOME/.cargo/bin/bpf-linker"
+      chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+      rm -f "/tmp/$bpf_asset"
+      # helm 3.16.3 pinned by the published tarball sha256.
+      helm_asset="helm-v3.16.3-linux-${helm_arch}.tar.gz"
+      curl -fsSL -o "/tmp/$helm_asset" "https://get.helm.sh/$helm_asset"
+      echo "$helm_sha  /tmp/$helm_asset" | sha256sum -c -
+      mkdir -p "$HOME/.local/bin"
+      tar -xzf "/tmp/$helm_asset" -C /tmp
+      install -m 0755 "/tmp/linux-${helm_arch}/helm" "$HOME/.local/bin/helm"
+      rm -rf "/tmp/$helm_asset" "/tmp/linux-${helm_arch}"
+      bpf-linker --version
+      helm version --short
+
+minimumLimaVersion: 2.0.0
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+    digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+    variant: "server"
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+    digest: "sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+    variant: "server"

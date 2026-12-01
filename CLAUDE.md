@@ -37,7 +37,7 @@ Linux builds and runtime tests run in the Lima VM `oxmoat` (repo mounted at `/ox
 ```bash
 limactl shell oxmoat -- bash -lc 'source ~/.cargo/env; cd /oxmoat; export CARGO_TARGET_DIR=$HOME/target; cargo build --release'
 sudo $HOME/target/release/oxmoat doctor     # inside the VM
-sudo scripts/vm-test.sh                     # end-to-end scenarios
+sudo testbed/vm-test.sh                     # end-to-end scenarios (scripts/ forwards)
 ```
 Keep code that only compiles on Linux small and `cfg`-gated; push the logic into `oxmoat-core`.
 

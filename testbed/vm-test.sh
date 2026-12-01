@@ -1,0 +1,1471 @@
+#!/usr/bin/env bash
+# Linux-VM smoke test for the release agent.
+#
+# Run inside a Linux VM from the repository root:
+#   ./testbed/vm-test.sh
+#   OXMOAT_BIN=/path/to/oxmoat ./testbed/vm-test.sh   # e.g. the static build
+#
+# Runs the original smoke scenarios (default, `files=kprobe`, `files=fentry`),
+# a k8s-pki scenario under every file attach method, syscall scenarios for
+# both transports, enforcement/break-glass/kill, container paths, ssh auth,
+# the systemd unit, the health/metrics endpoint, and the container image
+# emulating the DaemonSet. It checks:
+#   * exec events carry the kernel-attributed ppid/pid_ns/mnt_ns,
+#   * file events for /tmp/oxmoat-smoke carry the expected `source`,
+#   * a pid-namespace exec (nsenter, no container runtime) is reported as
+#     `container_exec` via=nsenter,
+#   * k8s PKI reads/writes/rename/chmod/chown/unlink/create are classified
+#     correctly, allow-listed exe reads are silent, and the agent's own
+#     fswatch traffic produces no events,
+#   * unshare/setns/mount syscall events carry names and decoded flags, and a
+#     syscall busy loop is rate limited (drops reported in agent stats),
+#   * aya-log records are bridged to stderr, spans are present, and events are
+#     never written to stderr,
+#   * the systemd unit verifies, starts, emits exec+file events, and all BPF
+#     programs are gone after SIGINT; scripts/install.sh works with DESTDIR,
+#   * /healthz, /readyz and /metrics answer correctly, 404/405 are rejected and
+#     the port closes on stop,
+#   * the scratch container image reaches the attach plan, serves /readyz on a
+#     published port, sees host exec and host PKI reads on stdout, and leaves no
+#     container or image behind.
+# Requires: kernel >= 5.15 with BTF and BPF LSM (`lsm=...,bpf`), cargo, jq,
+# root (eBPF), unshare/nsenter/pgrep, podman and systemd. The agent runs under
+# sudo as needed. bpftool is used for program-leak checks when present.
+
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+for tool in cargo jq unshare nsenter pgrep python3 timeout podman systemctl systemd-analyze file; do
+  command -v "$tool" >/dev/null || {
+    echo "missing required tool: $tool" >&2
+    exit 1
+  }
+done
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  SUDO="sudo -E env PATH=$PATH"
+fi
+
+if pgrep -x oxmoat >/dev/null 2>&1; then
+  echo "an oxmoat agent is already running; stop it before running the smoke test" >&2
+  exit 1
+fi
+
+# The instructions require building into CARGO_TARGET_DIR (the shared ./target
+# is not writable from the VM in the usual setup).
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+BIN="${OXMOAT_BIN:-$TARGET_DIR/release/oxmoat}"
+WATCH="/tmp/oxmoat-smoke"
+CROOT=""
+SSH_USER=""
+SSH_DROPIN=""
+SSHPASS_INSTALLED=0
+PID=""
+AGENT_PID=""
+NSPID=""
+UNSHARE_PID=""
+KUBE_ROOT_CREATED=0
+UNIT_INSTALLED=0
+CONTAINER_STARTED=0
+IMAGE_BUILT=0
+LOGS_PID=""
+BASELINE_PROGS=""
+SYSTEMD_UNIT="/etc/systemd/system/oxmoat-vmtest.service"
+PODMAN_IMAGE="localhost/oxmoat:vmtest"
+PODMAN_CONTAINER="oxmoat-vmtest"
+
+# Never let a recursive delete follow a mount into a host directory. Every
+# caller passes a path created by mktemp under /tmp/oxmoat-*.
+safe_rm_rf() {
+  local path="$1"
+  case "$path" in
+    /tmp/oxmoat-*) ;;
+    *)
+      echo "refusing rm -rf on $path (not under /tmp/oxmoat-*)" >&2
+      return 1
+      ;;
+  esac
+  if findmnt -rn -o TARGET | awk -v p="$path" '$0 == p || index($0, p "/") == 1 { found = 1 } END { exit !found }'; then
+    echo "refusing rm -rf on $path: mounts underneath" >&2
+    return 1
+  fi
+  $SUDO rm -rf --one-file-system -- "$path"
+}
+
+cleanup() {
+  if [ "${UNIT_INSTALLED:-0}" = 1 ]; then
+    $SUDO systemctl stop oxmoat-vmtest.service >/dev/null 2>&1 || true
+    $SUDO rm -f -- "$SYSTEMD_UNIT" 2>/dev/null || true
+    UNIT_INSTALLED=0
+    $SUDO systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  if [ "${CONTAINER_STARTED:-0}" = 1 ]; then
+    $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+    CONTAINER_STARTED=0
+  fi
+  if [ "${IMAGE_BUILT:-0}" = 1 ]; then
+    $SUDO podman rmi -f "$PODMAN_IMAGE" >/dev/null 2>&1 || true
+    IMAGE_BUILT=0
+  fi
+  if [ -n "${LOGS_PID:-}" ] && kill -0 "$LOGS_PID" 2>/dev/null; then
+    kill "$LOGS_PID" 2>/dev/null || true
+  fi
+  if [ -n "${CROOT:-}" ]; then
+    $SUDO umount -R "$CROOT" 2>/dev/null || true
+    safe_rm_rf "$CROOT" 2>/dev/null || true
+    CROOT=""
+  fi
+  if [ -n "${SSH_DROPIN:-}" ]; then
+    $SUDO rm -f "$SSH_DROPIN" 2>/dev/null || true
+    if $SUDO sshd -t 2>/dev/null; then
+      $SUDO systemctl reload ssh 2>/dev/null || true
+    fi
+    SSH_DROPIN=""
+  fi
+  if [ -n "${SSH_USER:-}" ]; then
+    $SUDO userdel -r -f "$SSH_USER" 2>/dev/null || true
+    SSH_USER=""
+  fi
+  # Defence in depth: no temporary ssh test account may survive the suite.
+  $SUDO getent passwd | awk -F: '/^oxmoat-ssh-/{print $1}' | while read -r user; do
+    $SUDO pkill -u "$user" 2>/dev/null || true
+    $SUDO userdel -r -f "$user" 2>/dev/null || true
+  done
+  if [ "${SSHPASS_INSTALLED:-0}" = 1 ]; then
+    $SUDO apt-get remove -y sshpass >/dev/null 2>&1 || true
+    SSHPASS_INSTALLED=0
+  fi
+  if [ -n "${NSPID:-}" ] && kill -0 "$NSPID" 2>/dev/null; then
+    $SUDO kill "$NSPID" 2>/dev/null || true
+  fi
+  if [ -n "${UNSHARE_PID:-}" ] && kill -0 "$UNSHARE_PID" 2>/dev/null; then
+    $SUDO kill "$UNSHARE_PID" 2>/dev/null || true
+  fi
+  if [ -n "${AGENT_PID:-}" ] && $SUDO kill -0 "$AGENT_PID" 2>/dev/null; then
+    $SUDO kill -INT "$AGENT_PID" 2>/dev/null || true
+  fi
+  if [ -n "${PID:-}" ]; then
+    wait "$PID" 2>/dev/null || true
+  fi
+  safe_rm_rf "$WATCH" 2>/dev/null || true
+  local dir
+  for dir in /tmp/oxmoat-smoke.* /tmp/oxmoat-pki.* /tmp/oxmoat-syscall.* \
+    /tmp/oxmoat-enforce-run.* /tmp/oxmoat-override.* /tmp/oxmoat-kill.* \
+    /tmp/oxmoat-croot.* /tmp/oxmoat-croot-run.* /tmp/oxmoat-ssh-run.* \
+    /tmp/oxmoat-systemd.* /tmp/oxmoat-container.* /tmp/oxmoat-install.* \
+    /tmp/oxmoat-health.*; do
+    [ -d "$dir" ] || continue
+    safe_rm_rf "$dir" 2>/dev/null || true
+  done
+  # Created by LogsDirectory=oxmoat in the temp unit; only remove when empty.
+  $SUDO rmdir /var/log/oxmoat 2>/dev/null || true
+  $SUDO rm -f /etc/kubernetes/pki/ca.key /etc/kubernetes/pki/old.key \
+    /etc/kubernetes/pki/new.key /etc/kubernetes/pki/ca.key.new \
+    /usr/local/bin/kube-apiserver /usr/local/bin/oxmoat-allow-cat 2>/dev/null || true
+  $SUDO rmdir /etc/kubernetes/pki 2>/dev/null || true
+  if [ "${KUBE_ROOT_CREATED:-0}" = 1 ]; then
+    $SUDO rmdir /etc/kubernetes 2>/dev/null || true
+  fi
+  safe_rm_rf /tmp/oxmoat-mnt 2>/dev/null || true
+  safe_rm_rf /tmp/oxmoat-enforce 2>/dev/null || true
+}
+
+# The PKI scenarios write fake keys into /etc/kubernetes/pki and a fake
+# /usr/local/bin/kube-apiserver, and cleanup() deletes them. On a real node that
+# would destroy the cluster CA, so refuse before the cleanup trap is installed.
+for real in /etc/kubernetes/pki /usr/local/bin/kube-apiserver /usr/local/bin/oxmoat-allow-cat; do
+  if $SUDO test -e "$real"; then
+    echo "refusing to run: $real already exists (this suite is for a throwaway VM, not a real node)" >&2
+    exit 2
+  fi
+done
+trap cleanup EXIT
+
+echo "==> building release binary"
+if [ -n "${OXMOAT_BIN:-}" ]; then
+  [ -x "$BIN" ] || {
+    echo "OXMOAT_BIN=$BIN is not executable" >&2
+    exit 1
+  }
+  echo "    using OXMOAT_BIN=$BIN"
+else
+  cargo build --release
+  [ -x "$BIN" ] || {
+    echo "missing release binary: $BIN" >&2
+    exit 1
+  }
+fi
+echo "    agent binary: $BIN"
+file "$BIN" | sed 's/^/    /'
+
+# Programs as "id name"; systemd/podman cgroup programs (sd_*) are loaded when
+# a unit/container starts and are not the agent's (filtered from leak checks).
+bpf_prog_entries() {
+  command -v bpftool >/dev/null 2>&1 || return 0
+  $SUDO bpftool prog list 2>/dev/null | awk '
+    /^[0-9]+:/ {
+      id = $1
+      sub(":", "", id)
+      name = ""
+      for (i = 1; i <= NF; i++) if ($i == "name") name = $(i + 1)
+      print id, name
+    }' | sort -n
+}
+BASELINE_PROGS="$(bpf_prog_entries)"
+
+PID_NS="$(readlink "/proc/$$/ns/pid" | sed 's/.*\[\([0-9]*\)\]/\1/')"
+MNT_NS="$(readlink "/proc/$$/ns/mnt" | sed 's/.*\[\([0-9]*\)\]/\1/')"
+PPID_EXPECTED="$$"
+echo "==> host pid_ns=$PID_NS mnt_ns=$MNT_NS (test shell $$)"
+
+# run_scenario <name> <expected file source> [extra agent args...]
+run_scenario() {
+  local name="$1"
+  local expected_source="$2"
+  shift 2
+  local work
+  work="$(mktemp -d "/tmp/oxmoat-smoke.${name}.XXXXXX")"
+  local events="$work/events.jsonl"
+  local log="$work/agent.log"
+
+  safe_rm_rf "$WATCH" 2>/dev/null || true
+  mkdir -p "$WATCH"
+  echo "seed" >"$WATCH/seed.txt"
+  # The agent runs as root; make the files readable by the assertions.
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-smoke.yaml \
+    --log-level debug --log-format json --ebpf-debug "$@"
+
+  /bin/true
+  echo "smoke" >"$WATCH/work.txt"
+  cat "$WATCH/work.txt" >/dev/null
+
+  # Container-exec traffic without a container runtime. `unshare --fork` makes
+  # its child pid 1 of a new pid namespace; resolve that child from the
+  # wrapper chain and enter it with nsenter, whose forked process execs inside
+  # the namespace while its parent stays in the host namespace.
+  $SUDO unshare --fork --pid --mount-proc sleep 3600 >/dev/null 2>&1 &
+  UNSHARE_PID=$!
+  NSPID=""
+  for _ in $(seq 1 50); do
+    local child="$UNSHARE_PID"
+    while :; do
+      local next
+      next="$(pgrep -P "$child" | head -1 || true)"
+      [ -z "$next" ] && break
+      NSPID="$next"
+      child="$next"
+    done
+    [ -n "$NSPID" ] && break
+    sleep 0.1
+  done
+  if [ -z "$NSPID" ]; then
+    echo "[$name] could not find the unshare child process" >&2
+    exit 1
+  fi
+  $SUDO nsenter -t "$NSPID" -p -m /bin/true
+  # sudo -> unshare -> sleep: killing the sudo wrapper does not signal the
+  # grandchildren, so clean up the whole tree explicitly.
+  $SUDO kill "$UNSHARE_PID" "$NSPID" 2>/dev/null || true
+  $SUDO pkill -9 -f '^unshare --fork --pid --mount-proc sleep 3600$' 2>/dev/null || true
+  $SUDO pkill -9 -f '^sleep 3600$' 2>/dev/null || true
+  NSPID=""
+  UNSHARE_PID=""
+
+  sleep 1
+  echo "==> [$name] stopping agent"
+  stop_agent
+
+  jq -e --argjson ppid "$PPID_EXPECTED" --argjson pidns "$PID_NS" --argjson mntns "$MNT_NS" \
+    'select(.kind == "exec"
+            and ((.exec.filename // "") | endswith("/bin/true"))
+            and .process.ppid == $ppid
+            and .process.pid_ns == $pidns
+            and .process.mnt_ns == $mntns
+            and .source == "tracepoint")' \
+    "$events" >/dev/null || {
+    echo "[$name] FAIL: no exec event for /bin/true with kernel attribution" >&2
+    cat "$events" >&2
+    exit 1
+  }
+
+  jq -e --arg source "$expected_source" \
+    'select(.kind == "file"
+            and ((.path // "") | contains("/tmp/oxmoat-smoke"))
+            and .source == $source)' \
+    "$events" >/dev/null || {
+    echo "[$name] FAIL: no file event from source=$expected_source" >&2
+    cat "$events" >&2
+    exit 1
+  }
+
+  jq -e 'select(.kind == "container_exec"
+            and .via == "nsenter"
+            and .exec.flags == 1
+            and .exec.vpid > 1)' \
+    "$events" >/dev/null || {
+    echo "[$name] FAIL: no container_exec event for the nsenter exec" >&2
+    cat "$events" >&2
+    exit 1
+  }
+
+  jq -e 'select(.kind == "agent" and .rule == "capabilities")' "$events" >/dev/null || {
+    echo "[$name] FAIL: no capabilities agent event" >&2
+    cat "$events" >&2
+    exit 1
+  }
+
+  grep -q '"target":"oxmoat::ebpf"' "$log" || {
+    echo "[$name] FAIL: kernel aya-log messages were not bridged to stderr" >&2
+    cat "$log" >&2
+    exit 1
+  }
+  grep -q '"spans"' "$log" || {
+    echo "[$name] FAIL: structured spans are missing from the JSON log" >&2
+    exit 1
+  }
+  if grep -q '"kind":"exec"' "$log"; then
+    echo "[$name] FAIL: an event was written to stderr instead of the sink" >&2
+    exit 1
+  fi
+  echo "==> [$name] PASS (events: $events)"
+}
+
+
+# Start the agent and wait until it reports startup. Uses the globals PID and
+# the given events/log paths.
+start_agent() {
+  local name="$1" events="$2" log="$3"
+  shift 3
+  local pidfile="$log.pid"
+  rm -f "$pidfile"
+  # `sh` records its pid, then `exec` replaces it with the agent: the pid file
+  # is the root agent itself, so signals reach it even if sudo does not forward.
+  $SUDO sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$pidfile" \
+    "$BIN" run "$@" >"$events" 2>"$log" &
+  PID=$!
+  AGENT_PID=""
+  for _ in $(seq 1 100); do
+    if [ -z "$AGENT_PID" ] && [ -s "$pidfile" ]; then
+      AGENT_PID="$(cat "$pidfile")"
+    fi
+    if grep -q "oxmoat started" "$log" 2>/dev/null; then
+      return 0
+    fi
+    # The agent runs as root, so only `sudo kill -0` can probe it; a plain
+    # `kill -0` on the root sudo process fails with EPERM.
+    if [ -n "$AGENT_PID" ] && ! $SUDO kill -0 "$AGENT_PID" 2>/dev/null; then
+      local status=0
+      wait "$PID" 2>/dev/null || status=$?
+      echo "[$name] agent exited during startup (status $status); log:" >&2
+      cat "$log" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+  echo "[$name] agent did not report startup within 10s; log:" >&2
+  cat "$log" >&2
+  exit 1
+}
+
+stop_agent() {
+  if [ -n "$AGENT_PID" ]; then
+    $SUDO kill -INT "$AGENT_PID" 2>/dev/null || true
+  fi
+  kill -INT "$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  PID=""
+  AGENT_PID=""
+}
+
+# A free loopback port for the health/metrics endpoint.
+free_port() {
+  python3 - <<'PY'
+import socket
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+print(sock.getsockname()[1])
+sock.close()
+PY
+}
+
+fail_scenario() {
+  local name="$1" message="$2" events="$3"
+  echo "[$name] FAIL: $message" >&2
+  cat "$events" >&2
+  exit 1
+}
+
+# k8s-pki: real policy against fake PKI files on the root ext4 disk.
+# run_pki_scenario <name> <expected file source> [agent args...]
+run_pki_scenario() {
+  local name="$1"
+  local expected_source="$2"
+  shift 2
+  local pki="/etc/kubernetes/pki"
+  local work events log kube_exe="/usr/local/bin/kube-apiserver"
+  work="$(mktemp -d "/tmp/oxmoat-pki.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+
+  if [ ! -d /etc/kubernetes ]; then
+    $SUDO mkdir -p /etc/kubernetes
+    KUBE_ROOT_CREATED=1
+  fi
+  $SUDO mkdir -p "$pki"
+  $SUDO rm -f "$pki/ca.key" "$pki/old.key" "$pki/new.key" "$pki/ca.key.new"
+  $SUDO cp /bin/cat "$kube_exe"
+  echo "secret" | $SUDO tee "$pki/ca.key" >/dev/null
+  echo "old" | $SUDO tee "$pki/old.key" >/dev/null
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/k8s-control-plane.yaml \
+    --log-level debug --log-format json --ebpf-debug "$@"
+
+  $SUDO cat "$pki/ca.key" >/dev/null
+  # Allow-listed executable (same inode as the policy's allow_exe path).
+  $SUDO "$kube_exe" "$pki/ca.key" >/dev/null
+  echo "more" | $SUDO tee -a "$pki/ca.key" >/dev/null
+  # Cert rotation via cp + mv: new inode, then a read of the rotated file.
+  $SUDO cp "$pki/ca.key" "$pki/ca.key.new"
+  $SUDO mv "$pki/ca.key.new" "$pki/ca.key"
+  $SUDO cat "$pki/ca.key" >/dev/null
+  $SUDO chmod 600 "$pki/ca.key"
+  $SUDO chown 1:1 "$pki/ca.key"
+  $SUDO touch "$pki/new.key"
+  $SUDO rm -f "$pki/old.key"
+  # Same mode: still one chmod through the built-in ssh-config rule.
+  local ssh_mode
+  ssh_mode="$(stat -c %a /etc/ssh/sshd_config)"
+  $SUDO chmod "$ssh_mode" /etc/ssh/sshd_config
+  sleep 1
+  echo "==> [$name] stopping agent"
+  stop_agent
+
+  $SUDO rm -f "$pki/ca.key" "$pki/old.key" "$pki/new.key" "$pki/ca.key.new"
+  $SUDO rmdir "$pki" 2>/dev/null || true
+  $SUDO rm -f "$kube_exe"
+
+  local ca="$pki/ca.key"
+  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "read"
+      and .process.comm == "cat" and .path == $ca)' "$events" >/dev/null \
+    || fail_scenario "$name" "no read event for ca.key by cat" "$events"
+
+  if jq -e 'select(.kind == "file" and .op == "read"
+              and .process.comm == "kube-apiserver")' "$events" >/dev/null; then
+    fail_scenario "$name" "allow-listed kube-apiserver read produced an event" "$events"
+  fi
+
+  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "write" and .path == $ca)' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no write event for ca.key" "$events"
+
+  jq -e 'select(.kind == "file" and .op == "rename")' "$events" >/dev/null \
+    || fail_scenario "$name" "no rename event for cert rotation" "$events"
+
+  local reads
+  reads="$(jq -s --arg ca "$ca" '[.[] | select(.kind == "file" and .op == "read"
+      and .process.comm == "cat" and .path == $ca)] | length' "$events")"
+  [ "$reads" -ge 2 ] \
+    || fail_scenario "$name" "expected a read after rotation (got $reads cat reads)" "$events"
+
+  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "chmod" and .path == $ca)' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no chmod event for ca.key" "$events"
+  local chmods
+  chmods="$(jq -s --arg ca "$ca" '[.[] | select(.kind == "file" and .op == "chmod"
+      and .path == $ca)] | length' "$events")"
+  [ "$chmods" -eq 1 ] \
+    || fail_scenario "$name" "chmod produced $chmods events (expected exactly 1)" "$events"
+
+  jq -e --arg ca "$ca" 'select(.kind == "file" and .op == "chown" and .path == $ca)' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no chown event for ca.key" "$events"
+  local chowns
+  chowns="$(jq -s --arg ca "$ca" '[.[] | select(.kind == "file" and .op == "chown"
+      and .path == $ca)] | length' "$events")"
+  [ "$chowns" -eq 1 ] \
+    || fail_scenario "$name" "chown produced $chowns events (expected exactly 1)" "$events"
+
+  if jq -e 'select(.kind == "file" and .op == "setattr")' "$events" >/dev/null; then
+    fail_scenario "$name" "legacy op=setattr event still emitted" "$events"
+  fi
+
+  local old_name="$pki/old.key"
+  jq -e --arg old "$old_name" 'select(.kind == "file" and .op == "unlink"
+      and .path == $old)' "$events" >/dev/null \
+    || fail_scenario "$name" "unlink event does not carry the deleted file path" "$events"
+
+  local rename_old="$pki/ca.key.new" rename_new="$pki/ca.key"
+  jq -e --arg old "$rename_old" 'select(.kind == "file" and .op == "rename"
+      and .path == $old)' "$events" >/dev/null \
+    || fail_scenario "$name" "rename event does not carry the source path" "$events"
+  jq -e --arg new "$rename_new" 'select(.kind == "file" and .op == "rename"
+      and .path == $new)' "$events" >/dev/null \
+    || fail_scenario "$name" "rename event does not carry the destination path" "$events"
+
+  jq -e 'select(.kind == "agent" and ((.message // "") | test("watch_matches=[1-9]")))' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "agent stats do not report a positive watch_matches" "$events"
+
+  jq -e --arg ca "$pki/new.key" 'select(.kind == "file" and .op == "create"
+      and .path == $ca)' "$events" >/dev/null \
+    || fail_scenario "$name" "create event does not carry the full file path" "$events"
+
+  jq -e 'select(.kind == "file" and .rule == "ssh-config" and .op == "chmod")' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no ssh-config chmod event" "$events"
+
+  local noise
+  noise="$(jq -s '[.[] | select(.kind != "agent" and .process.comm == "oxmoat")] | length' \
+    "$events")"
+  [ "$noise" -eq 0 ] \
+    || fail_scenario "$name" "$noise self-events from the oxmoat process" "$events"
+
+  jq -e --arg source "$expected_source" 'select(.kind == "file" and .op == "read"
+      and .process.comm == "cat" and .source == $source)' "$events" >/dev/null \
+    || fail_scenario "$name" "file events do not carry source=$expected_source" "$events"
+
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Syscall monitoring: names, decoded arguments, and the per-tgid rate limit.
+# run_syscall_scenario <name> <expected source> [agent args...]
+run_syscall_scenario() {
+  local name="$1"
+  local expected_source="$2"
+  shift 2
+  local work events log
+  work="$(mktemp -d "/tmp/oxmoat-syscall.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/k8s-control-plane.yaml \
+    --log-level info --log-format json "$@"
+
+  $SUDO unshare --pid --fork true
+  $SUDO nsenter -t 1 -m true
+  mkdir -p /tmp/oxmoat-mnt
+  $SUDO mount -t tmpfs tmpfs /tmp/oxmoat-mnt
+  $SUDO umount /tmp/oxmoat-mnt
+  # One tgid, many filtered syscalls: the token bucket must cap the events.
+  python3 -c 'import ctypes; f=ctypes.CDLL(None, use_errno=True).ptrace; [f(999, 0, 0, 0) for _ in range(20000)]' 2>/dev/null || true
+  sleep 11
+  echo "==> [$name] stopping agent"
+  stop_agent
+  $SUDO rmdir /tmp/oxmoat-mnt 2>/dev/null || true
+
+  jq -e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "unshare"
+      and .source == $src
+      and ((.syscall_args[0] // "") | contains("CLONE_NEWPID")))' "$events" >/dev/null \
+    || fail_scenario "$name" "no decoded unshare syscall event" "$events"
+
+  jq -e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "setns"
+      and .source == $src
+      and ((.syscall_args[1] // "") | contains("CLONE_NEWNS")))' "$events" >/dev/null \
+    || fail_scenario "$name" "no decoded setns syscall event" "$events"
+
+  jq -e --arg src "$expected_source" 'select(.kind == "syscall" and .syscall == "mount"
+      and .source == $src
+      and ((.syscall_args // []) | join(" ") | contains("target=/tmp/oxmoat-mnt"))
+      and ((.syscall_args // []) | join(" ") | contains("fstype=tmpfs")))' "$events" >/dev/null \
+    || fail_scenario "$name" "mount event does not carry the target path and fstype" "$events"
+
+  local ptrace_events
+  ptrace_events="$(jq -s '[.[] | select(.kind == "syscall" and .syscall == "ptrace")] | length' \
+    "$events")"
+  [ "$ptrace_events" -gt 0 ] && [ "$ptrace_events" -le 500 ] \
+    || fail_scenario "$name" "ptrace events not rate limited (got $ptrace_events)" "$events"
+
+  jq -e 'select(.kind == "agent" and ((.message // "") | test("syscall_rate_limited=")))
+      | ((.message | capture("syscall_rate_limited=(?<n>[0-9]+)").n | tonumber) > 0)' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "rate-limit drops missing from agent stats" "$events"
+
+  local noise
+  noise="$(jq -s '[.[] | select(.kind != "agent" and .process.comm == "oxmoat")] | length' \
+    "$events")"
+  [ "$noise" -eq 0 ] \
+    || fail_scenario "$name" "$noise self-events from the oxmoat process" "$events"
+
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M5: in-container path prefixes (DESIGN §5.5). The test root is a private
+# tmpfs populated with *copies* of a shell, cat and their libraries; the host
+# filesystem is never bind-mounted into it.
+run_container_paths_scenario() {
+  local name="container-paths"
+  local work events log host_marker="/usr/local/bin/oxmoat-host-write-$$"
+  work="$(mktemp -d "/tmp/oxmoat-croot-run.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  CROOT="$(mktemp -d "/tmp/oxmoat-croot.XXXXXX")"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  $SUDO mount -t tmpfs tmpfs "$CROOT"
+  $SUDO mkdir -p "$CROOT/bin" "$CROOT/usr/bin" \
+    "$CROOT/var/run/secrets/kubernetes.io/serviceaccount"
+  $SUDO cp -L /bin/sh "$CROOT/bin/sh"
+  $SUDO cp -L /bin/cat "$CROOT/bin/cat"
+  local lib
+  for lib in $(ldd /bin/sh /bin/cat | awk '{ if ($2 == "=>") print $3; else if ($1 ~ /^\//) print $1 }' | sort -u); do
+    [ -e "$lib" ] || continue
+    $SUDO mkdir -p "$CROOT$(dirname "$lib")"
+    $SUDO cp -L "$lib" "$CROOT$lib"
+  done
+  echo token | $SUDO tee "$CROOT/var/run/secrets/kubernetes.io/serviceaccount/token" >/dev/null
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-container-paths.yaml --log-level info --log-format json
+
+  if ! timeout 30 $SUDO unshare --mount --pid --fork chroot "$CROOT" /bin/sh -c \
+    'echo evil > /usr/bin/evil; /bin/cat /var/run/secrets/kubernetes.io/serviceaccount/token' >/dev/null 2>&1; then
+    fail_scenario "$name" "chroot run failed" "$events"
+  fi
+  # A host-mount-namespace write must not match a containerPaths rule.
+  echo host | $SUDO tee "$host_marker" >/dev/null
+  $SUDO rm -f "$host_marker"
+  sleep 1
+  stop_agent
+
+  jq -e 'select(.kind == "file" and .rule == "bin-drift"
+              and .path == "/usr/bin/evil"
+              and (.op == "write" or .op == "create")
+              and .source == "lsm")' "$events" >/dev/null \
+    || fail_scenario "$name" "no in-container bin-drift event for /usr/bin/evil" "$events"
+  jq -e 'select(.kind == "file" and .rule == "serviceaccount-token-read"
+              and .path == "/var/run/secrets/kubernetes.io/serviceaccount/token"
+              and .op == "read" and .source == "lsm")' "$events" >/dev/null \
+    || fail_scenario "$name" "no in-container serviceaccount token read" "$events"
+  if jq -e 'select(.kind == "file"
+              and ((.path // "") | contains("oxmoat-host-write")))' "$events" >/dev/null; then
+    fail_scenario "$name" "host-side write matched a containerPaths rule" "$events"
+  fi
+
+  $SUDO umount -R "$CROOT" 2>/dev/null || true
+  safe_rm_rf "$CROOT" || fail_scenario "$name" "could not remove the test root" "$events"
+  CROOT=""
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M6: sshd config write + libpam password authentication (DESIGN §5.6).
+run_ssh_auth_scenario() {
+  local name="ssh-auth"
+  local work events log user pass dropin="/etc/ssh/sshd_config.d/99-oxmoat-vmtest.conf"
+  local failed=0 success=0
+  work="$(mktemp -d "/tmp/oxmoat-ssh-run.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  if ! command -v sshpass >/dev/null; then
+    $SUDO apt-get install -y sshpass >/dev/null 2>&1 || {
+      echo "[$name] FAIL: cannot install sshpass" >&2
+      exit 1
+    }
+    SSHPASS_INSTALLED=1
+  fi
+  user="oxmoat-ssh-$$"
+  pass="OxmoatVmPass$$"
+  SSH_USER="$user"
+  $SUDO useradd -m -s /bin/bash "$user" || fail_scenario "$name" "useradd failed" "$events"
+  echo "$user:$pass" | $SUDO chpasswd || fail_scenario "$name" "chpasswd failed" "$events"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/default.yaml --log-level info --log-format json
+
+  # Loopback-only password auth; validated before the reload. If validation
+  # fails the drop-in is removed without ever touching the running sshd.
+  SSH_DROPIN="$dropin"
+  printf 'Match Address 127.0.0.1\n    PasswordAuthentication yes\n' | $SUDO tee "$dropin" >/dev/null
+  if ! $SUDO sshd -t; then
+    $SUDO rm -f "$dropin"
+    SSH_DROPIN=""
+    fail_scenario "$name" "sshd -t rejected the test drop-in" "$events"
+  fi
+  $SUDO systemctl reload ssh || fail_scenario "$name" "sshd reload failed" "$events"
+  sleep 1
+
+  timeout 30 $SUDO sshpass -p "wrong-$pass" ssh -o PreferredAuthentications=password \
+    -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=5 "$user@127.0.0.1" true >/dev/null 2>&1 || true
+  if timeout 30 $SUDO sshpass -p "$pass" ssh -o PreferredAuthentications=password \
+    -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=5 "$user@127.0.0.1" true >/dev/null 2>&1; then
+    success=1
+  fi
+  sleep 2
+  stop_agent
+
+  # Restore sshd and remove the user before asserting, so a failure cannot
+  # leave a password-enabled sshd or an extra account behind.
+  $SUDO rm -f "$dropin"
+  SSH_DROPIN=""
+  if ! $SUDO sshd -t; then
+    echo "[$name] FAIL: sshd -t failed after cleanup" >&2
+    exit 1
+  fi
+  $SUDO systemctl reload ssh 2>/dev/null || true
+  $SUDO userdel -r -f "$user" 2>/dev/null || true
+  SSH_USER=""
+
+  jq -e --arg user "$user" 'select(.kind == "ssh_auth" and .result == "failure"
+              and .user == $user and .rhost == "127.0.0.1"
+              and .pam_func == "pam_authenticate")' "$events" >/dev/null \
+    || fail_scenario "$name" "no ssh_auth failure for the test user" "$events"
+  jq -e --arg user "$user" 'select(.kind == "ssh_auth" and .result == "success"
+              and .user == $user and .rhost == "127.0.0.1"
+              and .pam_func == "pam_authenticate")' "$events" >/dev/null \
+    || fail_scenario "$name" "no ssh_auth success for the test user" "$events"
+  jq -e 'select(.kind == "file" and .rule == "ssh-config" and .op == "write"
+              and ((.path // "") | contains("sshd_config.d/99-oxmoat-vmtest")))' "$events" >/dev/null \
+    || fail_scenario "$name" "no ssh-config write event for the drop-in" "$events"
+  [ "$success" -eq 1 ] || fail_scenario "$name" "password login did not succeed" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Enforcement (M4): file block with allow_exe, ptrace block, container-exec
+# block, break-glass, audit would_block and the observe-only kprobe downgrade.
+run_enforce_scenario() {
+  local name="enforce"
+  local work events log secret="/tmp/oxmoat-enforce/secret" allow="/usr/local/bin/oxmoat-allow-cat"
+  local target
+  work="$(mktemp -d "/tmp/oxmoat-enforce-run.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+
+  $SUDO mkdir -p /tmp/oxmoat-enforce
+  echo topsecret | $SUDO tee "$secret" >/dev/null
+  $SUDO cp /bin/cat "$allow"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-enforce.yaml --log-level info --log-format json
+
+  if $SUDO cat "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "cat read the blocked file" "$events"
+  fi
+  if ! $SUDO "$allow" "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "allow-listed reader was blocked" "$events"
+  fi
+  if jq -e 'select(.kind == "file" and .op == "read"
+              and .process.comm == "oxmoat-allow-cat")' "$events" >/dev/null; then
+    fail_scenario "$name" "allow-listed reader produced a file event" "$events"
+  fi
+
+  $SUDO sleep 30 &
+  target=$!
+  sleep 0.3
+  if ! $SUDO python3 - "$target" <<'PY'
+import ctypes
+import sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+result = libc.ptrace(16, int(sys.argv[1]), 0, 0)  # PTRACE_ATTACH
+errno = ctypes.get_errno()
+print(f"ptrace={result} errno={errno}")
+sys.exit(0 if errno == 1 else 1)
+PY
+  then
+    $SUDO kill "$target" 2>/dev/null || true
+    fail_scenario "$name" "ptrace attach did not return EPERM" "$events"
+  fi
+  $SUDO kill "$target" 2>/dev/null || true
+
+  # Container start (vpid 1) is allowed; an exec from the host into the
+  # container (nsenter, vpid > 1) must be denied.
+  $SUDO unshare --fork --pid --mount-proc sleep 3600 >/dev/null 2>&1 &
+  UNSHARE_PID=$!
+  NSPID=""
+  for _ in $(seq 1 50); do
+    local child="$UNSHARE_PID"
+    while :; do
+      local next
+      next="$(pgrep -P "$child" | head -1 || true)"
+      [ -z "$next" ] && break
+      NSPID="$next"
+      child="$next"
+    done
+    [ -n "$NSPID" ] && break
+    sleep 0.1
+  done
+  if [ -z "$NSPID" ]; then
+    fail_scenario "$name" "container start was blocked or the child vanished" "$events"
+  fi
+  if $SUDO nsenter -t "$NSPID" -p -m /bin/true >/dev/null 2>&1; then
+    fail_scenario "$name" "container exec from outside was not denied" "$events"
+  fi
+  $SUDO kill "$UNSHARE_PID" "$NSPID" 2>/dev/null || true
+  $SUDO pkill -9 -f '^unshare --fork --pid --mount-proc sleep 3600$' 2>/dev/null || true
+  $SUDO pkill -9 -f '^sleep 3600$' 2>/dev/null || true
+  NSPID=""
+  UNSHARE_PID=""
+
+  $SUDO kill -USR1 "$AGENT_PID"
+  sleep 0.5
+  if ! $SUDO cat "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "break-glass did not disable the verdict" "$events"
+  fi
+  sleep 1
+  echo "==> [$name] stopping agent"
+  stop_agent
+
+  jq -e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
+              and .action == "blocked")' "$events" >/dev/null \
+    || fail_scenario "$name" "no blocked file event" "$events"
+  local blocked_reads
+  blocked_reads="$(jq -s '[.[] | select(.kind == "file" and .op == "read"
+      and .process.comm == "cat" and .action == "blocked")] | length' "$events")"
+  [ "$blocked_reads" -eq 1 ] \
+    || fail_scenario "$name" "expected exactly 1 blocked read, got $blocked_reads" "$events"
+  jq -e 'select(.kind == "syscall" and .syscall == "ptrace" and .action == "blocked")' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no blocked ptrace event" "$events"
+  jq -e 'select(.kind == "container_exec" and .action == "blocked")' "$events" >/dev/null \
+    || fail_scenario "$name" "no blocked container_exec event" "$events"
+  jq -e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
+              and .would_block == true and .break_glass == true)' "$events" >/dev/null \
+    || fail_scenario "$name" "break-glass read is not marked would_block+break_glass" "$events"
+  jq -e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null \
+    || fail_scenario "$name" "no agent event when break-glass was engaged" "$events"
+  grep -q "break glass engaged" "$log" \
+    || fail_scenario "$name" "no WARN log for break-glass" "$events"
+  if jq -e 'select(.kind == "agent" and ((.message // "") | test("blocked=[1-9]")))' \
+    "$events" >/dev/null; then
+    :
+  else
+    fail_scenario "$name" "kernel blocked counter is zero" "$events"
+  fi
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Same policy in audit mode: nothing is denied, events carry would_block.
+run_enforce_audit_scenario() {
+  local name="enforce-audit"
+  local work events log secret="/tmp/oxmoat-enforce/secret"
+  work="$(mktemp -d "/tmp/oxmoat-enforce-run.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  $SUDO mkdir -p /tmp/oxmoat-enforce
+  echo topsecret | $SUDO tee "$secret" >/dev/null
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-enforce.yaml --mode audit --log-level info --log-format json
+
+  if ! $SUDO cat "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "audit mode denied the read" "$events"
+  fi
+
+  $SUDO unshare --fork --pid --mount-proc sleep 3600 >/dev/null 2>&1 &
+  UNSHARE_PID=$!
+  NSPID=""
+  for _ in $(seq 1 50); do
+    local child="$UNSHARE_PID"
+    while :; do
+      local next
+      next="$(pgrep -P "$child" | head -1 || true)"
+      [ -z "$next" ] && break
+      NSPID="$next"
+      child="$next"
+    done
+    [ -n "$NSPID" ] && break
+    sleep 0.1
+  done
+  if [ -z "$NSPID" ] || ! $SUDO nsenter -t "$NSPID" -p -m /bin/true >/dev/null 2>&1; then
+    fail_scenario "$name" "audit mode denied a container exec" "$events"
+  fi
+  $SUDO kill "$UNSHARE_PID" "$NSPID" 2>/dev/null || true
+  $SUDO pkill -9 -f '^unshare --fork --pid --mount-proc sleep 3600$' 2>/dev/null || true
+  $SUDO pkill -9 -f '^sleep 3600$' 2>/dev/null || true
+  NSPID=""
+  UNSHARE_PID=""
+  sleep 1
+  stop_agent
+
+  jq -e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
+              and .action == "observed" and .would_block == true)' "$events" >/dev/null \
+    || fail_scenario "$name" "no would_block file event" "$events"
+  jq -e 'select(.kind == "container_exec" and .action == "observed"
+              and .would_block == true)' "$events" >/dev/null \
+    || fail_scenario "$name" "no would_block container_exec event" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Forced kprobe file hooks are observe-only: the rule must be downgraded and
+# the read must not be blocked.
+run_enforce_downgrade_scenario() {
+  local name="enforce-kprobe-downgrade"
+  local work events log secret="/tmp/oxmoat-enforce/secret"
+  work="$(mktemp -d "/tmp/oxmoat-enforce-run.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  $SUDO mkdir -p /tmp/oxmoat-enforce
+  echo topsecret | $SUDO tee "$secret" >/dev/null
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-enforce.yaml --attach-override files=kprobe \
+    --log-level info --log-format json
+
+  if ! $SUDO cat "$secret" >/dev/null 2>&1; then
+    fail_scenario "$name" "kprobe file hook blocked the read" "$events"
+  fi
+  sleep 1
+  stop_agent
+
+  jq -e 'select(.kind == "file" and .op == "read" and .source == "kprobe"
+              and .action == "observed" and .would_block == true)' "$events" >/dev/null \
+    || fail_scenario "$name" "no downgraded kprobe file event" "$events"
+  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+      | (.message | fromjson).plan.downgraded_rules | index("block-secret-read") != null' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "file rule is not reported as downgraded" "$events"
+  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+      | (.message | fromjson).plan.downgraded_rules | index("no-ptrace") == null' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "file override downgraded the syscall rule" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Weak syscall enforcement: kprobe on the syscall wrapper + bpf_override_return.
+run_enforce_kprobe_override_scenario() {
+  local name="enforce-kprobe-override"
+  local work events log target status
+  work="$(mktemp -d "/tmp/oxmoat-override.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-enforce.yaml --attach-override syscalls=kprobe \
+    --log-level info --log-format json
+
+  $SUDO sleep 30 &
+  target=$!
+  sleep 0.3
+  status=0
+  timeout 10 $SUDO python3 - "$target" <<'PY' || status=$?
+import ctypes
+import sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+pid = int(sys.argv[1])
+result = libc.ptrace(16, pid, 0, 0)  # PTRACE_ATTACH
+errno = ctypes.get_errno()
+if result == 0:
+    # Never leave a stopped tracee behind.
+    libc.ptrace(17, pid, 0, 0)  # PTRACE_DETACH
+    print(f"attach unexpectedly succeeded errno={errno}")
+    sys.exit(1)
+print(f"ptrace={result} errno={errno}")
+sys.exit(0 if errno == 1 else 2)
+PY
+  # Kill the tracee whatever happened (timeout guards a stopped child).
+  timeout 5 $SUDO kill -9 "$target" 2>/dev/null || true
+  wait "$target" 2>/dev/null || true
+  if [ "$status" -ne 0 ]; then
+    stop_agent
+    fail_scenario "$name" "PTRACE_ATTACH was not denied with EPERM (status $status)" "$events"
+  fi
+  sleep 1
+  stop_agent
+
+  jq -e 'select(.kind == "syscall" and .syscall == "ptrace"
+              and .action == "blocked" and .source == "kprobe")' "$events" >/dev/null \
+    || fail_scenario "$name" "no blocked kprobe syscall event" "$events"
+  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+      | (.message | fromjson).plan.syscalls_enforcement == "weak"' "$events" >/dev/null \
+    || fail_scenario "$name" "plan does not report syscalls=weak" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# `kill` syscall rule: bpf_send_signal(SIGKILL) from sys_enter.
+run_kill_scenario() {
+  local name="kill"
+  local work events log status
+  work="$(mktemp -d "/tmp/oxmoat-kill.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-kill.yaml --log-level info --log-format json
+
+  status=0
+  $SUDO python3 -c 'import ctypes; ctypes.CDLL(None, use_errno=True).syscall(280, 0, 0, 0)' \
+    >/dev/null 2>&1 || status=$?
+  [ "$status" -eq 137 ] \
+    || fail_scenario "$name" "bpf syscall status $status (expected SIGKILL=137)" "$events"
+
+  sleep 2
+  stop_agent
+
+  jq -e 'select(.kind == "syscall" and .syscall == "bpf" and .action == "blocked")' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no blocked bpf syscall event" "$events"
+  jq -e 'select(.kind == "agent" and ((.message // "") | test("killed=[1-9]")))' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "kernel killed counter is zero" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Program ids loaded since `before` (bpftool is optional; empty without it).
+new_bpf_progs() {
+  local before="$1" after="$2" id name new_ids
+  new_ids="$(comm -13 \
+    <(printf '%s\n' "$before" | awk '{print $1}' | sed '/^$/d' | sort -n) \
+    <(printf '%s\n' "$after" | awk '{print $1}' | sed '/^$/d' | sort -n))"
+  while read -r id; do
+    [ -n "$id" ] || continue
+    name="$(printf '%s\n' "$after" | awk -v id="$id" '$1 == id { print $2; exit }')"
+    case "$name" in
+      sd_*) continue ;;
+    esac
+    printf '%s\n' "$id"
+  done <<<"$new_ids"
+}
+
+assert_no_new_progs() {
+  local name="$1" before="$2" after="$3" events="$4"
+  local leaked
+  leaked="$(new_bpf_progs "$before" "$after")"
+  [ -z "$leaked" ] \
+    || fail_scenario "$name" "BPF programs left behind after stop: $leaked" "$events"
+}
+
+# A static binary for the scratch image: OXMOAT_STATIC_BIN, a static OXMOAT_BIN,
+# or build one for this host's musl target.
+static_binary_for_container() {
+  local triple candidate
+  case "$(uname -m)" in
+    aarch64) triple="aarch64-unknown-linux-musl" ;;
+    x86_64) triple="x86_64-unknown-linux-musl" ;;
+    *)
+      echo "unsupported host architecture for the container scenario: $(uname -m)" >&2
+      return 1
+      ;;
+  esac
+  if [ -n "${OXMOAT_STATIC_BIN:-}" ]; then
+    file "$OXMOAT_STATIC_BIN" 2>/dev/null | grep -F 'statically linked' >/dev/null \
+      || { echo "OXMOAT_STATIC_BIN=$OXMOAT_STATIC_BIN is not static" >&2; return 1; }
+    printf '%s\n' "$OXMOAT_STATIC_BIN"
+    return 0
+  fi
+  if [ -n "${OXMOAT_BIN:-}" ] \
+    && file "$OXMOAT_BIN" 2>/dev/null | grep -F 'statically linked' >/dev/null; then
+    printf '%s\n' "$OXMOAT_BIN"
+    return 0
+  fi
+  candidate="$TARGET_DIR/$triple/release/oxmoat"
+  if [ ! -x "$candidate" ] \
+    || ! file "$candidate" 2>/dev/null | grep -F 'statically linked' >/dev/null; then
+    echo "==> building a static binary for the container scenario ($triple)" >&2
+    "$ROOT/scripts/build-static.sh" --target "$triple" >&2 || return 1
+  fi
+  printf '%s\n' "$candidate"
+}
+
+# M8: health, readiness and Prometheus metrics over the agent's HTTP endpoint.
+run_health_scenario() {
+  local name="health"
+  local work events log port status before after
+  work="$(mktemp -d "/tmp/oxmoat-health.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  port="$(free_port)"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent on 127.0.0.1:$port (events: $events, logs: $log)"
+  # No --log-format: stderr is a file, so the agent must default to JSON.
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-smoke.yaml --log-level info \
+    --listen "127.0.0.1:$port" --stats-interval 1
+
+  status="$(curl -sS -o "$work/healthz" -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/healthz")"
+  [ "$status" = 200 ] || fail_scenario "$name" "/healthz returned $status" "$events"
+
+  status="$(curl -sS -o "$work/readyz" -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/readyz")"
+  [ "$status" = 200 ] || fail_scenario "$name" "/readyz returned $status" "$events"
+  jq -e '.files.method == "lsm" and (.transport | length > 0)' "$work/readyz" >/dev/null \
+    || fail_scenario "$name" "/readyz body is not the attach plan summary" "$events"
+
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.before"
+  grep -q '^oxmoat_build_info{' "$work/metrics.before" \
+    || fail_scenario "$name" "/metrics does not expose oxmoat_build_info" "$events"
+  before="$(awk '/^oxmoat_events_total\{/ {sum += $2} END {print sum + 0}' "$work/metrics.before")"
+  /bin/true
+  sleep 1
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.after"
+  after="$(awk '/^oxmoat_events_total\{/ {sum += $2} END {print sum + 0}' "$work/metrics.after")"
+  [ "$after" -gt "$before" ] \
+    || fail_scenario "$name" "oxmoat_events_total did not increase ($before -> $after)" "$events"
+  grep -q '^oxmoat_verdicts_total{' "$work/metrics.after" \
+    || fail_scenario "$name" "/metrics does not expose oxmoat_verdicts_total" "$events"
+
+  status="$(curl -sS -o "$work/404" -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/nope")"
+  [ "$status" = 404 ] || fail_scenario "$name" "unknown path returned $status" "$events"
+  status="$(curl -sS -o "$work/405" -w '%{http_code}' -X POST --max-time 2 "http://127.0.0.1:$port/healthz")"
+  [ "$status" = 405 ] || fail_scenario "$name" "POST returned $status" "$events"
+  grep -q '^Allow: GET' <(curl -sS -i -X POST --max-time 2 "http://127.0.0.1:$port/healthz") \
+    || fail_scenario "$name" "405 response does not list Allow: GET" "$events"
+
+  # Let the periodic stats line fire (interval 1s) and prove the default log
+  # format is JSON when stderr is not a TTY.
+  sleep 1.5
+  echo "==> [$name] stopping agent"
+  stop_agent
+  if curl -sS -o /dev/null --max-time 1 "http://127.0.0.1:$port/healthz" 2>/dev/null; then
+    fail_scenario "$name" "the metrics port is still open after stop" "$events"
+  fi
+  grep -q '"level":"INFO"' "$log" \
+    || fail_scenario "$name" "default log format is not JSON" "$events"
+  grep -q '"message":"stats"' "$log" \
+    || fail_scenario "$name" "no periodic stats INFO log line" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M7: systemd unit, detach on SIGINT, and install.sh with DESTDIR.
+run_systemd_scenario() {
+  local name="systemd"
+  local work events log policy env_file unit main started=0
+  local before_progs after_progs dest health_port
+  health_port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-systemd.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  policy="$work/policy.yaml"
+  env_file="$work/oxmoat.env"
+  unit="/etc/systemd/system/oxmoat-vmtest.service"
+  mkdir -p "$work/watch"
+  echo seed >"$work/watch/seed.txt"
+  : >"$events"
+  : >"$log"
+  : >"$env_file"
+
+  cat >"$policy" <<EOF
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+files:
+  - name: systemd-watch
+    paths:
+      - $work/watch/**
+    ops: [read, write, create]
+    action: observe
+    severity: high
+containerExec:
+  action: observe
+EOF
+
+  # A uniquely named unit copied from the shipped one, with paths rewritten.
+  sed \
+    -e "s|^ExecStart=.*|ExecStart=$BIN run --policy $policy --log-format json --listen 127.0.0.1:$health_port|" \
+    -e "s|^ConditionPathExists=.*|ConditionPathExists=$policy|" \
+    -e "s|^EnvironmentFile=.*|EnvironmentFile=-$env_file|" \
+    -e "s|^StandardOutput=.*|StandardOutput=append:$events|" \
+    -e "s|^StandardError=.*|StandardError=append:$log|" \
+    -e "s|^ReadWritePaths=.*|ReadWritePaths=-/sys/fs/bpf|" \
+    "$ROOT/deploy/systemd/oxmoat.service" >"$work/oxmoat-vmtest.service"
+
+  echo "==> [$name] verifying the unit"
+  if ! $SUDO systemd-analyze verify "$work/oxmoat-vmtest.service" 2>"$work/verify.log"; then
+    cat "$work/verify.log" >&2
+    fail_scenario "$name" "systemd-analyze verify failed" "$events"
+  fi
+
+  echo "==> [$name] testing install.sh with DESTDIR"
+  dest="$work/dest"
+  "$ROOT/scripts/install.sh" --destdir "$dest" --binary "$BIN" >"$work/install.log" 2>&1 \
+    || fail_scenario "$name" "install.sh --destdir failed" "$events"
+  [ -x "$dest/usr/local/bin/oxmoat" ] \
+    || fail_scenario "$name" "install.sh did not install the binary" "$events"
+  [ -f "$dest/etc/systemd/system/oxmoat.service" ] \
+    || fail_scenario "$name" "install.sh did not install the unit" "$events"
+  [ -f "$dest/etc/oxmoat/policy.yaml" ] \
+    || fail_scenario "$name" "install.sh did not install the policy" "$events"
+  grep -q "^ExecStart=/usr/local/bin/oxmoat " "$dest/etc/systemd/system/oxmoat.service" \
+    || fail_scenario "$name" "installed unit has the wrong ExecStart" "$events"
+  "$ROOT/scripts/install.sh" --uninstall --destdir "$dest" >"$work/uninstall.log" 2>&1 \
+    || fail_scenario "$name" "install.sh --uninstall failed" "$events"
+  if [ -e "$dest/usr/local/bin/oxmoat" ] || [ -e "$dest/etc/systemd/system/oxmoat.service" ]; then
+    fail_scenario "$name" "install.sh --uninstall left files behind" "$events"
+  fi
+
+  echo "==> [$name] starting the temp unit (events: $events, logs: $log)"
+  $SUDO install -m 0644 -- "$work/oxmoat-vmtest.service" "$unit"
+  UNIT_INSTALLED=1
+  $SUDO systemctl daemon-reload
+  before_progs="$(bpf_prog_entries)"
+  $SUDO systemctl start oxmoat-vmtest.service
+
+  for _ in $(seq 1 100); do
+    if $SUDO grep -q "oxmoat started" "$log" 2>/dev/null; then
+      started=1
+      break
+    fi
+    if ! $SUDO systemctl is-active --quiet oxmoat-vmtest.service; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$started" != 1 ]; then
+    $SUDO cat "$log" >&2 2>/dev/null || true
+    $SUDO systemctl status oxmoat-vmtest.service --no-pager >&2 2>/dev/null || true
+    fail_scenario "$name" "the unit did not report startup" "$events"
+  fi
+
+  if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 \
+    "http://127.0.0.1:$health_port/healthz" || true)" != 200 ]; then
+    fail_scenario "$name" "the unit's /healthz did not return 200" "$events"
+  fi
+
+  /bin/true
+  echo smoke >"$work/watch/event.txt"
+  cat "$work/watch/event.txt" >/dev/null
+  sleep 1
+
+  main="$($SUDO systemctl show -p MainPID --value oxmoat-vmtest.service)"
+  if [ -z "$main" ] || [ "$main" = 0 ]; then
+    fail_scenario "$name" "no MainPID for the unit" "$events"
+  fi
+  echo "==> [$name] SIGINT to MainPID $main"
+  $SUDO kill -INT "$main"
+  for _ in $(seq 1 50); do
+    $SUDO systemctl is-active --quiet oxmoat-vmtest.service || break
+    sleep 0.1
+  done
+  $SUDO systemctl stop oxmoat-vmtest.service >/dev/null 2>&1 || true
+  after_progs="$(bpf_prog_entries)"
+
+  $SUDO rm -f -- "$unit"
+  UNIT_INSTALLED=0
+  $SUDO systemctl daemon-reload
+  if pgrep -x oxmoat >/dev/null 2>&1; then
+    fail_scenario "$name" "the agent process survived the unit stop" "$events"
+  fi
+  assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
+
+  $SUDO jq -e 'select(.kind == "agent" and .rule == "capabilities")
+      | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
+    || fail_scenario "$name" "the attach plan did not select LSM file hooks" "$events"
+  $SUDO jq -e 'select(.kind == "exec"
+      and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
+    || fail_scenario "$name" "no exec event for /bin/true" "$events"
+  $SUDO jq -e --arg path "$work/watch/event.txt" 'select(.kind == "file"
+      and .op == "read" and .path == $path and .source == "lsm"
+      and .process.comm == "cat")' "$events" >/dev/null \
+    || fail_scenario "$name" "no LSM file read event from the unit" "$events"
+
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M7: the scratch image emulating the DaemonSet (no Kubernetes here).
+run_container_image_scenario() {
+  local name="container-image"
+  local work events log static ctx pki="/etc/kubernetes/pki" run_pid started=0
+  local before_progs after_progs port
+  port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-container.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  ctx="$work/ctx"
+  : >"$events"
+  : >"$log"
+
+  static="$(static_binary_for_container)" || fail_scenario "$name" "no static binary" "$events"
+  echo "==> [$name] static binary: $static"
+
+  if [ ! -d /etc/kubernetes ]; then
+    $SUDO mkdir -p /etc/kubernetes
+    KUBE_ROOT_CREATED=1
+  fi
+  $SUDO mkdir -p "$pki"
+  echo secret | $SUDO tee "$pki/ca.key" >/dev/null
+
+  mkdir -p "$ctx"
+  cp "$static" "$ctx/oxmoat"
+  chmod 0755 "$ctx/oxmoat"
+  cp "$ROOT/policies/k8s-control-plane.yaml" "$ctx/policy.yaml"
+
+  echo "==> [$name] building $PODMAN_IMAGE"
+  $SUDO podman build -q --layers=false -t "$PODMAN_IMAGE" -f "$ROOT/deploy/Containerfile" "$ctx" \
+    >"$work/build.log" 2>&1 || {
+    cat "$work/build.log" >&2
+    fail_scenario "$name" "podman build failed" "$events"
+  }
+  IMAGE_BUILT=1
+
+  echo "==> [$name] running the DaemonSet emulation (events: $events, logs: $log)"
+  CONTAINER_STARTED=1
+  before_progs="$(bpf_prog_entries)"
+  $SUDO podman run --name "$PODMAN_CONTAINER" --pid=host --privileged \
+    -p "127.0.0.1:$port:9464" \
+    -v /sys/kernel/btf:/sys/kernel/btf:ro \
+    -v /sys/kernel/debug:/sys/kernel/debug:ro \
+    -v /sys/kernel/tracing:/sys/kernel/tracing:ro \
+    -v /sys/kernel/security:/sys/kernel/security:ro \
+    -v /sys/fs/bpf:/sys/fs/bpf \
+    -v /etc/kubernetes:/etc/kubernetes:ro \
+    "$PODMAN_IMAGE" run --policy /etc/oxmoat/policy.yaml --log-format json \
+    --listen 0.0.0.0:9464 >"$events" 2>"$log" &
+  run_pid=$!
+
+  for _ in $(seq 1 150); do
+    if grep -q "oxmoat started" "$log" 2>/dev/null; then
+      started=1
+      break
+    fi
+    if ! kill -0 "$run_pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$started" != 1 ]; then
+    cat "$log" >&2 2>/dev/null || true
+    fail_scenario "$name" "the container did not report startup" "$events"
+  fi
+
+  if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 \
+    "http://127.0.0.1:$port/readyz" || true)" != 200 ]; then
+    fail_scenario "$name" "the published /readyz did not return 200" "$events"
+  fi
+
+  # Host exec and host PKI read; both must land on the container's stdout.
+  /bin/true
+  $SUDO cat "$pki/ca.key" >/dev/null
+  sleep 1
+
+  $SUDO podman kill --signal INT "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+  for _ in $(seq 1 50); do
+    kill -0 "$run_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  $SUDO podman stop -t 5 "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+  wait "$run_pid" 2>/dev/null || true
+  after_progs="$(bpf_prog_entries)"
+
+  $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+  CONTAINER_STARTED=0
+  $SUDO podman rmi -f "$PODMAN_IMAGE" >/dev/null 2>&1 || true
+  IMAGE_BUILT=0
+  $SUDO rm -f "$pki/ca.key"
+  $SUDO rmdir "$pki" 2>/dev/null || true
+
+  if $SUDO podman ps -a --format '{{.Names}}' | grep -qx "$PODMAN_CONTAINER"; then
+    fail_scenario "$name" "container $PODMAN_CONTAINER still exists" "$events"
+  fi
+  if $SUDO podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx "$PODMAN_IMAGE"; then
+    fail_scenario "$name" "image $PODMAN_IMAGE still exists" "$events"
+  fi
+  assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
+
+  jq -e 'select(.kind == "agent" and .rule == "capabilities")
+      | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
+    || fail_scenario "$name" "the container did not reach the LSM attach plan" "$events"
+  jq -e 'select(.kind == "exec"
+      and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
+    || fail_scenario "$name" "no host exec event on the container stdout" "$events"
+  jq -e --arg path "$pki/ca.key" 'select(.kind == "file" and .op == "read"
+      and .path == $path and .process.comm == "cat" and .source == "lsm")' "$events" >/dev/null \
+    || fail_scenario "$name" "no host PKI read event on the container stdout" "$events"
+
+  echo "==> [$name] PASS (events: $events)"
+}
+
+if [ "${OXMOAT_VMTEST_SOURCE_ONLY:-0}" = 1 ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+run_scenario default lsm
+run_scenario kprobe kprobe --attach-override files=kprobe
+run_scenario fentry fentry --attach-override files=fentry
+
+run_pki_scenario pki-default lsm
+run_pki_scenario pki-kprobe kprobe --attach-override files=kprobe
+run_pki_scenario pki-fentry fentry --attach-override files=fentry
+
+run_syscall_scenario syscall-raw raw_tp
+run_syscall_scenario syscall-tp tracepoint --attach-override syscalls=tp
+
+run_enforce_scenario
+run_enforce_audit_scenario
+run_enforce_downgrade_scenario
+run_enforce_kprobe_override_scenario
+run_kill_scenario
+run_container_paths_scenario
+run_ssh_auth_scenario
+run_health_scenario
+run_systemd_scenario
+run_container_image_scenario
+
+echo "==> checking for leftovers"
+if pgrep -x oxmoat >/dev/null 2>&1; then
+  echo "FAIL: an oxmoat agent is still running" >&2
+  exit 1
+fi
+LEAKED_PROGS="$(new_bpf_progs "$BASELINE_PROGS" "$(bpf_prog_entries)")"
+if [ -n "$LEAKED_PROGS" ]; then
+  echo "FAIL: BPF programs left behind: $LEAKED_PROGS" >&2
+  exit 1
+fi
+if $SUDO podman ps -a --format '{{.Names}}' | grep -qx "$PODMAN_CONTAINER"; then
+  echo "FAIL: container $PODMAN_CONTAINER left behind" >&2
+  exit 1
+fi
+if $SUDO podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx "$PODMAN_IMAGE"; then
+  echo "FAIL: image $PODMAN_IMAGE left behind" >&2
+  exit 1
+fi
+if [ -e "$SYSTEMD_UNIT" ]; then
+  echo "FAIL: $SYSTEMD_UNIT left behind" >&2
+  exit 1
+fi
+
+echo "PASS: exec, file, k8s-pki, syscall, container-exec, enforcement, break-glass, container paths, ssh auth, health/metrics, capabilities, logging, systemd, install.sh and the container image"
+exit 0

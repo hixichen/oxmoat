@@ -1,0 +1,31 @@
+# Kernel matrix: Ubuntu 22.04, kernel 5.15, BPF LSM active (DESIGN §19).
+# Validate only with `limactl validate`; CI runs the matrix on its own hosts.
+vmType: vz
+cpus: 2
+memory: 4GiB
+disk: 30GiB
+mounts:
+  - location: "{{.Dir}}/../../.."
+    mountPoint: /oxmoat
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends jq bpftool curl ca-certificates
+      if ! grep -q 'lsm=.*bpf' /etc/default/grub /etc/default/grub.d/* 2>/dev/null; then
+        echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=lockdown,capability,landlock,yama,apparmor,bpf"' \
+          > /etc/default/grub.d/99-bpf-lsm.cfg
+        update-grub
+      fi
+minimumLimaVersion: 2.0.0
+images:
+  - location: "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-arm64.img"
+    arch: "aarch64"
+    variant: "server"
+  - location: "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img"
+    arch: "x86_64"
+    variant: "server"

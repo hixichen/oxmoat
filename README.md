@@ -23,11 +23,46 @@ Enforcement defaults to **audit mode** (`would_block: true` in events). It is sw
 
 ## Requirements
 
-- Linux ≥ 5.15, x86_64 or aarch64, with BTF (`/sys/kernel/btf/vmlinux`)
+- Linux with BTF (`/sys/kernel/btf/vmlinux`), aarch64 or x86_64 — see *Tested kernels* below for what
+  actually works today
 - For enforcement: `CONFIG_BPF_LSM=y` and `bpf` in the `lsm=` boot parameter
 - Root, or capabilities `CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE`
 
 Run `oxmoat doctor` to check a node.
+
+## Tested kernels and resource use
+
+Kernel matrix (`testbed/matrix/`, aarch64, Ubuntu mainline kernels, BPF LSM + BTF on every one):
+
+| Kernel | Status |
+|---|---|
+| 6.8 | full end-to-end suite passes (glibc + static binary), with and without BPF LSM |
+| 7.0 | loads; `inode_rename` LSM hook exceeds the verifier's 1M-instruction limit → rename degraded |
+| 6.3 / 6.5 / 6.7 | **file monitoring does not load** (verifier rejects a non-inlined handler) — being fixed (M8.5) |
+| 5.15 | **file monitoring and syscall monitoring do not load** — being fixed (M8.5) |
+| x86_64 | not run yet (planned: CI + QEMU VM) |
+
+The kernel always *refuses* programs it cannot verify — the agent keeps running and reports the
+degraded feature — so these are coverage gaps, not stability risks (see [SAFETY.md](SAFETY.md)).
+
+Memory (6.8, 4 CPUs, measured): **≈ 92 MiB user RSS + 24.5 MiB kernel BPF maps ≈ 117 MiB**, flat under
+load. The target is ≤ 64 MiB per node including kernel memory (charged to the pod's cgroup on ≥ 5.11);
+the planned fixes (2 MiB ring buffer, freeing parsed kernel BTF, non-preallocated maps) are expected
+to bring it to ≈ 20–35 MiB. Details: [DESIGN.md §11.1](DESIGN.md).
+
+## Roadmap
+
+Designed in [DESIGN.md](DESIGN.md), not implemented yet:
+- **M8.5** kernel portability (matrix green on 5.15–7.0) and memory budget.
+- **M9** Tetragon `TracingPolicy`-compatible policies (§15), Tetragon event format, per-policy/per-rule
+  audit ↔ enforce modes switchable at runtime with a promotion report (§16.1), enforcement ladder with
+  `fmod_ret` so file blocking works without `lsm=bpf` (§16).
+- **M10** comprehensive tests: property, fuzz, golden, fault injection, false-positive, performance,
+  soak, kernel matrix, coverage (§12.1).
+- **M11** process snapshot & drift alerts (§20), container-escape detection (§21), listening-port
+  monitoring with "widely open" flagging (§22).
+- **M12** ARM64/multi-arch hardening incl. 32-bit compat syscall bypass (§23), footprint budget,
+  cgroup egress/device enforcement for hosts without BPF LSM, preflight, Tetragon comparison (§24).
 
 ## Build
 
@@ -92,12 +127,33 @@ creates `/var/log/oxmoat` via `LogsDirectory=oxmoat`.
 kubectl apply -f deploy/k8s/
 ```
 
-That creates the `oxmoat` namespace, a ServiceAccount with no RBAC (no API access), the policy
-ConfigMap and a DaemonSet with `hostPID: true`, `privileged: true`, read-only host mounts
+That creates the `oxmoat` namespace, a ServiceAccount with no RBAC (no API access), the agent
+config and policy ConfigMaps, a headless metrics Service and a DaemonSet with `hostPID: true`, `privileged: true`, read-only host mounts
 (`/sys/kernel/btf`, `/sys/kernel/debug`, `/sys/kernel/tracing`, `/sys/kernel/security`,
 `/etc/kubernetes`, `/var/lib/{etcd,kubelet,containerd,docker}`, `/etc/ssh`) and a writable
 `/sys/fs/bpf`. It tolerates all taints so control-plane nodes are covered; events go to stdout.
-Edit `deploy/k8s/configmap.yaml`, then `kubectl rollout restart ds/oxmoat -n oxmoat`.
+`deploy/k8s/` is generated from `deploy/helm/oxmoat`; edit the chart values or
+`deploy/k8s/configmap-policies.yaml`, then `kubectl rollout restart ds/oxmoat -n oxmoat`.
+
+### Install with Helm
+
+The Helm chart (Helm 3, `apiVersion: v2`) renders the same DaemonSet,
+ServiceAccount (no RBAC), policy ConfigMaps, `httpGet` liveness/readiness
+probes on `/healthz` and `/readyz`, a headless metrics Service and an optional
+`ServiceMonitor`. Policies live in `values.policies` (name → YAML), so the
+current native `oxmoat.dev/v1alpha1 Policy` format and M9's Tetragon
+`TracingPolicy` documents use the same values shape.
+
+```bash
+helm lint deploy/helm/oxmoat
+helm template oxmoat deploy/helm/oxmoat --namespace oxmoat > /tmp/oxmoat.yaml
+helm install oxmoat deploy/helm/oxmoat --namespace oxmoat --create-namespace
+```
+
+Probes and metrics default to `0.0.0.0:9464` inside the pod; the chart passes
+`--listen 0.0.0.0:9464`. `deploy/k8s/` is the chart's default render as plain
+YAML, so `kubectl apply -f deploy/k8s/` remains supported. `helm lint` and a
+render-vs-golden diff run as part of `testbed/verify.sh`.
 
 The image is built from `deploy/Containerfile` (`FROM scratch`):
 
@@ -107,6 +163,52 @@ podman build -f deploy/Containerfile -t localhost/oxmoat:dev \
   --build-arg POLICY=policies/default.yaml .
 ```
 
+
+## Operating
+
+Oxmoat exposes a deliberately small local endpoint (loopback by default;
+`--listen off` disables it). It is GET-only, reads at most 4 KiB of request
+head, never reads a request body, times out after 2 s, serves at most 16
+connections and closes every connection.
+
+```bash
+oxmoat run --policy /etc/oxmoat/policy.yaml --listen 127.0.0.1:9464
+curl -sS localhost:9464/healthz      # 200 while the event loop ticks (<10 s)
+curl -sS localhost:9464/readyz       # 200 + JSON attach-plan summary when ready
+curl -sS localhost:9464/metrics      # Prometheus text exposition 0.0.4
+```
+
+`/healthz` answers 503 when the event loop has not ticked for 10 s; `/readyz`
+answers 503 until policies are loaded and the attach plan is applied. `/metrics`
+has a bounded label set (`oxmoat_events_total{kind,action,source,severity}`,
+`oxmoat_events_dropped_total{reason}`, `oxmoat_verdicts_total{action}`,
+`oxmoat_attach_method{feature,method,degraded}`,
+`oxmoat_enforce_method{rule,method}`, counters/gauges for programs, rules,
+mode, break-glass, the process cache, sink errors and the last event-loop tick)
+plus `oxmoat_build_info{version,commit,target,static}` and
+`oxmoat_kernel_info{release,arch}`.
+
+Logs use `tracing`: JSON on stderr by default when stderr is not a TTY
+(systemd/Kubernetes/CI), text on an interactive terminal. `RUST_LOG` or
+`--log-level` controls verbosity; `--log-format json|text` forces a format.
+Events are never written to the log stream. A periodic `stats` INFO line
+(default every 60 s, `--stats-interval`) mirrors the kernel counters:
+
+```json
+{"level":"INFO","fields":{"message":"stats","events_read":41,"kernel_events":41,
+ "kernel_drops":0,"watch_matches":0,"syscall_rate_limited":0,"blocked":0,
+ "killed":0,"process_cache_entries":2},"target":"oxmoat::loader"}
+{"level":"INFO","fields":{"message":"attach plan",
+ "plan":"exec=tracepoint files=lsm ssh=uprobe syscalls=raw_tp ..."}}
+```
+
+Each attached feature logs one INFO line with its method; every downgrade logs
+WARN with the rule name. **Break-glass:** `SIGUSR1` sets the kernel flag checked
+on every verdict, so everything becomes observe immediately; a WARN and an
+`agent` event are emitted. Either stop the agent or send `SIGINT` to end
+enforcement; nothing is pinned, so the programs disappear with the process.
+See [SAFETY.md](SAFETY.md) and the [testbed](testbed/README.md) for the full
+safety argument and the verification commands.
 
 ## Usage
 
@@ -134,8 +236,10 @@ Events are written as JSON Lines:
 | `oxmoat-core` | Platform-independent logic: policy, decoding, detectors |
 | `oxmoat` | Agent and CLI |
 
-Deployment artifacts live in `deploy/`: `Containerfile`, `k8s/*.yaml`, `systemd/oxmoat.service`
-and `systemd/oxmoat.env`. `scripts/install.sh` installs the host (systemd) variant.
+Deployment artifacts live in `deploy/`: `Containerfile`, `helm/oxmoat`, `k8s/*.yaml`,
+`systemd/oxmoat.service` and `systemd/oxmoat.env`. `scripts/install.sh` installs the host
+(systemd) variant. Verification lives in [testbed/](testbed/README.md); the safety
+argument is [SAFETY.md](SAFETY.md).
 
 ## License
 

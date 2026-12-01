@@ -1,0 +1,27 @@
+# Kernel matrix: Debian 12, kernel 6.1, BPF LSM active (DESIGN §19).
+vmType: vz
+cpus: 2
+memory: 4GiB
+disk: 30GiB
+mounts:
+  - location: "{{.Dir}}/../../.."
+    mountPoint: /oxmoat
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends jq curl ca-certificates grub2-common
+      # Debian uses GRUB_CMDLINE_LINUX in /etc/default/grub.
+      sed -i 's/^GRUB_CMDLINE_LINUX="\(.*\)"/GRUB_CMDLINE_LINUX="\1 lsm=lockdown,capability,landlock,yama,apparmor,bpf"/' /etc/default/grub
+      grep -q 'lsm=.*bpf' /etc/default/grub || echo 'GRUB_CMDLINE_LINUX="lsm=lockdown,capability,landlock,yama,apparmor,bpf"' >> /etc/default/grub
+      update-grub
+minimumLimaVersion: 2.0.0
+images:
+  - location: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-arm64.qcow2"
+    arch: "aarch64"
+  - location: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2"
+    arch: "x86_64"

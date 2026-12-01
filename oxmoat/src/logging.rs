@@ -76,6 +76,20 @@ pub enum LogFormat {
     Json,
 }
 
+/// Resolve the log format: an explicit `--log-format` wins; otherwise JSON is
+/// used whenever stderr is not a TTY (systemd, Kubernetes, pipes), and text on
+/// an interactive terminal.
+#[must_use]
+pub fn resolve_format(explicit: Option<LogFormat>) -> LogFormat {
+    explicit.unwrap_or_else(|| {
+        if io::stderr().is_terminal() {
+            LogFormat::Text
+        } else {
+            LogFormat::Json
+        }
+    })
+}
+
 /// EnvFilter specification. `RUST_LOG` wins; otherwise `--log-level` applies to
 /// oxmoat only; the default is `oxmoat=info`.
 #[must_use]
@@ -161,6 +175,12 @@ mod tests {
         assert_eq!(filter_spec(None, Some("debug")), "oxmoat=debug");
         assert!(EnvFilter::try_new(filter_spec(None, Some("debug"))).is_ok());
         assert!(EnvFilter::try_new(filter_spec(None, Some("not-a-level"))).is_err());
+    }
+
+    #[test]
+    fn format_defaults_to_json_off_a_tty() {
+        assert_eq!(resolve_format(Some(LogFormat::Json)), LogFormat::Json);
+        assert_eq!(resolve_format(Some(LogFormat::Text)), LogFormat::Text);
     }
 
     #[test]

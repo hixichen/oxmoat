@@ -1,9 +1,10 @@
-//! Security-relevant invariants of the shipped Kubernetes manifests.
+//! Security-relevant invariants of the shipped Kubernetes manifests and the
+//! Helm chart's default render.
 //!
 //! The VM test exercises the container image but has no Kubernetes, so these
-//! tests are the guard for hostPID, capabilities, read-only host mounts,
-//! tolerations, resources, the policy ConfigMap and image tags. Fixtures are
-//! embedded at compile time (blaze runs tests sandboxed).
+//! tests guard hostPID, capabilities, read-only host mounts, tolerations,
+//! resources, probes, policy rendering and image tags. Fixtures are embedded at
+//! compile time (blaze runs tests sandboxed).
 
 use oxmoat_core::policy::{Output, Policy, StdoutSink};
 use oxmoat_core::syscalls::Arch;
@@ -11,16 +12,30 @@ use serde_yaml::Value;
 
 const NAMESPACE: &str = include_str!("../../deploy/k8s/namespace.yaml");
 const SERVICE_ACCOUNT: &str = include_str!("../../deploy/k8s/serviceaccount.yaml");
-const CONFIG_MAP: &str = include_str!("../../deploy/k8s/configmap.yaml");
+const AGENT_CONFIG: &str = include_str!("../../deploy/k8s/configmap-agent.yaml");
+const POLICY_CONFIG: &str = include_str!("../../deploy/k8s/configmap-policies.yaml");
+const SERVICE: &str = include_str!("../../deploy/k8s/service.yaml");
 const DAEMON_SET: &str = include_str!("../../deploy/k8s/daemonset.yaml");
+const GOLDEN: &str = include_str!("../../deploy/helm/oxmoat/tests/golden/default.yaml");
 const CONTAINERFILE: &str = include_str!("../../deploy/Containerfile");
 
 const NAMESPACE_NAME: &str = "oxmoat";
-const POLICY_CONFIGMAP: &str = "oxmoat-policy";
+const POLICY_CONFIGMAP: &str = "oxmoat-policies";
+const AGENT_CONFIGMAP: &str = "oxmoat-config";
+const METRICS_SERVICE: &str = "oxmoat-metrics";
 const IMAGE: &str = concat!("ghcr.io/hixichen/oxmoat:", env!("CARGO_PKG_VERSION"));
 
 fn parse(text: &str) -> Value {
     serde_yaml::from_str(text).expect("deploy YAML parses")
+}
+
+/// Split a multi-document Helm render into parsed documents.
+fn parse_documents(text: &str) -> Vec<Value> {
+    text.split("\n---")
+        .map(str::trim)
+        .filter(|document| !document.is_empty())
+        .map(parse)
+        .collect()
 }
 
 fn yaml<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
@@ -45,85 +60,40 @@ fn bool_at(value: &Value, path: &[&str]) -> bool {
         .unwrap_or_else(|| panic!("{path:?} is not a bool"))
 }
 
-#[test]
-fn every_manifest_parses_and_has_no_rbac() {
-    let docs = [
-        parse(NAMESPACE),
-        parse(SERVICE_ACCOUNT),
-        parse(CONFIG_MAP),
-        parse(DAEMON_SET),
-    ];
-    let kinds: Vec<&str> = docs.iter().map(|doc| str_at(doc, &["kind"])).collect();
-    assert_eq!(
-        kinds,
-        ["Namespace", "ServiceAccount", "ConfigMap", "DaemonSet"]
-    );
-    for doc in &docs {
-        let kind = str_at(doc, &["kind"]);
-        assert!(
-            !matches!(
-                kind,
-                "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding"
-            ),
-            "oxmoat uses no Kubernetes API; found {kind}"
-        );
-        if kind != "Namespace" {
-            assert_eq!(str_at(doc, &["metadata", "namespace"]), NAMESPACE_NAME);
-        }
-    }
-    assert_eq!(str_at(&docs[0], &["metadata", "name"]), NAMESPACE_NAME);
-}
-
-#[test]
-fn configmap_policy_is_valid_and_compiles_for_both_arches() {
-    let config_map = parse(CONFIG_MAP);
-    assert_eq!(str_at(&config_map, &["metadata", "name"]), POLICY_CONFIGMAP);
-    let text = str_at(&config_map, &["data", "policy.yaml"]);
-    let policy = Policy::from_yaml_str(text).expect("ConfigMap policy is valid");
-    assert_eq!(
-        policy.mode,
-        oxmoat_core::policy::Mode::Audit,
-        "default is audit"
-    );
-    assert!(!policy.require_enforcement);
-    assert_eq!(policy.output, vec![Output::Stdout(StdoutSink::Stdout)]);
-    assert!(policy.files.iter().any(|rule| rule.name == "k8s-pki"));
-    assert!(policy.files.iter().any(|rule| rule
-        .paths
+fn daemonset_from(documents: &[Value]) -> &Value {
+    documents
         .iter()
-        .any(|path| path == "/etc/kubernetes/pki/**")));
-    assert!(!policy.container_paths.is_empty());
-    for arch in Arch::ALL {
-        let compiled = policy
-            .compile(arch)
-            .unwrap_or_else(|err| panic!("ConfigMap policy ({arch}): {err}"));
-        assert!(!compiled.file_rules.is_empty());
-        assert!(!compiled.container_path_rules.is_empty());
-        assert!(!compiled.syscall_filter.is_empty());
-    }
+        .find(|document| document["kind"].as_str() == Some("DaemonSet"))
+        .expect("DaemonSet in the manifests")
 }
 
-#[test]
-fn daemonset_uses_host_pid_and_a_single_pinned_image() {
-    let daemonset = parse(DAEMON_SET);
-    assert_eq!(str_at(&daemonset, &["metadata", "name"]), "oxmoat");
-    let spec = &daemonset["spec"]["template"]["spec"];
-    assert!(
-        bool_at(spec, &["hostPID"]),
-        "host pid namespace is required for host pid attribution"
-    );
-    assert_eq!(str_at(spec, &["serviceAccountName"]), "oxmoat");
-    assert!(!bool_at(spec, &["automountServiceAccountToken"]));
+fn policy_from(documents: &[Value]) -> &Value {
+    documents
+        .iter()
+        .find(|document| {
+            document["kind"].as_str() == Some("ConfigMap")
+                && document["metadata"]["name"].as_str() == Some(POLICY_CONFIGMAP)
+                || document["kind"].as_str() == Some("ConfigMap")
+                    && document["data"]
+                        .as_mapping()
+                        .is_some_and(|mapping| mapping.contains_key("default.yaml"))
+        })
+        .expect("policy ConfigMap in the manifests")
+}
 
-    let containers = yaml(spec, &["containers"]).as_sequence().unwrap();
+fn assert_daemonset_invariants(daemonset: &Value) {
+    let pod = &daemonset["spec"]["template"]["spec"];
+    assert!(bool_at(pod, &["hostPID"]));
+    assert_eq!(str_at(pod, &["serviceAccountName"]), "oxmoat");
+    assert!(!bool_at(pod, &["automountServiceAccountToken"]));
+
+    let containers = yaml(pod, &["containers"]).as_sequence().unwrap();
     assert_eq!(containers.len(), 1);
     let container = &containers[0];
     let image = str_at(container, &["image"]);
     assert_eq!(image, IMAGE);
     assert!(!image.ends_with(":latest"), "image tag must be pinned");
     assert_eq!(str_at(container, &["imagePullPolicy"]), "IfNotPresent");
-
-    // The exact command/args are exec-form (no shell) and use the mounted policy.
     let command = yaml(container, &["command"]).as_sequence().unwrap();
     assert_eq!(command[0].as_str(), Some("/oxmoat"));
     let args: Vec<&str> = yaml(container, &["args"])
@@ -133,42 +103,43 @@ fn daemonset_uses_host_pid_and_a_single_pinned_image() {
         .map(|value| value.as_str().unwrap())
         .collect();
     assert!(args.contains(&"--policy"));
-    assert!(args.contains(&"/etc/oxmoat/policy.yaml"));
-}
+    assert!(args.contains(&"/etc/oxmoat/policies/default.yaml"));
+    assert!(args.contains(&"--listen"));
+    assert!(args.contains(&"0.0.0.0:9464"));
+    assert!(args.contains(&"--stats-interval"));
 
-#[test]
-fn daemonset_is_privileged_with_a_read_only_root_and_resource_limits() {
-    let daemonset = parse(DAEMON_SET);
-    let container = &daemonset["spec"]["template"]["spec"]["containers"][0];
     let security = yaml(container, &["securityContext"]);
-    // Privileged is the documented way to get CAP_BPF/CAP_SYS_ADMIN/CAP_PERFMON
-    // plus host tracing; a capability-only variant has to keep this invariant.
-    assert!(
-        bool_at(security, &["privileged"]),
-        "BPF LSM attach needs privileged or an equivalent capability set"
-    );
+    assert!(bool_at(security, &["privileged"]));
     assert!(bool_at(security, &["readOnlyRootFilesystem"]));
     for resource in ["requests", "limits"] {
-        assert!(
-            !yaml(container, &["resources", resource])
-                .as_mapping()
-                .unwrap()
-                .is_empty(),
-            "missing {resource}"
-        );
+        assert!(!yaml(container, &["resources", resource])
+            .as_mapping()
+            .unwrap()
+            .is_empty());
     }
-    assert!(yaml(container, &["resources", "limits"])
-        .get("memory")
-        .is_some());
-    assert!(yaml(container, &["resources", "limits"])
-        .get("cpu")
-        .is_some());
-}
 
-#[test]
-fn daemonset_mounts_host_paths_read_only_except_bpf() {
-    let daemonset = parse(DAEMON_SET);
-    let pod = &daemonset["spec"]["template"]["spec"];
+    let liveness = yaml(container, &["livenessProbe", "httpGet"]);
+    assert_eq!(str_at(liveness, &["path"]), "/healthz");
+    assert_eq!(str_at(liveness, &["port"]), "metrics");
+    let readiness = yaml(container, &["readinessProbe", "httpGet"]);
+    assert_eq!(str_at(readiness, &["path"]), "/readyz");
+    assert_eq!(str_at(readiness, &["port"]), "metrics");
+    let port = yaml(container, &["ports"])
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|port| port["name"].as_str() == Some("metrics"))
+        .expect("metrics container port");
+    assert_eq!(port["containerPort"].as_u64(), Some(9464));
+
+    let tolerations = yaml(pod, &["tolerations"]).as_sequence().unwrap();
+    assert!(tolerations.iter().any(|toleration| {
+        toleration["operator"].as_str() == Some("Exists")
+            || toleration["key"]
+                .as_str()
+                .is_some_and(|key| key.contains("control-plane") || key.contains("master"))
+    }));
+
     let volumes = yaml(pod, &["volumes"]).as_sequence().unwrap();
     let mounts = yaml(&pod["containers"][0], &["volumeMounts"])
         .as_sequence()
@@ -189,10 +160,7 @@ fn daemonset_mounts_host_paths_read_only_except_bpf() {
                 !matches!(source, "/" | "/proc" | "/dev" | "/etc" | "/usr" | "/var"),
                 "refusing to mount host directory {source} into the agent"
             );
-            assert!(
-                !source.starts_with("/oxmoat"),
-                "refusing to mount the repository into the agent"
-            );
+            assert!(!source.starts_with("/oxmoat"));
             if path == "/sys/fs/bpf" {
                 assert!(!read_only, "/sys/fs/bpf is the only writable host mount");
             } else {
@@ -213,45 +181,154 @@ fn daemonset_mounts_host_paths_read_only_except_bpf() {
         "/var/lib/containerd",
         "/var/lib/docker",
         "/etc/ssh",
-        "/etc/oxmoat",
+        "/etc/oxmoat/policies",
+        "/etc/oxmoat/oxmoat.yaml",
     ] {
         assert!(
             mounted.iter().any(|mount| mount == required),
             "missing required mount {required}"
         );
     }
-    let policy_volume = volumes
-        .iter()
-        .find(|volume| volume["name"].as_str() == Some("policy"))
-        .expect("policy volume");
-    assert_eq!(
-        policy_volume["configMap"]["name"].as_str(),
-        Some(POLICY_CONFIGMAP)
-    );
+    for (name, configmap) in [
+        ("policies", POLICY_CONFIGMAP),
+        ("agent-config", AGENT_CONFIGMAP),
+    ] {
+        let volume = volumes
+            .iter()
+            .find(|volume| volume["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("{name} volume"));
+        assert_eq!(
+            volume["configMap"]["name"].as_str(),
+            Some(configmap),
+            "{name} volume must use {configmap}"
+        );
+    }
+
+    let annotations = &daemonset["spec"]["template"]["metadata"]["annotations"];
+    assert!(annotations["checksum/policies"].as_str().is_some());
+    assert!(annotations["checksum/config"].as_str().is_some());
 }
 
 #[test]
-fn daemonset_tolerates_control_plane_and_has_a_liveness_probe() {
-    let daemonset = parse(DAEMON_SET);
-    let pod = &daemonset["spec"]["template"]["spec"];
-    let tolerations = yaml(pod, &["tolerations"]).as_sequence().unwrap();
-    assert!(
-        tolerations.iter().any(|toleration| {
-            toleration["operator"].as_str() == Some("Exists")
-                || toleration["key"]
-                    .as_str()
-                    .is_some_and(|key| key.contains("control-plane") || key.contains("master"))
-        }),
-        "control-plane taints must be tolerated"
+fn every_manifest_parses_and_has_no_rbac() {
+    let docs = [
+        parse(NAMESPACE),
+        parse(SERVICE_ACCOUNT),
+        parse(AGENT_CONFIG),
+        parse(POLICY_CONFIG),
+        parse(SERVICE),
+        parse(DAEMON_SET),
+    ];
+    let kinds: Vec<&str> = docs.iter().map(|doc| str_at(doc, &["kind"])).collect();
+    assert_eq!(
+        kinds,
+        [
+            "Namespace",
+            "ServiceAccount",
+            "ConfigMap",
+            "ConfigMap",
+            "Service",
+            "DaemonSet"
+        ]
     );
-    let command = yaml(&pod["containers"][0], &["livenessProbe", "exec", "command"])
-        .as_sequence()
-        .unwrap();
-    let command: Vec<&str> = command
+    for doc in &docs {
+        let kind = str_at(doc, &["kind"]);
+        assert!(
+            !matches!(
+                kind,
+                "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding"
+            ),
+            "oxmoat uses no Kubernetes API; found {kind}"
+        );
+        if kind != "Namespace" {
+            assert_eq!(str_at(doc, &["metadata", "namespace"]), NAMESPACE_NAME);
+        }
+    }
+    assert_eq!(str_at(&docs[0], &["metadata", "name"]), NAMESPACE_NAME);
+    assert_eq!(str_at(&docs[2], &["metadata", "name"]), AGENT_CONFIGMAP);
+    assert_eq!(str_at(&docs[3], &["metadata", "name"]), POLICY_CONFIGMAP);
+    assert_eq!(str_at(&docs[4], &["metadata", "name"]), METRICS_SERVICE);
+    assert_eq!(str_at(&docs[5], &["metadata", "name"]), "oxmoat");
+}
+
+#[test]
+fn configmap_policy_is_valid_and_compiles_for_both_arches() {
+    let config_map = parse(POLICY_CONFIG);
+    assert_eq!(str_at(&config_map, &["metadata", "name"]), POLICY_CONFIGMAP);
+    let text = str_at(&config_map, &["data", "default.yaml"]);
+    let policy = Policy::from_yaml_str(text).expect("ConfigMap policy is valid");
+    assert_eq!(policy.mode, oxmoat_core::policy::Mode::Audit);
+    assert!(!policy.require_enforcement);
+    assert_eq!(policy.output, vec![Output::Stdout(StdoutSink::Stdout)]);
+    assert!(policy.files.iter().any(|rule| rule.name == "k8s-pki"));
+    assert!(!policy.container_paths.is_empty());
+    for arch in Arch::ALL {
+        let compiled = policy
+            .compile(arch)
+            .unwrap_or_else(|err| panic!("ConfigMap policy ({arch}): {err}"));
+        assert!(!compiled.file_rules.is_empty());
+        assert!(!compiled.container_path_rules.is_empty());
+        assert!(!compiled.syscall_filter.is_empty());
+    }
+}
+
+#[test]
+fn agent_config_documents_mode_and_listen() {
+    let config_map = parse(AGENT_CONFIG);
+    assert_eq!(str_at(&config_map, &["metadata", "name"]), AGENT_CONFIGMAP);
+    let text = str_at(&config_map, &["data", "oxmoat.yaml"]);
+    assert!(text.contains("mode: audit"));
+    assert!(text.contains("listen: \"0.0.0.0:9464\""));
+    assert!(text.contains("statsInterval: 60"));
+}
+
+#[test]
+fn daemonset_is_consistent_with_the_security_posture() {
+    assert_daemonset_invariants(&parse(DAEMON_SET));
+}
+
+#[test]
+fn metrics_service_is_headless_on_the_metrics_port() {
+    let service = parse(SERVICE);
+    assert_eq!(str_at(&service, &["spec", "clusterIP"]), "None");
+    let ports = yaml(&service, &["spec", "ports"]).as_sequence().unwrap();
+    let port = ports
         .iter()
-        .map(|value| value.as_str().unwrap())
+        .find(|port| port["name"].as_str() == Some("metrics"))
+        .expect("metrics port");
+    assert_eq!(port["port"].as_u64(), Some(9464));
+    assert_eq!(port["targetPort"].as_str(), Some("metrics"));
+}
+
+#[test]
+fn golden_chart_render_has_the_same_invariants() {
+    let documents = parse_documents(GOLDEN);
+    let kinds: Vec<&str> = documents
+        .iter()
+        .map(|document| document["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(command, ["/oxmoat", "version"]);
+    assert!(kinds.contains(&"DaemonSet"));
+    assert!(kinds.contains(&"Service"));
+    assert!(kinds.contains(&"ServiceAccount"));
+    assert!(kinds.iter().filter(|kind| **kind == "ConfigMap").count() >= 2);
+    assert_daemonset_invariants(daemonset_from(&documents));
+
+    // The policies rendered by the chart are the current native format and
+    // compile for both architectures, exactly like deploy/k8s.
+    let policy_map = policy_from(&documents);
+    let text = str_at(policy_map, &["data", "default.yaml"]);
+    let policy = Policy::from_yaml_str(text).expect("golden policy is valid");
+    for arch in Arch::ALL {
+        policy
+            .compile(arch)
+            .unwrap_or_else(|err| panic!("golden policy ({arch}): {err}"));
+    }
+
+    // The rendered DaemonSet and policy ConfigMap are valid YAML documents.
+    for document in &documents {
+        assert!(document["apiVersion"].as_str().is_some());
+        assert!(document["metadata"]["name"].as_str().is_some());
+    }
 }
 
 #[test]

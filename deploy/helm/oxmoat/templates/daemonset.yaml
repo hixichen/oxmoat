@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "oxmoat.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oxmoat.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "oxmoat.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 10%
+  template:
+    metadata:
+      labels:
+        {{- include "oxmoat.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/policies: {{ include (print $.Template.BasePath "/configmap-policies.yaml") . | sha256sum }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-agent.yaml") . | sha256sum }}
+    spec:
+      hostPID: true
+      serviceAccountName: {{ include "oxmoat.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      priorityClassName: {{ .Values.priorityClassName }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.tolerations | nindent 8 }}
+      containers:
+        - name: oxmoat
+          image: {{ include "oxmoat.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/oxmoat"]
+          args:
+            - run
+            - --policy
+            - /etc/oxmoat/policies/{{ .Values.policyName }}.yaml
+            - --mode
+            - {{ .Values.mode }}
+            - --log-format
+            - {{ .Values.agentConfig.logFormat }}
+            - --log-level
+            - {{ .Values.agentConfig.logLevel }}
+            - --listen
+            - "{{ .Values.listen.address }}:{{ .Values.listen.port }}"
+            - --stats-interval
+            - {{ .Values.agentConfig.statsInterval | quote }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.listen.port }}
+              protocol: TCP
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            {{- range .Values.hostMounts }}
+            - name: {{ .name }}
+              mountPath: {{ .mountPath }}
+              {{- if .readOnly }}
+              readOnly: true
+              {{- end }}
+            {{- end }}
+            - name: agent-config
+              mountPath: /etc/oxmoat/oxmoat.yaml
+              subPath: oxmoat.yaml
+              readOnly: true
+            - name: policies
+              mountPath: /etc/oxmoat/policies
+              readOnly: true
+      volumes:
+        {{- range .Values.hostMounts }}
+        - name: {{ .name }}
+          hostPath:
+            path: {{ .hostPath }}
+            type: {{ .type }}
+        {{- end }}
+        - name: agent-config
+          configMap:
+            name: {{ include "oxmoat.fullname" . }}-config
+        - name: policies
+          configMap:
+            name: {{ include "oxmoat.fullname" . }}-policies

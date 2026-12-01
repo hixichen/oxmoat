@@ -1,0 +1,14 @@
+apiVersion: v2
+name: oxmoat
+description: Rust + eBPF runtime security agent for Linux and Kubernetes nodes
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/hixichen/oxmoat
+sources:
+  - https://github.com/hixichen/oxmoat
+keywords:
+  - ebpf
+  - security
+  - runtime
+  - kubernetes

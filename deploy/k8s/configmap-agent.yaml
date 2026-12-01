@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oxmoat-config
+  namespace: oxmoat
+  labels:
+    app.kubernetes.io/name: oxmoat
+    app.kubernetes.io/instance: oxmoat
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: oxmoat-0.1.0
+data:
+  oxmoat.yaml: |
+    # Agent configuration. The M8 agent still takes these as flags on the
+    # command line; the file is mounted so M9's --config can adopt it without a
+    # chart change.
+    mode: audit
+    listen: "0.0.0.0:9464"
+    statsInterval: 60
+    logLevel: info
+    logFormat: json

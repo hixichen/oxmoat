@@ -1,0 +1,25 @@
+{{- $policies := dict -}}
+{{- range $name, $policy := .Values.policies -}}
+{{- $_ := set $policies $name $policy -}}
+{{- end -}}
+{{- range $index, $policy := .Values.extraPolicies -}}
+{{- $_ := set $policies (printf "extra-%d" (int $index)) $policy -}}
+{{- end -}}
+{{- if not $policies -}}
+{{- fail "values.policies must contain at least one policy document" -}}
+{{- end -}}
+{{- if not (hasKey $policies .Values.policyName) -}}
+{{- fail (printf "values.policyName %q is not a key of values.policies/extraPolicies" .Values.policyName) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "oxmoat.fullname" . }}-policies
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oxmoat.labels" . | nindent 4 }}
+data:
+  {{- range $name, $policy := $policies }}
+  {{ $name }}.yaml: |
+    {{- $policy | nindent 4 }}
+  {{- end }}

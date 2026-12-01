@@ -1,0 +1,21 @@
+{{- if .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "oxmoat.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oxmoat.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.service.headless }}
+  clusterIP: None
+  {{- end }}
+  type: ClusterIP
+  selector:
+    {{- include "oxmoat.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.service.port }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

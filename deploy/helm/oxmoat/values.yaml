@@ -1,0 +1,197 @@
+# Default values for the oxmoat DaemonSet.
+
+namespace:
+  # Create the namespace. Set to false when installing into an existing one.
+  create: true
+  name: oxmoat
+
+image:
+  repository: ghcr.io/hixichen/oxmoat
+  # Defaults to the chart's appVersion when empty; never use :latest.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Global enforcement mode: audit (default) or enforce.
+mode: audit
+
+# Policies are a name -> YAML map so the chart works with the current native
+# `oxmoat.dev/v1alpha1 Policy` format and, from M9 on, with Tetragon
+# `TracingPolicy` documents without a values schema change.
+#
+# Until the agent grows --policy-dir (M9), the DaemonSet passes exactly one
+# policy file to --policy: policyName. Other entries are still rendered into
+# the mounted ConfigMap so an operator can switch without a chart release.
+policyName: default
+policies:
+  default: |
+    apiVersion: oxmoat.dev/v1alpha1
+    kind: Policy
+    mode: audit
+    scope: all
+    output:
+      - stdout
+    syscalls:
+      observe:
+        - ptrace
+        - init_module
+        - finit_module
+        - bpf
+        - mount
+        - unshare
+        - setns
+        - kexec_load
+      rules:
+        - name: no-ptrace-in-containers
+          syscalls: [ptrace]
+          scope: containers
+          action: block
+    files:
+      - name: k8s-pki
+        paths:
+          - /etc/kubernetes/pki/**
+          - /etc/kubernetes/*.conf
+        ops: [read, write, rename, unlink, chmod, chown, create]
+        allow_exe:
+          - /usr/local/bin/kube-apiserver
+          - /usr/local/bin/kube-controller-manager
+          - /usr/local/bin/kube-scheduler
+          - /usr/local/bin/etcd
+          - /usr/bin/kubelet
+          - /usr/bin/kubeadm
+        action: observe
+        severity: critical
+      - name: etcd-data
+        paths:
+          - /var/lib/etcd/**
+        ops: [write, rename, unlink, chmod, chown]
+        allow_exe:
+          - /usr/local/bin/etcd
+        action: observe
+        severity: high
+      - name: kubelet-pki
+        paths:
+          - /var/lib/kubelet/pki/**
+        ops: [write, rename, unlink, chmod, chown]
+        action: observe
+        severity: high
+    containerPaths:
+      - name: bin-drift
+        prefixes: [/bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin]
+        ops: [write, create, rename, chmod]
+        action: observe
+        severity: high
+      - name: serviceaccount-token-read
+        prefixes: [/var/run/secrets/kubernetes.io/serviceaccount]
+        ops: [read]
+        action: observe
+        severity: high
+    ssh:
+      config: true
+    containerExec:
+      action: observe
+      ignore_parent_comm: []
+
+# Additional policy documents appended to the same ConfigMap.
+extraPolicies: []
+
+agentConfig:
+  logLevel: info
+  logFormat: json
+  statsInterval: 60
+
+listen:
+  address: 0.0.0.0
+  port: 9464
+
+service:
+  enabled: true
+  headless: true
+  port: 9464
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    # Extra labels for the ServiceMonitor (for example release: prometheus).
+    labels: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# Privileged is required for BPF LSM loads and host tracing. A capability-only
+# variant has to keep the same security invariants (see deploy_manifests tests).
+securityContext:
+  privileged: true
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: true
+
+priorityClassName: system-node-critical
+terminationGracePeriodSeconds: 30
+nodeSelector:
+  kubernetes.io/os: linux
+# Tolerate every taint so control-plane and custom-tainted nodes are covered.
+tolerations:
+  - operator: Exists
+
+# Host paths mounted read-only, except /sys/fs/bpf (writable map pins).
+hostMounts:
+  - name: btf
+    mountPath: /sys/kernel/btf
+    hostPath: /sys/kernel/btf
+    readOnly: true
+    type: Directory
+  - name: debugfs
+    mountPath: /sys/kernel/debug
+    hostPath: /sys/kernel/debug
+    readOnly: true
+    type: Directory
+  - name: tracing
+    mountPath: /sys/kernel/tracing
+    hostPath: /sys/kernel/tracing
+    readOnly: true
+    type: Directory
+  - name: securityfs
+    mountPath: /sys/kernel/security
+    hostPath: /sys/kernel/security
+    readOnly: true
+    type: Directory
+  - name: bpf
+    mountPath: /sys/fs/bpf
+    hostPath: /sys/fs/bpf
+    readOnly: false
+    type: DirectoryOrCreate
+  - name: kube
+    mountPath: /etc/kubernetes
+    hostPath: /etc/kubernetes
+    readOnly: true
+    type: DirectoryOrCreate
+  - name: etcd
+    mountPath: /var/lib/etcd
+    hostPath: /var/lib/etcd
+    readOnly: true
+    type: DirectoryOrCreate
+  - name: kubelet
+    mountPath: /var/lib/kubelet
+    hostPath: /var/lib/kubelet
+    readOnly: true
+    type: DirectoryOrCreate
+  - name: containerd
+    mountPath: /var/lib/containerd
+    hostPath: /var/lib/containerd
+    readOnly: true
+    type: DirectoryOrCreate
+  - name: docker
+    mountPath: /var/lib/docker
+    hostPath: /var/lib/docker
+    readOnly: true
+    type: DirectoryOrCreate
+  - name: ssh
+    mountPath: /etc/ssh
+    hostPath: /etc/ssh
+    readOnly: true
+    type: Directory

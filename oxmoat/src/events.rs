@@ -1,6 +1,7 @@
 //! Ring-buffer dispatch: decode -> enrich -> detect -> sink.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use oxmoat_common::{
@@ -21,6 +22,7 @@ use oxmoat_core::syscalls::{describe_args, Arch};
 use crate::enrich::Enricher;
 use crate::fswatch::FileWatch;
 use crate::sinks::Sink;
+use crate::telemetry::Telemetry;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KernelStats {
@@ -58,10 +60,16 @@ pub struct Handler {
     events_read: u64,
     decode_errors: u64,
     dirty: bool,
+    telemetry: Arc<Telemetry>,
 }
 
 impl Handler {
-    pub fn new(compiled: &CompiledPolicy, host_pid_ns: u32, host_mnt_ns: u32) -> Result<Self> {
+    pub fn new(
+        compiled: &CompiledPolicy,
+        host_pid_ns: u32,
+        host_mnt_ns: u32,
+        telemetry: Arc<Telemetry>,
+    ) -> Result<Self> {
         let file_rules = compiled
             .file_rules
             .iter()
@@ -115,12 +123,35 @@ impl Handler {
             events_read: 0,
             decode_errors: 0,
             dirty: false,
+            telemetry,
         })
     }
 
     /// Whether a file event asked for a watch rescan.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    /// Number of decoded kernel records since startup.
+    pub fn events_read(&self) -> u64 {
+        self.events_read
+    }
+
+    /// Size of the /proc enrichment cache, for the metrics endpoint.
+    pub fn cache_entries(&self) -> usize {
+        self.enricher.len()
+    }
+
+    /// Record the event in the metrics registry, then write it to the sinks.
+    fn write_event(&mut self, event: &Event) -> Result<()> {
+        self.telemetry.record_event(event);
+        self.telemetry
+            .set_process_cache_entries(self.enricher.len());
+        if let Err(err) = self.sink.write(event) {
+            self.telemetry.inc_sink_error();
+            return Err(err);
+        }
+        Ok(())
     }
 
     #[tracing::instrument(level = "trace", skip_all, name = "decode_and_dispatch")]
@@ -259,7 +290,7 @@ impl Handler {
             );
         }
 
-        self.sink.write(&event)?;
+        self.write_event(&event)?;
         if ssh_session {
             let identity = crate::ssh::identify(ppid);
             let mut session = Event::new(EventKind::SshSession, &host, session_process);
@@ -269,7 +300,7 @@ impl Handler {
             session.user = identity.user;
             session.rhost = identity.rhost;
             session.message = Some("interactive shell started under sshd".to_owned());
-            self.sink.write(&session)?;
+            self.write_event(&session)?;
         }
         Ok(())
     }
@@ -295,7 +326,7 @@ impl Handler {
         });
         event.user = identity.user;
         event.rhost = identity.rhost;
-        self.sink.write(&event)
+        self.write_event(&event)
     }
 
     #[tracing::instrument(
@@ -344,7 +375,7 @@ impl Handler {
                 }
             }
         }
-        self.sink.write(&event)
+        self.write_event(&event)
     }
 
     fn handle_file(
@@ -412,7 +443,7 @@ impl Handler {
         if !path.is_empty() {
             event.path = Some(path);
         }
-        self.sink.write(&event)
+        self.write_event(&event)
     }
 
     fn agent_process(&self) -> Process {
@@ -448,7 +479,7 @@ impl Handler {
             .context("serializing capabilities")?,
         );
         tracing::info!(plan = %oxmoat_core::caps::summary(plan), "capabilities and attach plan");
-        self.sink.write(&event)
+        self.write_event(&event)
     }
 
     /// Emitted once when break-glass is engaged: the SIGUSR1 handler flips the
@@ -461,10 +492,21 @@ impl Handler {
         event.severity = Some(Severity::High);
         event.rule = Some("break_glass".to_owned());
         event.message = Some("break glass engaged; enforcement disabled".to_owned());
-        self.sink.write(&event)
+        self.write_event(&event)
     }
 
     /// Periodic `agent` event (DESIGN §11).
+    pub fn publish_stats(&self, kernel: KernelStats) {
+        self.telemetry.set_kernel(crate::telemetry::KernelCounters {
+            events: kernel.events,
+            dropped: kernel.dropped,
+            rate_limited: kernel.syscall_rate_limited,
+            blocked: kernel.blocked,
+            killed: kernel.killed,
+            matched: kernel.matched,
+        });
+    }
+
     pub fn report_stats(&mut self, kernel: KernelStats) -> Result<()> {
         let process = self.agent_process();
         let host = self.enricher.host().to_owned();
@@ -492,6 +534,6 @@ impl Handler {
             killed = kernel.killed,
             "agent stats"
         );
-        self.sink.write(&event)
+        self.write_event(&event)
     }
 }

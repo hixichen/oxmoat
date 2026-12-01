@@ -1,0 +1,28 @@
+# Kernel matrix: Ubuntu 24.04 WITHOUT bpf in lsm= (degraded/observe-only and
+# fentry/kprobe fallbacks). Same image as the main testbed VM, no lsm= change.
+vmType: vz
+cpus: 2
+memory: 4GiB
+disk: 30GiB
+mounts:
+  - location: "{{.Dir}}/../../.."
+    mountPoint: /oxmoat
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends jq bpftool curl ca-certificates
+      # Prove the matrix point: do not add bpf to lsm=.
+      grep -q 'lsm=.*bpf' /proc/cmdline && { echo "bpf unexpectedly active" >&2; exit 1; } || true
+minimumLimaVersion: 2.0.0
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+    variant: "server"
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+    variant: "server"

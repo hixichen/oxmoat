@@ -1,6 +1,7 @@
 //! Load the embedded eBPF object, populate maps, attach the programs in the
 //! plan, and pump events from the selected transport.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use oxmoat_core::tracepoint::{self, Format};
 use crate::events::{Handler, KernelStats};
 use crate::fswatch::FileWatch;
 use crate::logging::EbpfLogSink;
+use crate::telemetry::{Facts, Telemetry};
 
 struct ProgramSpec {
     name: &'static str,
@@ -138,6 +140,8 @@ pub fn run(
     ebpf_debug: bool,
     attach_override: Option<&str>,
     cli_require_enforcement: bool,
+    listen: &str,
+    stats_interval: Duration,
 ) -> Result<()> {
     let capabilities = crate::probe::capabilities();
     for line in capabilities.lines() {
@@ -296,6 +300,32 @@ pub fn run(
         ssh_uprobes = attached.ssh,
         "programs attached"
     );
+    for (feature, planned, count) in [
+        ("exec", &plan.exec, attached.exec),
+        ("files", &plan.files, attached.files),
+        ("syscalls", &plan.syscalls, attached.syscalls),
+        ("ssh_auth", &plan.ssh_auth, attached.ssh),
+    ] {
+        if feature == "ssh_auth" && !compiled.ssh.auth {
+            continue;
+        }
+        if count == 0 {
+            tracing::warn!(
+                feature,
+                method = planned.method.as_str(),
+                degraded = planned.degraded,
+                "feature has no attached programs"
+            );
+        } else {
+            tracing::info!(
+                feature,
+                method = planned.method.as_str(),
+                degraded = planned.degraded,
+                programs = count,
+                "feature attached"
+            );
+        }
+    }
 
     let logger = init_ebpf_logger(&mut ebpf);
     let stats_map: PerCpuArray<MapData, u64> = ebpf
@@ -304,27 +334,52 @@ pub fn run(
         .try_into()
         .context("opening STATS")?;
     let stream = open_event_stream(&mut ebpf, &plan)?;
-    let mut handler = Handler::new(&compiled, config.host_pid_ns, config.host_mnt_ns)?;
+    let telemetry = Arc::new(Telemetry::new(build_facts(
+        &compiled,
+        &plan,
+        &attached,
+        &capabilities,
+    )?));
+    let mut handler = Handler::new(
+        &compiled,
+        config.host_pid_ns,
+        config.host_mnt_ns,
+        Arc::clone(&telemetry),
+    )?;
     handler.capabilities(&capabilities, &plan)?;
     let compiled = Arc::new(compiled);
+    telemetry.ready();
 
-    tracing::info!(
-        mode = %compiled.mode,
-        scope = %compiled.scope,
-        file_rules = compiled.file_rules.len(),
-        syscall_rules = compiled.syscall_rules.len(),
-        container_path_rules = compiled.container_path_rules.len(),
-        lsm_programs = attached.files,
-        exec_programs = attached.exec,
-        "oxmoat started"
-    );
-
+    let listen_addr = parse_listen(listen)?;
+    let result_telemetry = Arc::clone(&telemetry);
     let runtime = tokio::runtime::Runtime::new().context("creating the tokio runtime")?;
     let result = runtime.block_on(async move {
         let _ebpf = ebpf;
         let mut config_map = config_map;
+        let server = match listen_addr {
+            Some(addr) => {
+                let handle = crate::server::spawn(addr, Arc::clone(&telemetry))?;
+                tracing::info!(address = %addr, "health and metrics endpoint listening");
+                Some(handle)
+            }
+            None => {
+                tracing::info!("health and metrics endpoint disabled (--listen off)");
+                None
+            }
+        };
+        tracing::info!(
+            mode = %compiled.mode,
+            scope = %compiled.scope,
+            file_rules = compiled.file_rules.len(),
+            syscall_rules = compiled.syscall_rules.len(),
+            container_path_rules = compiled.container_path_rules.len(),
+            lsm_programs = attached.files,
+            exec_programs = attached.exec,
+            "oxmoat started"
+        );
         let break_glass_flag = Arc::new(AtomicBool::new(false));
         let pump_break_glass = Arc::clone(&break_glass_flag);
+        let pump_telemetry = Arc::clone(&telemetry);
         let mut pump = tokio::task::spawn_blocking(move || {
             run_pump(
                 stream,
@@ -333,13 +388,17 @@ pub fn run(
                 stats_map,
                 logger,
                 compiled,
-                pump_break_glass,
+                PumpOptions {
+                    break_glass: pump_break_glass,
+                    telemetry: pump_telemetry,
+                    stats_interval,
+                },
             )
         });
         let mut break_glass =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
 
-        loop {
+        let result = loop {
             tokio::select! {
                 result = &mut pump => {
                     break match result {
@@ -363,6 +422,7 @@ pub fn run(
                     }
                 } => {
                     break_glass_flag.store(true, Ordering::SeqCst);
+                    telemetry.set_break_glass(true);
                     config.break_glass = 1;
                     if let Err(err) = config_map.set(0, &config, 0) {
                         tracing::error!(
@@ -372,11 +432,133 @@ pub fn run(
                     }
                 }
             }
+        };
+        if let Some(server) = server {
+            server.abort();
         }
+        result
     });
     // The pump thread never returns on its own; do not wait for it forever.
     runtime.shutdown_timeout(Duration::from_millis(200));
+    if result.is_err() {
+        result_telemetry.fail("event pump stopped");
+    }
     result
+}
+
+fn parse_listen(spec: &str) -> Result<Option<SocketAddr>> {
+    if spec.trim() == "off" {
+        return Ok(None);
+    }
+    let addr: SocketAddr = spec
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid --listen address {spec:?} (expected IP:PORT or off)"))?;
+    Ok(Some(addr))
+}
+
+/// Build the immutable metrics facts for the health/metrics endpoint.
+fn build_facts(
+    compiled: &CompiledPolicy,
+    plan: &AttachPlan,
+    attached: &Attached,
+    capabilities: &Capabilities,
+) -> Result<Facts> {
+    let mut policy_rules = std::collections::BTreeMap::<String, u64>::new();
+    let mut count = |action: RuleAction| {
+        *policy_rules.entry(action.to_string()).or_insert(0) += 1;
+    };
+    for rule in &compiled.file_rules {
+        count(rule.action);
+    }
+    for rule in &compiled.container_path_rules {
+        count(rule.action);
+    }
+    for rule in &compiled.syscall_rules {
+        count(rule.action);
+    }
+    if compiled.container_exec.action != RuleAction::Observe {
+        count(compiled.container_exec.action);
+    }
+
+    let mut enforce_methods = std::collections::BTreeMap::<String, String>::new();
+    let mut record = |rule: &str, action: RuleAction, method: &str| {
+        if action == RuleAction::Observe {
+            return;
+        }
+        let method = if compiled.downgraded_rules.iter().any(|name| name == rule) {
+            "none"
+        } else if action == RuleAction::Kill {
+            "kill"
+        } else {
+            method
+        };
+        enforce_methods.insert(rule.to_owned(), method.to_owned());
+    };
+    let file_method = plan.files.method.as_str();
+    for rule in &compiled.file_rules {
+        record(&rule.name, rule.action, file_method);
+    }
+    for rule in &compiled.container_path_rules {
+        record(&rule.name, rule.action, file_method);
+    }
+    let syscall_method = match plan.syscalls_enforcement {
+        Enforcement::Strong => "lsm",
+        Enforcement::Weak => "kprobe_override",
+        Enforcement::None => "none",
+    };
+    for rule in &compiled.syscall_rules {
+        record(&rule.rule, rule.action, syscall_method);
+    }
+    record(
+        "container-exec",
+        compiled.container_exec.action,
+        plan.exec.method.as_str(),
+    );
+
+    Ok(Facts {
+        build: crate::logging::build_info(),
+        kernel_release: capabilities
+            .version
+            .map_or_else(|| "unknown".to_owned(), |version| version.to_string()),
+        arch: compiled.arch.to_string(),
+        mode: compiled.mode.to_string(),
+        policies_loaded: 1,
+        programs_attached: (attached.tracepoints
+            + attached.exec
+            + attached.files
+            + attached.syscalls
+            + attached.ssh) as u64,
+        policy_rules: policy_rules.into_iter().collect(),
+        attach_methods: vec![
+            (
+                "exec".to_owned(),
+                plan.exec.method.as_str().to_owned(),
+                plan.exec.degraded,
+            ),
+            (
+                "files".to_owned(),
+                plan.files.method.as_str().to_owned(),
+                plan.files.degraded,
+            ),
+            (
+                "syscalls".to_owned(),
+                plan.syscalls.method.as_str().to_owned(),
+                plan.syscalls.degraded,
+            ),
+            (
+                "ssh_auth".to_owned(),
+                plan.ssh_auth.method.as_str().to_owned(),
+                plan.ssh_auth.degraded,
+            ),
+        ],
+        enforce_methods: enforce_methods.into_iter().collect(),
+        plan_json: serde_json::to_string(plan).context("serializing the attach plan")?,
+        start_time_seconds: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    })
 }
 
 #[tracing::instrument(skip_all)]
@@ -431,6 +613,12 @@ fn open_event_stream(ebpf: &mut Ebpf, plan: &AttachPlan) -> Result<EventStream> 
     }
 }
 
+struct PumpOptions {
+    break_glass: Arc<AtomicBool>,
+    telemetry: Arc<Telemetry>,
+    stats_interval: Duration,
+}
+
 #[tracing::instrument(skip_all)]
 fn run_pump(
     mut stream: EventStream,
@@ -439,15 +627,23 @@ fn run_pump(
     stats_map: PerCpuArray<MapData, u64>,
     mut logger: Option<aya_log::EbpfLogger<EbpfLogSink>>,
     compiled: Arc<CompiledPolicy>,
-    break_glass: Arc<AtomicBool>,
+    options: PumpOptions,
 ) -> Result<()> {
-    // First report after ~1s so short-lived test runs still see the counters;
-    // later reports keep the 10s cadence from DESIGN §11.
+    // First agent stats event after ~1s so short-lived test runs still see the
+    // counters; later reports keep the 10s cadence from DESIGN §11.
     let mut last_stats = Instant::now()
         .checked_sub(Duration::from_secs(9))
         .unwrap_or_else(Instant::now);
+    let mut last_kernel = Instant::now();
+    let mut last_log = Instant::now();
     let mut break_glass_announced = false;
+    let PumpOptions {
+        break_glass,
+        telemetry,
+        stats_interval,
+    } = options;
     loop {
+        telemetry.tick();
         // SIGUSR1 flips the flag; report exactly one WARN + agent event. The
         // per-record `break_glass` marker comes from the kernel header flag.
         if !break_glass_announced && break_glass.load(Ordering::SeqCst) {
@@ -508,9 +704,28 @@ fn run_pump(
                 }
             }
         }
+        if last_kernel.elapsed() >= Duration::from_secs(1) {
+            handler.publish_stats(read_stats(&stats_map));
+            last_kernel = Instant::now();
+        }
         if last_stats.elapsed() >= Duration::from_secs(10) {
             handler.report_stats(read_stats(&stats_map))?;
             last_stats = Instant::now();
+        }
+        if last_log.elapsed() >= stats_interval {
+            let stats = read_stats(&stats_map);
+            tracing::info!(
+                events_read = handler.events_read(),
+                kernel_events = stats.events,
+                kernel_drops = stats.dropped,
+                watch_matches = stats.matched,
+                syscall_rate_limited = stats.syscall_rate_limited,
+                blocked = stats.blocked,
+                killed = stats.killed,
+                process_cache_entries = handler.cache_entries(),
+                "stats"
+            );
+            last_log = Instant::now();
         }
         if idle {
             std::thread::sleep(Duration::from_millis(5));
@@ -1356,4 +1571,23 @@ fn read_format(events: &Path, category: &str, name: &str) -> Result<Format> {
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     tracepoint::parse_format(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_spec_accepts_off_and_socket_addresses() {
+        assert_eq!(parse_listen("off").unwrap(), None);
+        assert_eq!(
+            parse_listen("127.0.0.1:9464").unwrap(),
+            Some("127.0.0.1:9464".parse().unwrap())
+        );
+        assert_eq!(
+            parse_listen("0.0.0.0:9464").unwrap(),
+            Some("0.0.0.0:9464".parse().unwrap())
+        );
+        assert!(parse_listen("not-an-address").is_err());
+    }
 }

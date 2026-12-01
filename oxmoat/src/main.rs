@@ -8,14 +8,20 @@ mod events;
 #[cfg(target_os = "linux")]
 mod fswatch;
 #[cfg(target_os = "linux")]
+mod loadall;
+#[cfg(target_os = "linux")]
 mod loader;
 mod logging;
 #[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]
+mod server;
+#[cfg(target_os = "linux")]
 mod sinks;
 #[cfg(target_os = "linux")]
 mod ssh;
+#[cfg(target_os = "linux")]
+mod telemetry;
 
 use std::process::ExitCode;
 

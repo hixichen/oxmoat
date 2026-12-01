@@ -31,6 +31,13 @@ enum Command {
         /// Policy whose attach plan is printed (defaults to an empty policy).
         #[arg(long, value_name = "FILE")]
         policy: Option<PathBuf>,
+        /// Load every eBPF program variant without attaching it and report
+        /// verifier statistics (DESIGN §19).
+        #[arg(long)]
+        load_all: bool,
+        /// Emit the load report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Validate or compile policy files (works on any OS).
     Policy {
@@ -52,9 +59,9 @@ struct RunArgs {
     /// Log level for oxmoat (ignored when RUST_LOG is set).
     #[arg(long, value_name = "LEVEL")]
     log_level: Option<String>,
-    /// Log record format on stderr.
-    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
-    log_format: LogFormat,
+    /// Log record format on stderr (default: JSON when stderr is not a TTY).
+    #[arg(long, value_enum)]
+    log_format: Option<LogFormat>,
     /// Enable aya-log debug output from the kernel programs.
     #[arg(long)]
     ebpf_debug: bool,
@@ -64,6 +71,12 @@ struct RunArgs {
     /// Refuse to start when a `block`/`kill` rule cannot be enforced.
     #[arg(long)]
     require_enforcement: bool,
+    /// Health/metrics listen address (`off` disables the endpoint).
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:9464")]
+    listen: String,
+    /// Period of the `stats` INFO log line, in seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    stats_interval: u64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -119,7 +132,11 @@ impl From<ArchArg> for Arch {
 pub fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Run(args) => run_agent(args),
-        Command::Doctor { policy } => doctor(policy),
+        Command::Doctor {
+            policy,
+            load_all,
+            json,
+        } => doctor(policy, load_all, json),
         Command::Policy { command } => policy_command(command),
         Command::Version => {
             println!("oxmoat {}", env!("CARGO_PKG_VERSION"));
@@ -129,7 +146,10 @@ pub fn dispatch(cli: Cli) -> Result<()> {
 }
 
 fn run_agent(args: RunArgs) -> Result<()> {
-    logging::init(args.log_format, args.log_level.as_deref())?;
+    logging::init(
+        logging::resolve_format(args.log_format),
+        args.log_level.as_deref(),
+    )?;
     logging::log_startup();
     #[cfg(target_os = "linux")]
     {
@@ -146,6 +166,8 @@ fn run_agent(args: RunArgs) -> Result<()> {
             args.ebpf_debug,
             args.attach_override.as_deref(),
             args.require_enforcement,
+            &args.listen,
+            std::time::Duration::from_secs(args.stats_interval),
         )
     }
     #[cfg(not(target_os = "linux"))]
@@ -156,6 +178,8 @@ fn run_agent(args: RunArgs) -> Result<()> {
             args.ebpf_debug,
             &args.attach_override,
             args.require_enforcement,
+            &args.listen,
+            args.stats_interval,
         );
         anyhow::bail!(
             "`oxmoat run` requires Linux; this build targets {}",
@@ -164,7 +188,7 @@ fn run_agent(args: RunArgs) -> Result<()> {
     }
 }
 
-fn doctor(policy: Option<PathBuf>) -> Result<()> {
+fn doctor(policy: Option<PathBuf>, load_all: bool, json: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let compiled = match policy {
@@ -179,11 +203,11 @@ fn doctor(policy: Option<PathBuf>) -> Result<()> {
             }
             None => None,
         };
-        crate::probe::doctor(compiled)
+        crate::probe::doctor(compiled, load_all, json)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = policy;
+        let _ = (policy, load_all, json);
         anyhow::bail!(
             "`oxmoat doctor` requires Linux; this build targets {}",
             std::env::consts::OS
@@ -255,19 +279,38 @@ mod tests {
         match cli.command {
             Command::Run(args) => {
                 assert_eq!(args.log_level.as_deref(), Some("debug"));
-                assert_eq!(args.log_format, LogFormat::Json);
+                assert_eq!(args.log_format, Some(LogFormat::Json));
                 assert!(args.ebpf_debug);
+                assert_eq!(args.listen, "127.0.0.1:9464");
+                assert_eq!(args.stats_interval, 60);
             }
             _ => panic!("expected run"),
         }
     }
 
     #[test]
-    fn log_format_defaults_to_text() {
+    fn log_format_is_resolved_from_the_environment_by_default() {
         let cli = Cli::try_parse_from(["oxmoat", "run", "--policy", "p"]).unwrap();
         match cli.command {
-            Command::Run(args) => assert_eq!(args.log_format, LogFormat::Text),
+            Command::Run(args) => assert_eq!(args.log_format, None),
             _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn doctor_load_all_flags_parse() {
+        let cli = Cli::try_parse_from(["oxmoat", "doctor", "--load-all", "--json"]).unwrap();
+        match cli.command {
+            Command::Doctor {
+                load_all,
+                json,
+                policy,
+            } => {
+                assert!(load_all);
+                assert!(json);
+                assert!(policy.is_none());
+            }
+            _ => panic!("expected doctor"),
         }
     }
 }

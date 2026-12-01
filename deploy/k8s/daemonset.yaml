@@ -5,10 +5,15 @@ metadata:
   namespace: oxmoat
   labels:
     app.kubernetes.io/name: oxmoat
+    app.kubernetes.io/instance: oxmoat
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: oxmoat-0.1.0
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: oxmoat
+      app.kubernetes.io/instance: oxmoat
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -17,13 +22,11 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: oxmoat
+        app.kubernetes.io/instance: oxmoat
       annotations:
-        # Keep the policy in one place: edit the ConfigMap, then roll the
-        # DaemonSet (kubectl rollout restart ds/oxmoat -n oxmoat).
-        oxmoat.dev/policy: oxmoat-policy
+        checksum/policies: c41524e9feee834f5f27febf1e0afca276b0d9b30ef41a9bf787228d0ca41bb0
+        checksum/config: 76879ce9acd2df6c3db2e646bcd62cae45e25ea02ef6d7ae8aea529b9c00e61b
     spec:
-      # Host pid namespace: events must carry host pids, and the agent reads
-      # /proc/<host-pid> for enrichment.
       hostPID: true
       serviceAccountName: oxmoat
       automountServiceAccountToken: false
@@ -31,8 +34,6 @@ spec:
       terminationGracePeriodSeconds: 30
       nodeSelector:
         kubernetes.io/os: linux
-      # Tolerate every taint so the agent runs on control-plane and
-      # custom-tainted nodes as well as workers.
       tolerations:
         - operator: Exists
       containers:
@@ -43,33 +44,48 @@ spec:
           args:
             - run
             - --policy
-            - /etc/oxmoat/policy.yaml
+            - /etc/oxmoat/policies/default.yaml
+            - --mode
+            - audit
             - --log-format
             - json
-          # Privileged is required for the full feature set: BPF LSM program
-          # loads (CAP_BPF + CAP_SYS_ADMIN), perf_event_open for tracepoints,
-          # kprobes and uprobes (CAP_PERFMON), reading other processes'
-          # /proc/<pid>/ns and maps (CAP_SYS_PTRACE) and walking host PKI
-          # directories without DAC overrides (CAP_DAC_READ_SEARCH). A
-          # capability-only variant is possible on clusters that forbid
-          # privileged pods; the set above is exactly what the agent needs.
+            - --log-level
+            - info
+            - --listen
+            - "0.0.0.0:9464"
+            - --stats-interval
+            - "60"
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
           securityContext:
+            allowPrivilegeEscalation: true
             privileged: true
             readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: true
           resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
             limits:
               cpu: 500m
               memory: 256Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
           livenessProbe:
-            exec:
-              command: ["/oxmoat", "version"]
+            httpGet:
+              path: /healthz
+              port: metrics
             initialDelaySeconds: 10
             periodSeconds: 30
             timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           volumeMounts:
             - name: btf
               mountPath: /sys/kernel/btf
@@ -83,7 +99,6 @@ spec:
             - name: securityfs
               mountPath: /sys/kernel/security
               readOnly: true
-            # Map pins only; no host system directory is mounted read-write.
             - name: bpf
               mountPath: /sys/fs/bpf
             - name: kube
@@ -104,8 +119,12 @@ spec:
             - name: ssh
               mountPath: /etc/ssh
               readOnly: true
-            - name: policy
-              mountPath: /etc/oxmoat
+            - name: agent-config
+              mountPath: /etc/oxmoat/oxmoat.yaml
+              subPath: oxmoat.yaml
+              readOnly: true
+            - name: policies
+              mountPath: /etc/oxmoat/policies
               readOnly: true
       volumes:
         - name: btf
@@ -152,6 +171,9 @@ spec:
           hostPath:
             path: /etc/ssh
             type: Directory
-        - name: policy
+        - name: agent-config
           configMap:
-            name: oxmoat-policy
+            name: oxmoat-config
+        - name: policies
+          configMap:
+            name: oxmoat-policies

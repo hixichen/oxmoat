@@ -11,7 +11,7 @@ use aya_ebpf::macros::{fentry, kprobe, lsm, tracepoint};
 use aya_ebpf::programs::{FEntryContext, LsmContext, ProbeContext, TracePointContext};
 use aya_ebpf::EbpfContext;
 use oxmoat_common::{
-    consts, event_source, exec_flags, rule_action, stats, Action, EventKind, ExecEvent, ExitEvent,
+    event_source, exec_flags, rule_action, stats, Action, EventKind, ExecEvent, ExitEvent,
     ForkEvent,
 };
 
@@ -45,8 +45,8 @@ fn try_on_exec(ctx: &TracePointContext) -> Option<()> {
     helpers::write_header(&mut event.hdr, EventKind::Exec, event_source::TRACEPOINT);
     event.flags = 0;
     event.vpid = 0;
-    event.parent_comm.fill(0);
-    event.filename.fill(0);
+    helpers::zero_bytes(&mut event.parent_comm);
+    helpers::zero_bytes(&mut event.filename);
 
     if let Some(vpid) = helpers::task_vpid(task, offsets) {
         event.vpid = vpid;
@@ -81,7 +81,7 @@ pub fn on_fork(ctx: TracePointContext) -> u32 {
 
 fn try_on_fork(ctx: &TracePointContext) -> Option<()> {
     let tracepoint = crate::TP_OFFSETS.get(0).copied()?;
-    let mut child_comm = [0u8; consts::COMM_LEN];
+    let mut child_comm = helpers::zeroed_comm();
     if tracepoint.fork_child_comm_loc != 0 {
         read_data_loc(ctx, tracepoint.fork_child_comm_loc, &mut child_comm);
     } else if tracepoint.fork_child_comm != 0 {
@@ -129,7 +129,7 @@ fn read_data_loc<const N: usize>(ctx: &TracePointContext, field_offset: u32, dst
     }
     let source = (ctx.as_ptr() as *const u8).wrapping_add(offset);
     if unsafe { bpf_probe_read_kernel_str_bytes(source, dst) }.is_err() {
-        dst.fill(0);
+        helpers::zero_bytes(dst);
     }
 }
 
@@ -159,8 +159,8 @@ fn emit_bprm_exec(source: u8, ctx: *mut c_void, can_block: bool) -> bool {
     helpers::write_header(&mut event.hdr, EventKind::Exec, source);
     event.flags = 0;
     event.vpid = 0;
-    event.parent_comm.fill(0);
-    event.filename.fill(0);
+    helpers::zero_bytes(&mut event.parent_comm);
+    helpers::zero_bytes(&mut event.filename);
     if let Some(vpid) = helpers::task_vpid(task, offsets) {
         event.vpid = vpid;
     }
@@ -177,10 +177,8 @@ fn emit_bprm_exec(source: u8, ctx: *mut c_void, can_block: bool) -> bool {
         && event.vpid > 1
         && u32::from(config.container_exec_action) != rule_action::OBSERVE
         && helpers::enforcement_active(config);
-    if blocked {
-        event.hdr.action = Action::Blocked as u8;
-        helpers::bump(stats::BLOCKED);
-    }
+    event.hdr.action = Action::Observed as u8 + blocked as u8;
+    helpers::bump_if(stats::BLOCKED, blocked);
     helpers::bump(stats::EXEC);
     helpers::commit_with_context(entry, ctx);
     blocked

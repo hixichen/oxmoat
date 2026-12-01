@@ -8,10 +8,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use aya::programs::Program;
 use aya::{Btf, Ebpf, EbpfLoader, VerifierLogLevel};
 use oxmoat_core::caps::Capabilities;
-use oxmoat_core::verifier::{max_stack_bytes, parse_verifier_stats, ProgramReport, INSN_LIMIT};
+use oxmoat_core::verifier::{
+    max_stack_bytes, parse_verifier_stats, verifier_log_tail, ProgramReport, INSN_LIMIT,
+};
 use serde::Serialize;
 
 const OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/oxmoat-ebpf"));
+
+/// How many trailing verifier-log lines a failed load reports.
+const VERIFIER_LOG_LINES: usize = 15;
 
 /// Load every program variant the probe says the kernel supports.
 ///
@@ -21,7 +26,11 @@ const OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/oxm
 pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
     let sections = object_sections(OBJECT);
     let mut loader = EbpfLoader::new();
-    loader.verifier_log_level(VerifierLogLevel::VERBOSE | VerifierLogLevel::STATS);
+    // Debug + stats, not `VERBOSE`: the per-instruction log of the large file
+    // hooks exceeds the kernel's maximum log buffer on 5.15, and a full log
+    // that does not fit turns the real failure into ENOSPC. The concise log
+    // carries the failing check, its line and the processed count.
+    loader.verifier_log_level(VerifierLogLevel::DEBUG | VerifierLogLevel::STATS);
     let mut ebpf = loader
         .load(OBJECT)
         .context("loading the embedded eBPF object")?;
@@ -72,6 +81,7 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
                     stack_bytes: info.stack.or(stack),
                     jited_bytes: info.jited,
                     xlated_bytes: info.xlated,
+                    verifier_log: Vec::new(),
                 });
             }
             Err(err) => {
@@ -88,6 +98,7 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
                     stack_bytes: stats.and_then(|stats| stats.stack_depth).or(stack),
                     jited_bytes: None,
                     xlated_bytes: None,
+                    verifier_log: verifier_log_tail(&text, VERIFIER_LOG_LINES),
                 });
             }
         }
@@ -440,6 +451,20 @@ fn emit(reports: &[ProgramReport], capabilities: &Capabilities, json: bool) -> R
                 .stack_bytes
                 .map_or_else(|| "-".to_owned(), |value| value.to_string()),
         );
+    }
+    for report in reports
+        .iter()
+        .filter(|report| !report.verifier_log.is_empty())
+    {
+        println!(
+            "\n--- {} ({}) verifier log (last {}) ---",
+            report.name,
+            report.kind,
+            report.verifier_log.len()
+        );
+        for line in &report.verifier_log {
+            println!("  {line}");
+        }
     }
     println!(
         "\n{} programs: {} loaded, {} skipped, {} failed; max processed {} / {} insns; max stack {} B",

@@ -11,6 +11,8 @@ pub mod event;
 pub mod fswatch;
 pub mod health;
 pub mod http;
+pub mod limits;
+pub mod memory;
 pub mod metrics;
 pub mod policy;
 pub mod setattr;

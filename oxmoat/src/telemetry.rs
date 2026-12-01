@@ -329,6 +329,22 @@ impl Telemetry {
                 1.0,
             );
         }
+        if let Some(rss) = crate::memory::rss_bytes() {
+            registry.gauge(
+                "oxmoat_memory_rss_bytes",
+                "Resident set size of the agent process.",
+                &[],
+                rss as f64,
+            );
+        }
+        if let Some(bpf) = crate::memory::bpf_map_memory_bytes() {
+            registry.gauge(
+                "oxmoat_bpf_map_memory_bytes",
+                "Sum of memlock over open BPF fds (maps plus programs).",
+                &[],
+                bpf as f64,
+            );
+        }
         registry.gauge(
             "oxmoat_programs_attached",
             "Attached eBPF programs.",

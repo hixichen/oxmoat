@@ -686,6 +686,7 @@ dependencies = [
  "aya-build",
  "aya-log",
  "clap",
+ "libc",
  "log",
  "object",
  "oxmoat-common",

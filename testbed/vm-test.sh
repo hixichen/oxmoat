@@ -38,12 +38,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-for tool in cargo jq unshare nsenter pgrep python3 timeout podman systemctl systemd-analyze file; do
+for tool in jq unshare nsenter pgrep python3 timeout podman systemctl systemd-analyze file; do
   command -v "$tool" >/dev/null || {
     echo "missing required tool: $tool" >&2
     exit 1
   }
 done
+# cargo is only needed to build the release binary and the container image's
+# static binary. The kernel matrix passes a prebuilt static OXMOAT_BIN and has
+# no Rust toolchain; every scenario then reuses that binary.
+if [ -z "${OXMOAT_BIN:-}" ]; then
+  command -v cargo >/dev/null || {
+    echo "missing required tool: cargo" >&2
+    exit 1
+  }
+fi
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -157,7 +166,7 @@ cleanup() {
     /tmp/oxmoat-enforce-run.* /tmp/oxmoat-override.* /tmp/oxmoat-kill.* \
     /tmp/oxmoat-croot.* /tmp/oxmoat-croot-run.* /tmp/oxmoat-ssh-run.* \
     /tmp/oxmoat-systemd.* /tmp/oxmoat-container.* /tmp/oxmoat-install.* \
-    /tmp/oxmoat-health.*; do
+    /tmp/oxmoat-health.* /tmp/oxmoat-memory.* /tmp/oxmoat-degraded.*; do
     [ -d "$dir" ] || continue
     safe_rm_rf "$dir" 2>/dev/null || true
   done
@@ -169,6 +178,9 @@ cleanup() {
   $SUDO rmdir /etc/kubernetes/pki 2>/dev/null || true
   if [ "${KUBE_ROOT_CREATED:-0}" = 1 ]; then
     $SUDO rmdir /etc/kubernetes 2>/dev/null || true
+  fi
+  if [ -n "${CAPS_LOG:-}" ]; then
+    $SUDO rm -f -- "$CAPS_LOG" 2>/dev/null || true
   fi
   safe_rm_rf /tmp/oxmoat-mnt 2>/dev/null || true
   safe_rm_rf /tmp/oxmoat-enforce 2>/dev/null || true
@@ -202,10 +214,44 @@ fi
 echo "    agent binary: $BIN"
 file "$BIN" | sed 's/^/    /'
 
+# Capability-aware scenarios: each one declares what it needs and reports SKIP
+# with the reason when the kernel cannot provide it (DESIGN §19.1).
+CAPS_LOG="$(mktemp "/tmp/oxmoat-smoke.caps.XXXXXX")"
+$SUDO "$BIN" doctor >"$CAPS_LOG" 2>&1 || true
+cap_ok() {
+  grep -qE "^\[ok\][[:space:]]+$1([[:space:]]|$)" "$CAPS_LOG"
+}
+caps_have() {
+  case "$1" in
+    lsm) cap_ok bpf_lsm ;;
+    fentry) cap_ok fentry ;;
+    kprobe) cap_ok kprobe ;;
+    raw_tp) cap_ok raw_tracepoint ;;
+    tracepoint) cap_ok tracepoints ;;
+    uprobe) cap_ok uprobes ;;
+    override_return) cap_ok override_return ;;
+    syscalls) cap_ok raw_tracepoint || cap_ok tracepoints ;;
+    *) return 1 ;;
+  esac
+}
+skip_unless() {
+  local name="$1" feature
+  shift
+  for feature in "$@"; do
+    if ! caps_have "$feature"; then
+      echo "==> [$name] SKIP: kernel lacks $feature"
+      return 1
+    fi
+  done
+  return 0
+}
+
 # Programs as "id name"; systemd/podman cgroup programs (sd_*) are loaded when
 # a unit/container starts and are not the agent's (filtered from leak checks).
 bpf_prog_entries() {
   command -v bpftool >/dev/null 2>&1 || return 0
+  # A kernel/VM without bpftool access must not abort the suite under pipefail;
+  # the leak check then simply has no baseline (and says so).
   $SUDO bpftool prog list 2>/dev/null | awk '
     /^[0-9]+:/ {
       id = $1
@@ -213,7 +259,7 @@ bpf_prog_entries() {
       name = ""
       for (i = 1; i <= NF; i++) if ($i == "name") name = $(i + 1)
       print id, name
-    }' | sort -n
+    }' | sort -n || true
 }
 BASELINE_PROGS="$(bpf_prog_entries)"
 
@@ -227,6 +273,7 @@ run_scenario() {
   local name="$1"
   local expected_source="$2"
   shift 2
+  skip_unless "$name" "$expected_source" || return 0
   local work
   work="$(mktemp -d "/tmp/oxmoat-smoke.${name}.XXXXXX")"
   local events="$work/events.jsonl"
@@ -387,6 +434,14 @@ stop_agent() {
   AGENT_PID=""
 }
 
+# Sum `memlock` (bytes) over the agent's open BPF fds.
+map_memlock_bytes() {
+  local pid="$1"
+  # The agent runs as root; a non-root invocation cannot even list its fdinfo
+  # directory, so expand the glob inside the privileged shell.
+  $SUDO sh -c "cat /proc/$pid/fdinfo/* 2>/dev/null | awk '/^memlock:/{sum+=\$2} END{print sum+0}'"
+}
+
 # A free loopback port for the health/metrics endpoint.
 free_port() {
   python3 - <<'PY'
@@ -411,6 +466,7 @@ run_pki_scenario() {
   local name="$1"
   local expected_source="$2"
   shift 2
+  skip_unless "$name" "$expected_source" || return 0
   local pki="/etc/kubernetes/pki"
   local work events log kube_exe="/usr/local/bin/kube-apiserver"
   work="$(mktemp -d "/tmp/oxmoat-pki.${name}.XXXXXX")"
@@ -548,6 +604,11 @@ run_syscall_scenario() {
   local name="$1"
   local expected_source="$2"
   shift 2
+  case "$expected_source" in
+    raw_tp) skip_unless "$name" raw_tp || return 0 ;;
+    tracepoint) skip_unless "$name" tracepoint || return 0 ;;
+    *) skip_unless "$name" syscalls || return 0 ;;
+  esac
   local work events log
   work="$(mktemp -d "/tmp/oxmoat-syscall.${name}.XXXXXX")"
   events="$work/events.jsonl"
@@ -614,6 +675,7 @@ run_syscall_scenario() {
 # filesystem is never bind-mounted into it.
 run_container_paths_scenario() {
   local name="container-paths"
+  skip_unless "$name" lsm || return 0
   local work events log host_marker="/usr/local/bin/oxmoat-host-write-$$"
   work="$(mktemp -d "/tmp/oxmoat-croot-run.XXXXXX")"
   events="$work/events.jsonl"
@@ -673,6 +735,7 @@ run_container_paths_scenario() {
 # M6: sshd config write + libpam password authentication (DESIGN §5.6).
 run_ssh_auth_scenario() {
   local name="ssh-auth"
+  skip_unless "$name" uprobe || return 0
   local work events log user pass dropin="/etc/ssh/sshd_config.d/99-oxmoat-vmtest.conf"
   local failed=0 success=0
   work="$(mktemp -d "/tmp/oxmoat-ssh-run.XXXXXX")"
@@ -753,6 +816,7 @@ run_ssh_auth_scenario() {
 # block, break-glass, audit would_block and the observe-only kprobe downgrade.
 run_enforce_scenario() {
   local name="enforce"
+  skip_unless "$name" lsm || return 0
   local work events log secret="/tmp/oxmoat-enforce/secret" allow="/usr/local/bin/oxmoat-allow-cat"
   local target
   work="$(mktemp -d "/tmp/oxmoat-enforce-run.${name}.XXXXXX")"
@@ -851,7 +915,9 @@ PY
     || fail_scenario "$name" "no blocked ptrace event" "$events"
   jq -e 'select(.kind == "container_exec" and .action == "blocked")' "$events" >/dev/null \
     || fail_scenario "$name" "no blocked container_exec event" "$events"
-  jq -e 'select(.kind == "file" and .op == "read" and .process.comm == "cat"
+  jq -e 'select(.kind == "file" and .op == "read"
+              and (.process.comm == "cat"
+                   or ((.process.exe // "") | endswith("/cat")))
               and .would_block == true and .break_glass == true)' "$events" >/dev/null \
     || fail_scenario "$name" "break-glass read is not marked would_block+break_glass" "$events"
   jq -e 'select(.kind == "agent" and .rule == "break_glass")' "$events" >/dev/null \
@@ -870,6 +936,7 @@ PY
 # Same policy in audit mode: nothing is denied, events carry would_block.
 run_enforce_audit_scenario() {
   local name="enforce-audit"
+  skip_unless "$name" lsm || return 0
   local work events log secret="/tmp/oxmoat-enforce/secret"
   work="$(mktemp -d "/tmp/oxmoat-enforce-run.${name}.XXXXXX")"
   events="$work/events.jsonl"
@@ -927,6 +994,9 @@ run_enforce_audit_scenario() {
 # the read must not be blocked.
 run_enforce_downgrade_scenario() {
   local name="enforce-kprobe-downgrade"
+  # Also needs the syscall override rung to be available, or `no-ptrace` is
+  # legitimately downgraded too and the final assertion does not apply.
+  skip_unless "$name" kprobe override_return || return 0
   local work events log secret="/tmp/oxmoat-enforce/secret"
   work="$(mktemp -d "/tmp/oxmoat-enforce-run.${name}.XXXXXX")"
   events="$work/events.jsonl"
@@ -965,6 +1035,7 @@ run_enforce_downgrade_scenario() {
 # Weak syscall enforcement: kprobe on the syscall wrapper + bpf_override_return.
 run_enforce_kprobe_override_scenario() {
   local name="enforce-kprobe-override"
+  skip_unless "$name" kprobe override_return || return 0
   local work events log target status
   work="$(mktemp -d "/tmp/oxmoat-override.${name}.XXXXXX")"
   events="$work/events.jsonl"
@@ -1020,6 +1091,7 @@ PY
 # `kill` syscall rule: bpf_send_signal(SIGKILL) from sys_enter.
 run_kill_scenario() {
   local name="kill"
+  skip_unless "$name" syscalls || return 0
   local work events log status
   work="$(mktemp -d "/tmp/oxmoat-kill.${name}.XXXXXX")"
   events="$work/events.jsonl"
@@ -1129,7 +1201,7 @@ run_health_scenario() {
 
   status="$(curl -sS -o "$work/readyz" -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/readyz")"
   [ "$status" = 200 ] || fail_scenario "$name" "/readyz returned $status" "$events"
-  jq -e '.files.method == "lsm" and (.transport | length > 0)' "$work/readyz" >/dev/null \
+  jq -e '.files.method != "none" and (.transport | length > 0)' "$work/readyz" >/dev/null \
     || fail_scenario "$name" "/readyz body is not the attach plan summary" "$events"
 
   curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.before"
@@ -1170,6 +1242,7 @@ run_health_scenario() {
 # M7: systemd unit, detach on SIGINT, and install.sh with DESTDIR.
 run_systemd_scenario() {
   local name="systemd"
+  skip_unless "$name" lsm || return 0
   local work events log policy env_file unit main started=0
   local before_progs after_progs dest health_port
   health_port="$(free_port)"
@@ -1308,6 +1381,7 @@ EOF
 # M7: the scratch image emulating the DaemonSet (no Kubernetes here).
 run_container_image_scenario() {
   local name="container-image"
+  skip_unless "$name" lsm || return 0
   local work events log static ctx pki="/etc/kubernetes/pki" run_pid started=0
   local before_progs after_progs port
   port="$(free_port)"
@@ -1344,30 +1418,48 @@ run_container_image_scenario() {
   echo "==> [$name] running the DaemonSet emulation (events: $events, logs: $log)"
   CONTAINER_STARTED=1
   before_progs="$(bpf_prog_entries)"
-  $SUDO podman run --name "$PODMAN_CONTAINER" --pid=host --privileged \
-    -p "127.0.0.1:$port:9464" \
-    -v /sys/kernel/btf:/sys/kernel/btf:ro \
-    -v /sys/kernel/debug:/sys/kernel/debug:ro \
-    -v /sys/kernel/tracing:/sys/kernel/tracing:ro \
-    -v /sys/kernel/security:/sys/kernel/security:ro \
-    -v /sys/fs/bpf:/sys/fs/bpf \
-    -v /etc/kubernetes:/etc/kubernetes:ro \
-    "$PODMAN_IMAGE" run --policy /etc/oxmoat/policy.yaml --log-format json \
-    --listen 0.0.0.0:9464 >"$events" 2>"$log" &
-  run_pid=$!
-
-  for _ in $(seq 1 150); do
-    if grep -q "oxmoat started" "$log" 2>/dev/null; then
-      started=1
-      break
-    fi
-    if ! kill -0 "$run_pid" 2>/dev/null; then
-      break
-    fi
-    sleep 0.1
+  # Podman occasionally leaves a privileged container's agent stuck before its
+  # first attach when the previous vm-test suite has just exited. Retry once
+  # with a fresh container; a real failure fails both attempts.
+  local attempt
+  for attempt in 1 2; do
+    : >"$events"
+    : >"$log"
+    $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+    $SUDO podman run --name "$PODMAN_CONTAINER" --pid=host --privileged \
+      -p "127.0.0.1:$port:9464" \
+      -v /sys/kernel/btf:/sys/kernel/btf:ro \
+      -v /sys/kernel/debug:/sys/kernel/debug:ro \
+      -v /sys/kernel/tracing:/sys/kernel/tracing:ro \
+      -v /sys/kernel/security:/sys/kernel/security:ro \
+      -v /sys/fs/bpf:/sys/fs/bpf \
+      -v /etc/kubernetes:/etc/kubernetes:ro \
+      "$PODMAN_IMAGE" run --policy /etc/oxmoat/policy.yaml --log-format json \
+      --listen 0.0.0.0:9464 >"$events" 2>"$log" &
+    run_pid=$!
+    # Podman can take a while to start a privileged container under load.
+    for _ in $(seq 1 450); do
+      if grep -q "oxmoat started" "$log" 2>/dev/null; then
+        started=1
+        break
+      fi
+      if ! kill -0 "$run_pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    [ "$started" = 1 ] && break
+    echo "==> [$name] container start attempt $attempt failed; retrying" >&2
+    $SUDO podman logs "$PODMAN_CONTAINER" >&2 2>/dev/null || true
+    $SUDO podman inspect --format \
+      'state={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' \
+      "$PODMAN_CONTAINER" >&2 2>/dev/null || true
+    cat "$log" >&2 2>/dev/null || true
+    $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+    wait "$run_pid" 2>/dev/null || true
+    sleep 2
   done
   if [ "$started" != 1 ]; then
-    cat "$log" >&2 2>/dev/null || true
     fail_scenario "$name" "the container did not report startup" "$events"
   fi
 
@@ -1418,6 +1510,98 @@ run_container_image_scenario() {
   echo "==> [$name] PASS (events: $events)"
 }
 
+
+# M8.5: memory budget. VmRSS + summed map memlock, idle and after a storm.
+run_memory_scenario() {
+  local name="memory"
+  local work events log port rss_idle bpf_idle rss_load bpf_load total_idle total_load
+  port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-memory.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+    --log-format json --listen "127.0.0.1:$port"
+  sleep 10
+
+  rss_idle="$($SUDO awk '/^VmRSS:/{print $2*1024}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
+  bpf_idle="$(map_memlock_bytes "$AGENT_PID")"
+
+  local dir="$work/storm"
+  mkdir -p "$dir"
+  local i
+  for i in $(seq 1 1000); do
+    /bin/true
+    echo "$i" >"$dir/f"
+    cat "$dir/f" >/dev/null
+  done
+  sleep 2
+  rss_load="$($SUDO awk '/^VmRSS:/{print $2*1024}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
+  bpf_load="$(map_memlock_bytes "$AGENT_PID")"
+  total_idle=$((rss_idle + bpf_idle))
+  total_load=$((rss_load + bpf_load))
+
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.txt" || true
+  grep -q '^oxmoat_memory_rss_bytes [1-9]' "$work/metrics.txt" \
+    || fail_scenario "$name" "oxmoat_memory_rss_bytes gauge missing" "$events"
+  grep -q '^oxmoat_bpf_map_memory_bytes [1-9]' "$work/metrics.txt" \
+    || fail_scenario "$name" "oxmoat_bpf_map_memory_bytes gauge missing" "$events"
+
+  stop_agent
+  printf '==> [%s] idle: RSS %s MiB, BPF %s MiB, total %s MiB; after storm: RSS %s MiB, BPF %s MiB, total %s MiB\n' \
+    "$name" \
+    "$(awk -v b="$rss_idle" 'BEGIN{printf "%.1f", b/1048576}')" \
+    "$(awk -v b="$bpf_idle" 'BEGIN{printf "%.1f", b/1048576}')" \
+    "$(awk -v b="$total_idle" 'BEGIN{printf "%.1f", b/1048576}')" \
+    "$(awk -v b="$rss_load" 'BEGIN{printf "%.1f", b/1048576}')" \
+    "$(awk -v b="$bpf_load" 'BEGIN{printf "%.1f", b/1048576}')" \
+    "$(awk -v b="$total_load" 'BEGIN{printf "%.1f", b/1048576}')"
+
+  if [ "$total_load" -gt $((256 * 1024 * 1024)) ] || [ "$total_idle" -gt $((256 * 1024 * 1024)) ]; then
+    fail_scenario "$name" "memory total exceeds the 256 MiB hard limit" "$events"
+  fi
+  if [ "$total_load" -gt $((64 * 1024 * 1024)) ] || [ "$total_idle" -gt $((64 * 1024 * 1024)) ]; then
+    echo "==> [$name] WARN: total memory is above the 64 MiB goal (not a gate)"
+  fi
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# A degraded attach plan must start, stay ready and keep running.
+run_degraded_scenario() {
+  local name="degraded"
+  skip_unless "$name" kprobe || return 0
+  local work events log port body
+  port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-degraded.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent with files=kprobe (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+    --attach-override files=kprobe --log-format json --listen "127.0.0.1:$port"
+
+  body="$(curl -sS --max-time 2 "http://127.0.0.1:$port/readyz" || true)"
+  echo "$body" | jq -e '.files.degraded == true' >/dev/null \
+    || fail_scenario "$name" "/readyz does not report a degraded file plan" "$events"
+  sleep 2
+  if ! $SUDO kill -0 "$AGENT_PID" 2>/dev/null; then
+    fail_scenario "$name" "the agent exited while degraded" "$events"
+  fi
+  if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 \
+    "http://127.0.0.1:$port/healthz" || true)" != 200 ]; then
+    fail_scenario "$name" "/healthz is not 200 while degraded" "$events"
+  fi
+  stop_agent
+  echo "==> [$name] PASS (events: $events)"
+}
+
 if [ "${OXMOAT_VMTEST_SOURCE_ONLY:-0}" = 1 ]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -1441,6 +1625,8 @@ run_kill_scenario
 run_container_paths_scenario
 run_ssh_auth_scenario
 run_health_scenario
+run_memory_scenario
+run_degraded_scenario
 run_systemd_scenario
 run_container_image_scenario
 

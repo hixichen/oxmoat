@@ -16,7 +16,7 @@ behind the eBPF claims.
 | Verifier report | VM, root | `testbed/verifier-report.sh` | Every program variant passes the verifier; records processed insns, jited/xlated size and stack use |
 | VM end-to-end | VM, root | `testbed/vm-test.sh` | Real eBPF attach, events, enforcement, packaging, health endpoint |
 | Static binary | VM | `testbed/vm-test.sh` with `OXMOAT_BIN=target/<target>/release/oxmoat` | The musl/static artifact has the same behavior |
-| Kernel matrix | `oxmoat-matrix` Lima VM (repo read-only) | `testbed/matrix/run.sh` (see below) | every program loads and the suite passes on 5.15, 6.3, 6.5, 6.7, 7.0 (+ 6.8 dev VM) |
+| Kernel matrix | `oxmoat-matrix` Lima VM (repo read-only) | `testbed/matrix/run.sh` (see below) | every program loads (or is skipped by the probe) and every scenario PASSes or SKIPs with a reason on 5.15, 6.3, 6.5, 6.7, 7.0 (+ 6.8 dev VM) |
 | Distro definitions | CI/VM definitions | `limactl validate testbed/lima/kernels/*.yaml` | Ubuntu 22.04, Debian 12, Rocky 9, LSM-disabled variants (not run yet) |
 
 Exactly one command runs everything in order and prints a PASS/FAIL table:
@@ -77,8 +77,25 @@ SUITE=0 testbed/matrix/run.sh         # boot + doctor + verifier report only (~4
 
 `run.sh` restarts only `oxmoat-matrix` (it refuses to touch the dev VM), copies the binary to `/tmp`
 in the VM, and writes per-kernel `host.txt`, `doctor.txt`, `load-all.txt`, `suite.log` plus
-`summary.tsv` to `$OUT`. The first run's results and the open portability bugs are in DESIGN §19.1
-and SAFETY §4.
+`summary.tsv` to `$OUT`. `summary.tsv` counts PASS, SKIP and FAIL separately.
+
+M8.5 results (static binary; scanned by `doctor --load-all`, whose per-program verifier log tail is
+printed under the table and included in `--json`):
+
+| Kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
+|---|---|---|---|
+| 5.15 | 17 / 19 / 0 | not exposed before 5.16 | 9 / 11 / 0 |
+| 6.3 | 17 / 19 / 0 | 150,968 (15 %) | 9 / 11 / 0 |
+| 6.5 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
+| 6.7 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
+| 7.0 | 36 / 0 / 0 | 386,129 (39 %) | 20 / 0 / 0 |
+| 6.8 (dev VM) | 36 / 0 / 0 | 260,481 (26 %) | 20 / 0 / 0 (release + static) |
+
+On 5.15 and 6.3 arm64 the 19 skips are predicted by the probe: LSM and fentry need working BPF
+trampolines (arm64 ≥ 6.0, and Ubuntu mainline 6.3's `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build
+returns ENOTSUPP). Scenarios that need those features report `SKIP: kernel lacks <feature>` instead of failing;
+the `degraded` scenario asserts that a forced `files=kprobe` plan starts, serves `/readyz` with
+`"degraded": true`, and keeps running. Root causes and design changes: DESIGN §19.1, SAFETY §4.
 
 ## vm-test scenarios
 

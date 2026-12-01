@@ -5,8 +5,8 @@
 //! side) rather than guess.
 
 use aya_ebpf::helpers::{
-    bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
-    bpf_get_current_task, bpf_get_current_uid_gid, bpf_ktime_get_boot_ns, bpf_probe_read_kernel,
+    bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
+    bpf_get_current_uid_gid, bpf_ktime_get_boot_ns, bpf_probe_read_kernel,
     bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes, bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::maps::ring_buf::RingBufEntry;
@@ -94,6 +94,78 @@ pub(crate) fn read_comm(base: *const u8, offset: u32, out: &mut [u8; 16]) -> boo
     unsafe { bpf_probe_read_kernel_str_bytes(source, out) }.is_ok()
 }
 
+/// Zero 16 bytes with two direct stores. The verifier sees the stack slots
+/// initialised, which a helper-written buffer does not guarantee before 6.8.
+#[inline(always)]
+pub(crate) fn zero_comm(comm: &mut [u8; consts::COMM_LEN]) {
+    unsafe {
+        core::ptr::write_volatile(comm.as_mut_ptr().cast::<u64>(), 0);
+        core::ptr::write_volatile(comm.as_mut_ptr().add(8).cast::<u64>(), 0);
+    }
+}
+
+/// Six zeroed syscall arguments, written with direct stores (no `memset`, no
+/// loop, no uninitialised value).
+#[inline(always)]
+pub(crate) fn zeroed_args() -> [u64; 6] {
+    let mut args = core::mem::MaybeUninit::<[u64; 6]>::uninit();
+    unsafe {
+        let ptr = args.as_mut_ptr().cast::<u64>();
+        core::ptr::write_volatile(ptr, 0);
+        core::ptr::write_volatile(ptr.add(1), 0);
+        core::ptr::write_volatile(ptr.add(2), 0);
+        core::ptr::write_volatile(ptr.add(3), 0);
+        core::ptr::write_volatile(ptr.add(4), 0);
+        core::ptr::write_volatile(ptr.add(5), 0);
+        args.assume_init()
+    }
+}
+
+/// A zeroed 16-byte comm field, written with two direct stores.
+#[inline(always)]
+pub(crate) fn zeroed_comm() -> [u8; consts::COMM_LEN] {
+    let mut comm = core::mem::MaybeUninit::<[u8; consts::COMM_LEN]>::uninit();
+    unsafe {
+        let ptr = comm.as_mut_ptr().cast::<u64>();
+        core::ptr::write_volatile(ptr, 0);
+        core::ptr::write_volatile(ptr.add(1), 0);
+        comm.assume_init()
+    }
+}
+
+/// Zero a typed slice (arrays of bytes or integers) without LLVM's `memset`.
+#[inline(always)]
+pub(crate) fn zero_slice<T>(out: &mut [T]) {
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), core::mem::size_of_val(out))
+    };
+    zero_bytes(bytes);
+}
+
+/// Zero a byte slice without LLVM's `memset`.
+///
+/// `memset` is linked as a GLOBAL BTF subprogram with a pointer argument, and
+/// kernels before 6.8 reject those. `write_volatile` keeps the loop from being
+/// recognised as a memset idiom, so the object carries no `mem*` functions.
+#[inline(always)]
+pub(crate) fn zero_bytes(out: &mut [u8]) {
+    if out.len() <= consts::SCRATCH_PATH_BYTES {
+        if let Some(scratch) = crate::PATH_SCRATCH.get_ptr(0) {
+            // SAFETY: per-CPU map value owned by this CPU; `zero` is never
+            // written, so the read always produces zeroes.
+            let zero = unsafe { core::ptr::addr_of!((*scratch).zero).cast::<u8>() };
+            let _ = unsafe { bpf_probe_read_kernel_buf(zero, out) };
+            return;
+        }
+    }
+    // Only reachable when the per-CPU scratch map is missing (it is declared
+    // in this object). A byte loop here is not acceptable: the old verifier
+    // explores its failure path at every call site and exceeds 1M instructions.
+    if let Some(first) = out.first_mut() {
+        *first = 0;
+    }
+}
+
 /// `real_parent` of `task`.
 #[inline(always)]
 pub(crate) fn real_parent(task: *const u8, offsets: &KernelOffsets) -> Option<*const u8> {
@@ -140,9 +212,12 @@ pub(crate) fn in_scope(config: &Config) -> bool {
 /// `sshd-auth`). G5 uprobes fire process-wide, so the kernel filters here.
 #[inline(always)]
 pub(crate) fn current_comm_is_sshd() -> bool {
-    let Ok(comm) = bpf_get_current_comm() else {
+    let mut comm = zeroed_comm();
+    if unsafe { aya_ebpf::helpers::generated::bpf_get_current_comm(comm.as_mut_ptr().cast(), 16) }
+        != 0
+    {
         return false;
-    };
+    }
     comm[0] == b's'
         && comm[1] == b's'
         && comm[2] == b'h'
@@ -229,7 +304,7 @@ const MAX_COMPONENT_BYTES: usize = 64;
 ///
 /// No runtime array indexing is used: a panic path would link Rust's panic
 /// subprograms, which end in a call and are rejected by the BPF verifier.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn dentry_path(
     dentry: *const u8,
     offsets: &KernelOffsets,
@@ -246,8 +321,22 @@ pub(crate) fn dentry_path(
     {
         return 0;
     }
-    let mut names = [core::ptr::null::<u8>(); MAX_PATH_COMPONENTS];
-    let mut lens = [0u32; MAX_PATH_COMPONENTS];
+    // Only `0..depth` is ever read, but initialising the arrays with direct
+    // stores keeps the verifier happy on 5.15 without emitting `memset`.
+    let mut names = core::mem::MaybeUninit::<[*const u8; MAX_PATH_COMPONENTS]>::uninit();
+    let mut lens = core::mem::MaybeUninit::<[u32; MAX_PATH_COMPONENTS]>::uninit();
+    unsafe {
+        let names_ptr = names.as_mut_ptr().cast::<*const u8>();
+        let lens_ptr = lens.as_mut_ptr().cast::<u32>();
+        let mut i = 0;
+        while i < MAX_PATH_COMPONENTS {
+            core::ptr::write_volatile(names_ptr.add(i), core::ptr::null());
+            core::ptr::write_volatile(lens_ptr.add(i), 0);
+            i += 1;
+        }
+    }
+    let mut names = unsafe { names.assume_init() };
+    let mut lens = unsafe { lens.assume_init() };
     let mut depth = 0usize;
     let mut current = dentry;
     let mut root_reached = false;
@@ -279,7 +368,7 @@ pub(crate) fn dentry_path(
     if !root_reached {
         return 0;
     }
-    out.fill(0);
+    zero_bytes(out);
     let Some(first_byte) = out.first_mut() else {
         return 0;
     };
@@ -315,6 +404,24 @@ pub(crate) fn dentry_path(
     pos
 }
 
+/// Build the in-container path in `PATH_SCRATCH` from a raw dentry address.
+///
+/// Scalar arguments only, so the subprogram loads on kernels before 6.8. The
+/// hook body calls it once instead of inlining the whole walk (which made the
+/// old verifier lose stack-slot initialisation in the LSM `file_open` variant).
+#[inline(never)]
+pub(crate) fn dentry_path_scratch(dentry: u64) -> u32 {
+    let Some(config) = config_ref() else {
+        return 0;
+    };
+    let Some(scratch) = crate::PATH_SCRATCH.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: per-CPU value owned by this CPU; `bytes` is the destination.
+    let bytes = unsafe { &mut (*scratch).bytes };
+    dentry_path(dentry as *const u8, &config.offsets, bytes) as u32
+}
+
 /// Prefix hashes of `path[..len]` for every `len` up to `PREFIX_BYTES`.
 ///
 /// One constant-trip pass; the rule matcher then compares two u64s per rule.
@@ -346,7 +453,7 @@ pub(crate) fn dentry_name(
     offsets: &KernelOffsets,
     out: &mut [u8; consts::PATH_BYTES],
 ) -> usize {
-    out.fill(0);
+    zero_bytes(out);
     if dentry.is_null() || !KernelOffsets::is_present(offsets.dentry_d_name) {
         return 0;
     }
@@ -364,7 +471,7 @@ pub(crate) fn dentry_name(
     // A fixed destination keeps the helper's size argument constant for the
     // verifier; `qstr.len` then truncates the result if it were not NUL-terminated.
     if unsafe { bpf_probe_read_kernel_str_bytes(name, out) }.is_err() {
-        out.fill(0);
+        zero_bytes(out);
         return 0;
     }
     out[len] = 0;
@@ -447,22 +554,42 @@ pub(crate) fn exec_from_outside(task: *const u8, config: &Config) -> bool {
 
 /// Fill the header's kernel-attributed fields. Field values stay zero when the
 /// corresponding BTF offset is missing; user space then uses `/proc`.
+/// Scalar wrappers used by [`fill_header`].
+///
+/// Writing the header inline made LLVM spill a register at `-0x50` and reload
+/// it from `-0x58` in the LSM `file_open` variant, which the 6.3–6.7 verifiers
+/// reject as an uninitialised stack read. Keeping the namespace arithmetic in
+/// scalar-argument subprograms gives each one a small, correct frame.
+#[inline(never)]
+fn task_ppid_scalar(task: u64) -> u32 {
+    let Some(config) = config_ref() else {
+        return 0;
+    };
+    task_ppid(task as *const u8, &config.offsets).unwrap_or(0)
+}
+
+#[inline(never)]
+fn task_mnt_ns_scalar(task: u64) -> u32 {
+    let Some(config) = config_ref() else {
+        return 0;
+    };
+    task_mnt_ns(task as *const u8, &config.offsets).unwrap_or(0)
+}
+
+#[inline(never)]
+fn task_pid_ns_scalar(task: u64) -> u32 {
+    let Some(config) = config_ref() else {
+        return 0;
+    };
+    task_pid_ns(task as *const u8, &config.offsets).unwrap_or(0)
+}
+
 #[inline(always)]
 pub(crate) fn fill_header(header: &mut EventHeader) {
-    let Some(config) = config_ref() else {
-        return;
-    };
-    let offsets = &config.offsets;
-    let task = current_task();
-    if let Some(value) = task_ppid(task, offsets) {
-        header.ppid = value;
-    }
-    if let Some(value) = task_mnt_ns(task, offsets) {
-        header.mnt_ns = value;
-    }
-    if let Some(value) = task_pid_ns(task, offsets) {
-        header.pid_ns = value;
-    }
+    let task = current_task() as u64;
+    header.ppid = task_ppid_scalar(task);
+    header.mnt_ns = task_mnt_ns_scalar(task);
+    header.pid_ns = task_pid_ns_scalar(task);
 }
 
 /// Fill every field of `header`, including the kernel-attributed ones.
@@ -493,7 +620,14 @@ pub(crate) fn write_header(header: &mut EventHeader, kind: EventKind, source: u8
     header.cgroup_id = unsafe { bpf_get_current_cgroup_id() };
     header.mnt_ns = 0;
     header.pid_ns = 0;
-    header.comm = bpf_get_current_comm().unwrap_or([0u8; 16]);
+    // Call the generated helper directly: aya's `bpf_get_current_comm()`
+    // zero-initialises a `[0u8; 16]`, which LLVM turns into a GLOBAL `memset`
+    // call. Kernels before 6.8 reject global subprograms with pointer
+    // arguments, so the object must contain no such call (DESIGN §19.1).
+    let comm = header.comm.as_mut_ptr().cast();
+    if unsafe { aya_ebpf::helpers::generated::bpf_get_current_comm(comm, 16) } != 0 {
+        zero_comm(&mut header.comm);
+    }
     fill_header(header);
 }
 
@@ -503,77 +637,129 @@ pub(crate) fn write_header(header: &mut EventHeader, kind: EventKind, source: u8
 /// `ExitEvent`); large events are filled in place in the ring buffer.
 #[inline(always)]
 pub(crate) fn header(kind: EventKind, source: u8) -> EventHeader {
-    let mut header = EventHeader {
-        kind: 0,
-        action: 0,
-        source: 0,
-        flags: 0,
-        ts_ns: 0,
-        pid: 0,
-        tid: 0,
-        ppid: 0,
-        uid: 0,
-        gid: 0,
-        _pad1: 0,
-        cgroup_id: 0,
-        mnt_ns: 0,
-        pid_ns: 0,
-        comm: [0u8; 16],
+    let mut header = core::mem::MaybeUninit::<EventHeader>::uninit();
+    // SAFETY: `write_header` writes every field before the value is read.
+    let header_ref = unsafe { &mut *header.as_mut_ptr() };
+    write_header(header_ref, kind, source);
+    unsafe { header.assume_init() }
+}
+
+/// Resolve `(dev, ino)` for an inode address in a scalar-argument subprogram
+/// and stash it in `PATH_SCRATCH`.
+///
+/// Keeping the `Option` chain inline made LLVM spill a register at `-0x50` and
+/// reload it from `-0x58` in the LSM `file_open` variant; the 6.3–6.7 verifier
+/// rejects that as an uninitialised stack read. A separate scalar-argument
+/// frame is both correct and cheaper to verify.
+#[inline(never)]
+fn inode_key_scratch(inode: u64, i_ino: u32, i_sb: u32, sb_dev: u32) -> bool {
+    let base = inode as *const u8;
+    let Some(ino) = read_u64(base, i_ino) else {
+        return false;
     };
-    write_header(&mut header, kind, source);
-    header
+    let Some(super_block) = read_ptr(base, i_sb) else {
+        return false;
+    };
+    let Some(dev) = read_u32(super_block, sb_dev) else {
+        return false;
+    };
+    let Some(scratch) = crate::PATH_SCRATCH.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: per-CPU value owned by this CPU.
+    unsafe {
+        (*scratch).key = InodeKey {
+            dev: u64::from(dev),
+            ino,
+        };
+    }
+    true
 }
 
-/// `(dev, ino)` for an `inode *`.
+/// Resolve an inode address into `PATH_SCRATCH.key`.
 #[inline(always)]
-pub(crate) fn inode_key(inode: *const u8, offsets: &KernelOffsets) -> Option<InodeKey> {
-    let ino = read_u64(inode, offsets.inode_i_ino)?;
-    let super_block = read_ptr(inode, offsets.inode_i_sb)?;
-    let dev = read_u32(super_block, offsets.super_block_s_dev)? as u64;
-    Some(InodeKey { dev, ino })
+pub(crate) fn set_inode_key(inode: *const u8, offsets: &KernelOffsets) -> bool {
+    inode_key_scratch(
+        inode as u64,
+        offsets.inode_i_ino,
+        offsets.inode_i_sb,
+        offsets.super_block_s_dev,
+    )
 }
 
-/// `(dev, ino)` of a dentry's parent directory (`dentry->d_parent->d_inode`).
+/// `(dev, ino)` of a dentry's parent directory, in `PATH_SCRATCH.key`.
 #[inline(always)]
-pub(crate) fn parent_inode_key(dentry: *const u8, offsets: &KernelOffsets) -> Option<InodeKey> {
-    let parent = read_ptr(dentry, offsets.dentry_d_parent)?;
-    let inode = read_ptr(parent, offsets.dentry_d_inode)?;
-    inode_key(inode, offsets)
+pub(crate) fn parent_inode_key(dentry: *const u8, offsets: &KernelOffsets) -> bool {
+    let Some(parent) = read_ptr(dentry, offsets.dentry_d_parent) else {
+        return false;
+    };
+    let Some(inode) = read_ptr(parent, offsets.dentry_d_inode) else {
+        return false;
+    };
+    set_inode_key(inode, offsets)
 }
 
-/// `(dev, ino)` of a `file *`'s inode.
+/// `(dev, ino)` of a `file *`'s inode, in `PATH_SCRATCH.key`.
 #[inline(always)]
-pub(crate) fn file_inode_key(file: *const u8, offsets: &KernelOffsets) -> Option<InodeKey> {
-    let inode = read_ptr(file, offsets.file_f_inode)?;
-    inode_key(inode, offsets)
+pub(crate) fn file_inode_key(file: *const u8, offsets: &KernelOffsets) -> bool {
+    let Some(inode) = read_ptr(file, offsets.file_f_inode) else {
+        return false;
+    };
+    set_inode_key(inode, offsets)
 }
 
-/// Look up a watched inode.
+/// Look up the watch rule for `PATH_SCRATCH.key`.
 #[inline(always)]
-pub(crate) fn watch_rule(key: &InodeKey) -> Option<WatchRule> {
+pub(crate) fn watch_rule_current() -> Option<WatchRule> {
+    let scratch = crate::PATH_SCRATCH.get_ptr(0)?;
+    // SAFETY: `key` was written by this CPU; passing a map-value pointer keeps
+    // LLVM from spilling a stack-key address the old verifier sees unset.
+    let key = unsafe { &(*scratch).key };
     crate::WATCH_INODES.get_ptr(key).map(|ptr| unsafe { *ptr })
 }
 
-/// Look up the watch rule for a dentry's inode, then for its parent directory.
-/// Returns the event's `(dev, ino)` (the dentry inode) and the matched rule.
+/// Copy the key currently in `PATH_SCRATCH.key` to `PATH_SCRATCH.event`.
 #[inline(always)]
-pub(crate) fn watch_dentry(
-    dentry: *const u8,
-    offsets: &KernelOffsets,
-) -> Option<(InodeKey, WatchRule)> {
-    let key = read_ptr(dentry, offsets.dentry_d_inode).and_then(|inode| inode_key(inode, offsets));
-    if let Some(key) = key {
-        if let Some(rule) = watch_rule(&key) {
-            return Some((key, rule));
+pub(crate) fn save_event_key() {
+    if let Some(scratch) = crate::PATH_SCRATCH.get_ptr_mut(0) {
+        // SAFETY: per-CPU value owned by this CPU.
+        unsafe { (*scratch).event = (*scratch).key };
+    }
+}
+
+/// The event's `(dev, ino)`.
+#[inline(always)]
+pub(crate) fn event_key() -> (u64, u64) {
+    match crate::PATH_SCRATCH.get_ptr(0) {
+        // SAFETY: written by `save_event_key` on this CPU.
+        Some(scratch) => unsafe { ((*scratch).event.dev, (*scratch).event.ino) },
+        None => (0, 0),
+    }
+}
+
+/// Look up the watch rule for a dentry's inode, then for its parent directory.
+#[inline(always)]
+pub(crate) fn watch_dentry(dentry: *const u8, offsets: &KernelOffsets) -> Option<WatchRule> {
+    let inode = read_ptr(dentry, offsets.dentry_d_inode);
+    let mut have_event = false;
+    if let Some(inode) = inode {
+        if set_inode_key(inode, offsets) {
+            save_event_key();
+            have_event = true;
+            if let Some(rule) = watch_rule_current() {
+                return Some(rule);
+            }
         }
     }
     // A negative dentry (`inode_create`) has no inode yet; the parent
     // directory is the watched object.
-    let parent = read_ptr(dentry, offsets.dentry_d_parent)?;
-    let parent_inode = read_ptr(parent, offsets.dentry_d_inode)?;
-    let parent_key = inode_key(parent_inode, offsets)?;
-    let rule = watch_rule(&parent_key)?;
-    Some((key.unwrap_or(parent_key), rule))
+    if !parent_inode_key(dentry, offsets) {
+        return None;
+    }
+    if !have_event {
+        save_event_key();
+    }
+    watch_rule_current()
 }
 
 /// Bit assigned to a file-rule id in `EXE_ALLOW`.
@@ -604,11 +790,16 @@ pub(crate) fn exe_allowed(rule_id: u32) -> bool {
     let Some(file) = read_ptr(mm, offsets.mm_struct_exe_file) else {
         return false;
     };
-    let Some(key) = file_inode_key(file, offsets) else {
+    if !file_inode_key(file, offsets) {
+        return false;
+    }
+    let Some(scratch) = crate::PATH_SCRATCH.get_ptr(0) else {
         return false;
     };
+    // SAFETY: key written on this CPU by `file_inode_key`.
+    let key = unsafe { &(*scratch).key };
     crate::EXE_ALLOW
-        .get_ptr(&key)
+        .get_ptr(key)
         .is_some_and(|ptr| (unsafe { *ptr } & bit) != 0)
 }
 
@@ -672,14 +863,14 @@ pub(crate) fn lsm_enforcement(class: u32) -> Option<(u32, u8)> {
 /// Copy a bounded user string. Returns the captured length (0 on failure).
 #[inline(always)]
 pub(crate) fn read_user_str(src: u64, out: &mut [u8; consts::SYSCALL_STR_BYTES]) -> usize {
-    out.fill(0);
+    zero_bytes(out);
     if src == 0 {
         return 0;
     }
     match unsafe { bpf_probe_read_user_str_bytes(src as *const u8, out) } {
         Ok(bytes) => bytes.len().min(out.len()),
         Err(_) => {
-            out.fill(0);
+            zero_bytes(out);
             0
         }
     }
@@ -713,6 +904,15 @@ pub(crate) fn syscall_nr_from_regs(regs: *const u8, config: &Config) -> Option<u
         280
     };
     read_u32(regs, offset)
+}
+
+/// Increment a `STATS` counter by one when `cond` holds, without branching on
+/// `cond` at the call site (a branch there splits verifier state).
+#[inline(always)]
+pub(crate) fn bump_if(counter: u32, cond: bool) {
+    if let Some(ptr) = crate::STATS.get_ptr_mut(counter) {
+        unsafe { *ptr = (*ptr).wrapping_add(cond as u64) };
+    }
 }
 
 /// Increment a `STATS` counter for the current CPU.

@@ -57,8 +57,7 @@ fn arg(args: &[u64; 6], index: u8) -> u64 {
 /// Copy the bounded user strings for the syscalls in `syscall_strings`.
 #[inline(always)]
 fn fill_strings(nr: u32, args: &[u64; 6], config: &Config, event: &mut SyscallEvent) {
-    event.strs =
-        [[0u8; oxmoat_common::consts::SYSCALL_STR_BYTES]; oxmoat_common::consts::SYSCALL_STR_SLOTS];
+    helpers::zero_slice(&mut event.strs);
     let plan = syscall_strings::plan(config.arch, nr);
     if let Some(&(_, index)) = plan.first() {
         helpers::read_user_str(arg(args, index), &mut event.strs[0]);
@@ -132,9 +131,7 @@ pub(crate) fn emit_record(
     // SAFETY: every field is written before the entry is submitted.
     let event = unsafe { entry.assume_init_mut() };
     helpers::write_header(&mut event.hdr, EventKind::Syscall, source);
-    if blocked {
-        event.hdr.action = Action::Blocked as u8;
-    }
+    event.hdr.action = Action::Observed as u8 + blocked as u8;
     event.nr = nr;
     event._pad = 0;
     event.args = *args;
@@ -148,9 +145,7 @@ fn emit_syscall(nr: u32, args: [u64; 6], source: u8, config: &Config, ctx: *mut 
         return;
     }
     let (blocked, killed) = sys_enter_verdict(nr, config);
-    if blocked {
-        helpers::bump(stats::BLOCKED);
-    }
+    helpers::bump_if(stats::BLOCKED, blocked);
     emit_record(nr, &args, source, blocked || killed, config, ctx);
 }
 
@@ -160,7 +155,7 @@ fn emit_syscall(nr: u32, args: [u64; 6], source: u8, config: &Config, ctx: *mut 
 pub fn sys_enter_raw(ctx: RawTracePointContext) -> u32 {
     let nr = ctx.arg::<u64>(1) as u32;
     if let Some(config) = claim(nr) {
-        let mut args = [0u64; 6];
+        let mut args = helpers::zeroed_args();
         helpers::syscall_args_from_regs(ctx.arg::<u64>(0) as *const u8, config, &mut args);
         emit_syscall(nr, args, event_source::RAW_TP, config, ctx.as_ptr());
     }

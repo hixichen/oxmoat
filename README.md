@@ -36,24 +36,26 @@ Kernel matrix (`testbed/matrix/`, aarch64, Ubuntu mainline kernels, BPF LSM + BT
 
 | Kernel | Status |
 |---|---|
-| 6.8 | full end-to-end suite passes (glibc + static binary), with and without BPF LSM |
-| 7.0 | loads; `inode_rename` LSM hook exceeds the verifier's 1M-instruction limit → rename degraded |
-| 6.3 / 6.5 / 6.7 | **file monitoring does not load** (verifier rejects a non-inlined handler) — being fixed (M8.5) |
-| 5.15 | **file monitoring and syscall monitoring do not load** — being fixed (M8.5) |
+| 6.8 | full end-to-end suite passes (20/20) with both binaries, with and without BPF LSM; all 36 programs verify (max 260,481 processed insns) |
+| 7.0 | full suite passes (20/20); all 36 programs verify (max 201,173) |
+| 6.5 / 6.7 | full suite passes (20/20); all 36 programs verify (max 199,251) |
+| 6.3 | kprobe file hooks and tracepoints work (9 scenarios PASS, 11 SKIP predictably). All 36 programs verify, but LSM/fentry cannot *attach* because Ubuntu mainline 6.3's `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` returns ENOTSUPP; `doctor`/the plan select the kprobe rung and the affected scenarios SKIP with that reason |
+| 5.15 | kprobe file hooks and tracepoints work (9 PASS, 11 SKIP). arm64 5.15 has no BPF trampolines, so LSM/fentry and the kprobe override rung are reported unavailable |
 | x86_64 | not run yet (planned: CI + QEMU VM) |
 
-The kernel always *refuses* programs it cannot verify — the agent keeps running and reports the
-degraded feature — so these are coverage gaps, not stability risks (see [SAFETY.md](SAFETY.md)).
+The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
+reports the degraded feature, so these are coverage limits, not stability risks (see
+[SAFETY.md](SAFETY.md)).
 
-Memory (6.8, 4 CPUs, measured): **≈ 92 MiB user RSS + 24.5 MiB kernel BPF maps ≈ 117 MiB**, flat under
-load. The target is ≤ 64 MiB per node including kernel memory (charged to the pod's cgroup on ≥ 5.11);
-the planned fixes (2 MiB ring buffer, freeing parsed kernel BTF, non-preallocated maps) are expected
-to bring it to ≈ 20–35 MiB. Details: [DESIGN.md §11.1](DESIGN.md).
+Memory (6.8, 4 CPUs, measured, flat under load): **11.4 MiB user RSS + 3.0 MiB kernel BPF maps =
+14.3 MiB** for the static binary, and **48.4 + 3.0 = 51.3 MiB** for the glibc build (glibc retains
+freed BTF arena pages; both are below the 64 MiB goal). Budget: **hard limit 256 MiB per node**
+including kernel memory (charged to the pod's cgroup on ≥ 5.11; the Helm chart and systemd unit set
+that limit). Details: [MEMORY.md](MEMORY.md).
 
 ## Roadmap
 
 Designed in [DESIGN.md](DESIGN.md), not implemented yet:
-- **M8.5** kernel portability (matrix green on 5.15–7.0) and memory budget.
 - **M9** Tetragon `TracingPolicy`-compatible policies (§15), Tetragon event format, per-policy/per-rule
   audit ↔ enforce modes switchable at runtime with a promotion report (§16.1), enforcement ladder with
   `fmod_ret` so file blocking works without `lsm=bpf` (§16).

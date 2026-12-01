@@ -154,6 +154,168 @@ pub fn max_stack_bytes(insns: &[u8]) -> Option<u32> {
     (max > 0).then_some(max)
 }
 
+/// The last `max` non-empty lines of a verifier log (or any load error text).
+///
+/// The verifier's failure detail is at the end of the log; the first line only
+/// names the syscall or the failing check. Keeping the tail makes the report
+/// actionable without embedding megabytes of successful-path log.
+#[must_use]
+pub fn verifier_log_tail(text: &str, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    if lines.len() > max {
+        lines.drain(..lines.len() - max);
+    }
+    lines
+}
+
+/// Program-section prefixes whose global function is a loadable entry point.
+const ENTRY_SECTION_PREFIXES: &[&str] = &[
+    "lsm/",
+    "lsm.s/",
+    "fentry/",
+    "fentry.s/",
+    "fexit/",
+    "fexit.s/",
+    "kprobe/",
+    "kretprobe/",
+    "uprobe/",
+    "uprobe.s/",
+    "uretprobe/",
+    "uprobe.multi/",
+    "uprobe.multi.s/",
+    "uretprobe.multi/",
+    "uretprobe.multi.s/",
+    "tracepoint/",
+    "tp/",
+    "raw_tp/",
+    "raw_tp.s/",
+    "raw_tracepoint/",
+    "raw_tracepoint.w/",
+    "xdp/",
+    "classifier/",
+    "cgroup/",
+    "perf_event/",
+    "socket/",
+    "sk_msg/",
+    // Section names without a target suffix (aya's defaults for kprobe/uprobe).
+    "uprobe",
+    "uretprobe",
+    "kprobe",
+    "kretprobe",
+];
+
+/// Global functions in the object that are **not** program entry points.
+///
+/// The kernel reads linkage from BTF, so the check parses `.BTF` FUNC records
+/// (aya-ebpf's `mem*` hooks are emitted as global FUNC entries; the build
+/// script marks them static). Entry-point names come from the ELF symbols in
+/// program sections. Kernels before 6.8 reject a global subprogram whose
+/// arguments are pointers, so this must stay empty.
+#[must_use]
+pub fn global_subprograms(elf: &[u8]) -> Vec<String> {
+    use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
+
+    let Ok(file) = object::File::parse(elf) else {
+        return Vec::new();
+    };
+    let mut entries = std::collections::BTreeSet::new();
+    for symbol in file.symbols() {
+        if symbol.kind() != SymbolKind::Text || !symbol.is_global() {
+            continue;
+        }
+        let section = symbol
+            .section_index()
+            .and_then(|index| file.section_by_index(index).ok())
+            .and_then(|section| section.name().ok())
+            .unwrap_or("");
+        if ENTRY_SECTION_PREFIXES
+            .iter()
+            .any(|prefix| section.starts_with(prefix))
+        {
+            if let Ok(name) = symbol.name() {
+                entries.insert(name.to_owned());
+            }
+        }
+    }
+    let Some(btf) = file.section_by_name(".BTF").and_then(|s| s.data().ok()) else {
+        return Vec::new();
+    };
+    let mut bad = Vec::new();
+    for name in btf_global_funcs(btf) {
+        if !entries.contains(&name) {
+            bad.push(format!("{name} (BTF linkage=global)"));
+        }
+    }
+    bad.sort();
+    bad
+}
+
+/// Names of `BTF_KIND_FUNC` records whose linkage is not `static`.
+fn btf_global_funcs(btf: &[u8]) -> Vec<String> {
+    if btf.len() < 24 || u16::from_le_bytes([btf[0], btf[1]]) != 0xeb9f {
+        return Vec::new();
+    }
+    let u32_at = |offset: usize| {
+        btf.get(offset..offset + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    let (Some(hdr_len), Some(type_off), Some(type_len), Some(str_off), Some(str_len)) = (
+        u32_at(4).map(|v| v as usize),
+        u32_at(8).map(|v| v as usize),
+        u32_at(12).map(|v| v as usize),
+        u32_at(16).map(|v| v as usize),
+        u32_at(20).map(|v| v as usize),
+    ) else {
+        return Vec::new();
+    };
+    let start = hdr_len.saturating_add(type_off);
+    let end = start.saturating_add(type_len);
+    let strings_start = hdr_len.saturating_add(str_off);
+    let strings_end = strings_start.saturating_add(str_len);
+    if end > btf.len() || strings_end > btf.len() {
+        return Vec::new();
+    }
+    let strings = &btf[strings_start..strings_end];
+    let mut names = Vec::new();
+    let mut offset = start;
+    while offset + 12 <= end {
+        let name_off = u32::from_le_bytes(btf[offset..offset + 4].try_into().unwrap()) as usize;
+        let info = u32::from_le_bytes(btf[offset + 4..offset + 8].try_into().unwrap());
+        let kind = (info >> 24) & 0x1f;
+        let vlen = (info & 0xffff) as usize;
+        let extra = match kind {
+            1 => 4,
+            2 | 7 | 8 | 9 | 10 | 11 | 12 | 16 | 18 => 0,
+            3 => 12,
+            4 | 5 => vlen * 12,
+            6 => vlen * 8,
+            13 => vlen * 8,
+            14 => 4,
+            15 => vlen * 12,
+            17 => 4,
+            19 => vlen * 12,
+            _ => return names,
+        };
+        if kind == 12 && info & 0xffff != 0 {
+            if let Some(rest) = strings.get(name_off..) {
+                if let Some(end) = rest.iter().position(|byte| *byte == 0) {
+                    if let Ok(name) = std::str::from_utf8(&rest[..end]) {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        offset += 12 + extra;
+    }
+    names
+}
+
 /// One program in the `doctor --load-all` report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramReport {
@@ -175,6 +337,9 @@ pub struct ProgramReport {
     pub jited_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xlated_bytes: Option<u32>,
+    /// Last lines of the verifier log when the load failed (DESIGN §19.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifier_log: Vec<String>,
 }
 
 impl ProgramReport {
@@ -196,6 +361,7 @@ impl ProgramReport {
             stack_bytes: None,
             jited_bytes: None,
             xlated_bytes: None,
+            verifier_log: Vec::new(),
         }
     }
 }
@@ -251,6 +417,14 @@ mod tests {
         assert_eq!(max_stack_bytes(&insns), Some(32));
         assert_eq!(max_stack_bytes(&[]), None);
         assert_eq!(max_stack_bytes(&[0u8; 4]), None);
+    }
+
+    #[test]
+    fn keeps_the_tail_of_a_verifier_log() {
+        let text = "line1\n\nline2\nline3\nline4\n";
+        assert_eq!(verifier_log_tail(text, 2), vec!["line3", "line4"]);
+        assert_eq!(verifier_log_tail("  \n only \n", 5), vec![" only"]);
+        assert!(verifier_log_tail("", 5).is_empty());
     }
 
     #[test]

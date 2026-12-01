@@ -17,8 +17,9 @@ use core::mem::size_of;
 // ---------------------------------------------------------------------------
 
 pub mod consts {
-    /// 16 MiB ring buffer for all events.
-    pub const EVENTS_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
+    /// Default ring-buffer capacity. The loader may override it with
+    /// `--ringbuf-size`; 2 MiB is the §24.1 default.
+    pub const EVENTS_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
 
     /// `SYSCALL_FILTER: Array<u8>[512]`, indexed by per-arch syscall nr.
     pub const SYSCALL_FILTER_LEN: u32 = 512;
@@ -34,7 +35,7 @@ pub mod consts {
     pub const SYSCALL_STR_SLOTS: usize = 3;
 
     /// `CONTAINER_PATH_RULES: Array<PathRule>[64]`.
-    pub const CONTAINER_PATH_RULES_MAX: u32 = 64;
+    pub const CONTAINER_PATH_RULES_MAX: u32 = 12;
 
     pub const COMM_LEN: usize = 16;
     pub const FILENAME_BYTES: usize = 256;
@@ -43,9 +44,8 @@ pub mod consts {
     /// verifier can bound a dynamic write at `pos + 63` without a second
     /// bounds proof on the reloaded offset.
     pub const SCRATCH_PATH_BYTES: usize = 512;
-    /// Hash slots in `PathScratch`: `2 * PREFIX_BYTES`, so a masked rule
-    /// length is always in bounds when the verifier has lost the range check.
-    pub const HASH_SLOTS: usize = 2 * PREFIX_BYTES;
+    /// Hash slots in `PathScratch`: one per prefix length (0..=PREFIX_BYTES).
+    pub const HASH_SLOTS: usize = PREFIX_BYTES + 1;
     pub const PREFIX_BYTES: usize = 128;
 
     pub const MAP_CONFIG: &str = "CONFIG";
@@ -718,6 +718,15 @@ pub struct PathScratch {
     pub hash2: [u64; consts::HASH_SLOTS],
     /// Padding so the verifier can prove `hash2[PREFIX_BYTES]` is in bounds.
     pub _pad: [u8; 16],
+    /// Key of the inode most recently resolved by `inode_key_scratch`.
+    pub key: InodeKey,
+    /// Event key: the dentry inode, or the parent directory for a negative
+    /// dentry. Kept separately because the parent lookup overwrites `key`.
+    pub event: InodeKey,
+    /// Never written: a kernel-memory source of zeroes. Zeroing an event buffer
+    /// with one `bpf_probe_read_kernel` call avoids a byte loop (and LLVM's
+    /// global `memset`, which kernels before 6.8 reject) at every call site.
+    pub zero: [u8; consts::SCRATCH_PATH_BYTES],
 }
 
 /// `WATCH_INODES` / `EXE_ALLOW` key.
@@ -879,7 +888,7 @@ const _: () = {
     assert!(size_of::<InodeKey>() == 16);
     assert!(size_of::<WatchRule>() == 12);
     assert!(size_of::<PathRule>() == 152);
-    assert!(size_of::<PathScratch>() == 4624);
+    assert!(size_of::<PathScratch>() == 2624 + consts::SCRATCH_PATH_BYTES);
     assert!(size_of::<TokenBucket>() == 32);
     assert!(size_of::<EventKind>() == 2);
     assert!(size_of::<Action>() == 1);

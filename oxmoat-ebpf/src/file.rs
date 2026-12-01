@@ -13,7 +13,7 @@ use aya_ebpf::programs::{FEntryContext, LsmContext, ProbeContext};
 use aya_ebpf::EbpfContext;
 use oxmoat_common::{
     consts, event_source, file_event_op, file_op, fmode, rule_action, setattr_op, stats, Action,
-    EventKind, FileEvent, InodeKey, KernelOffsets, WatchRule, CONTAINER_RULE_ID_BASE,
+    EventKind, FileEvent, KernelOffsets, WatchRule, CONTAINER_RULE_ID_BASE,
 };
 
 use crate::helpers;
@@ -37,9 +37,10 @@ fn file_open_impl(file: *const u8, source: u8, ctx: *mut c_void, can_block: bool
     } else {
         file_event_op::READ
     };
-    let mut blocked = handle_file(file, op, source, ctx, can_block).unwrap_or(false);
+    let deny = can_block && helpers::enforcement_active(config);
+    let mut blocked = handle_file(file, op, source, ctx, deny).unwrap_or(false);
     if let Some(dentry) = dentry_from_file(file, &config.offsets) {
-        blocked |= container_check(dentry, op, source, ctx, can_block);
+        blocked |= check_container(dentry, op, source, ctx, deny);
     }
     blocked
 }
@@ -55,23 +56,27 @@ fn inode_rename_impl(
     if helpers::is_agent() {
         return false;
     }
-    let mut blocked = handle_dentry(
+    let Some(config) = helpers::config_ref() else {
+        return false;
+    };
+    let deny = can_block && helpers::enforcement_active(config);
+    let mut blocked = handle_dentry_with(
         old_dentry,
         core::ptr::null(),
         file_event_op::RENAME,
         source,
         ctx,
-        can_block,
+        deny,
     )
     .unwrap_or(false);
     if !new_dentry.is_null() {
-        blocked |= handle_dentry(
+        blocked |= handle_dentry_with(
             new_dentry,
             core::ptr::null(),
             file_event_op::RENAME,
             source,
             ctx,
-            can_block,
+            deny,
         )
         .unwrap_or(false);
     }
@@ -79,13 +84,7 @@ fn inode_rename_impl(
 }
 
 #[inline(always)]
-fn path_chmod_impl(
-    path: *const u8,
-    source: u8,
-    ctx: *mut c_void,
-    use_path: bool,
-    can_block: bool,
-) -> bool {
+fn path_chmod_impl(path: *const u8, source: u8, ctx: *mut c_void, can_block: bool) -> bool {
     if helpers::is_agent() || path.is_null() {
         return false;
     }
@@ -93,97 +92,86 @@ fn path_chmod_impl(
         return false;
     };
     let offsets = &config.offsets;
+    let deny = can_block && helpers::enforcement_active(config);
     let Some(dentry) = dentry_from_path(path, offsets) else {
         return false;
     };
-    let mut blocked = container_check(dentry, file_event_op::CHMOD, source, ctx, can_block);
-    if let Some((key, rule)) = helpers::watch_dentry(dentry, offsets) {
-        // `bpf_d_path` is only available to LSM programs here; fentry/kprobe
-        // hooks let user space resolve the path from the watched-inode map.
-        let path = if use_path { Some(path) } else { None };
+    let mut blocked = check_container(dentry, file_event_op::CHMOD, source, ctx, deny);
+    if let Some(rule) = helpers::watch_dentry(dentry, offsets) {
+        // No `bpf_d_path`: the helper is rejected outside sleepable hooks on
+        // kernels before 6.8, and a sleepable LSM program may not read
+        // `PATH_SCRATCH`/`STATS`. User space resolves the path from the
+        // watched-inode map (DESIGN §5.4), as it already does for every other
+        // file hook.
+        let (dev, ino) = helpers::event_key();
         blocked |= emit_matched(
             file_event_op::CHMOD,
-            key,
+            dev,
+            ino,
             rule,
-            path,
             None,
             source,
             ctx,
-            can_block,
+            deny,
         );
     }
     blocked
 }
 
 #[inline(always)]
-fn handle_file(
-    file: *const u8,
-    op: u32,
-    source: u8,
-    ctx: *mut c_void,
-    can_block: bool,
-) -> Option<bool> {
-    if helpers::is_agent() {
-        return None;
-    }
+fn handle_file(file: *const u8, op: u32, source: u8, ctx: *mut c_void, deny: bool) -> Option<bool> {
     let config = helpers::config_ref()?;
     let offsets = &config.offsets;
-    if let Some(key) = helpers::file_inode_key(file, offsets) {
-        if let Some(rule) = helpers::watch_rule(&key) {
-            return Some(emit_matched(
-                op, key, rule, None, None, source, ctx, can_block,
-            ));
+    if helpers::file_inode_key(file, offsets) {
+        helpers::save_event_key();
+        if let Some(rule) = helpers::watch_rule_current() {
+            let (dev, ino) = helpers::event_key();
+            return Some(emit_matched(op, dev, ino, rule, None, source, ctx, deny));
         }
     }
     // Not the file itself: try the containing directory.
     let dentry = dentry_from_file(file, offsets)?;
-    let (key, rule) = helpers::watch_dentry(dentry, offsets)?;
-    Some(emit_matched(
-        op, key, rule, None, None, source, ctx, can_block,
-    ))
+    let rule = helpers::watch_dentry(dentry, offsets)?;
+    let (dev, ino) = helpers::event_key();
+    Some(emit_matched(op, dev, ino, rule, None, source, ctx, deny))
 }
 
 #[inline(always)]
-fn handle_dentry(
+fn handle_dentry_with(
     dentry: *const u8,
     dir: *const u8,
     op: u32,
     source: u8,
     ctx: *mut c_void,
-    can_block: bool,
+    deny: bool,
 ) -> Option<bool> {
     // No `dentry.is_null() && dir.is_null()` here: LLVM lowers a null test on
     // two pointers to `ptr | ptr`, which the verifier rejects. The fallback
     // below checks `dir` only when `dentry` produced no match.
-    if helpers::is_agent() {
-        return None;
-    }
     let config = helpers::config_ref()?;
     let offsets = &config.offsets;
     let mut blocked = if dentry.is_null() {
         false
     } else {
-        container_check(dentry, op, source, ctx, can_block)
+        check_container(dentry, op, source, ctx, deny)
     };
     let matched = if dentry.is_null() {
         None
     } else {
         helpers::watch_dentry(dentry, offsets)
     };
-    let (key, rule) = match matched {
-        Some(value) => value,
+    let rule = match matched {
+        Some(rule) => rule,
         None => {
             // Negative dentry or no rule on the object: use the directory.
-            if dir.is_null() {
+            if dir.is_null() || !helpers::set_inode_key(dir, offsets) {
                 return Some(blocked);
             }
-            let Some(key) = helpers::inode_key(dir, offsets) else {
+            helpers::save_event_key();
+            let Some(rule) = helpers::watch_rule_current() else {
                 return Some(blocked);
             };
-            let Some(rule) = helpers::watch_rule(&key) else {
-                return Some(blocked);
-            };
-            (key, rule)
+            rule
         }
     };
     // `create`, `unlink` and `rename` carry the dentry name. The event's
@@ -198,30 +186,46 @@ fn handle_dentry(
     } else {
         None
     };
-    let key = if name.is_some() {
-        helpers::parent_inode_key(dentry, offsets).unwrap_or(key)
-    } else {
-        key
-    };
-    blocked |= emit_matched(op, key, rule, None, name, source, ctx, can_block);
+    if name.is_some() && helpers::parent_inode_key(dentry, offsets) {
+        helpers::save_event_key();
+    }
+    let (dev, ino) = helpers::event_key();
+    blocked |= emit_matched(op, dev, ino, rule, name, source, ctx, deny);
     Some(blocked)
 }
 
-/// `path` is the hook's own `struct path *` (verifier-typed). Other hooks pass
-/// `None`: `file->f_path` sits at a BTF-resolved runtime offset, which the
-/// verifier cannot match to `struct path`; user space fills the path from the
-/// watched-inode map instead. `name_dentry` is set for `inode_create` so the
-/// new file name travels with the event.
+/// Wrapper for hook entries: applies the agent filter and the enforcement
+/// decision once, then runs the shared body.
 #[inline(always)]
-fn emit_matched(
+fn handle_dentry(
+    dentry: *const u8,
+    dir: *const u8,
     op: u32,
-    key: InodeKey,
-    rule: WatchRule,
-    path: Option<*const u8>,
-    name_dentry: Option<*const u8>,
     source: u8,
     ctx: *mut c_void,
     can_block: bool,
+) -> Option<bool> {
+    if helpers::is_agent() {
+        return None;
+    }
+    let config = helpers::config_ref()?;
+    let deny = can_block && helpers::enforcement_active(config);
+    handle_dentry_with(dentry, dir, op, source, ctx, deny)
+}
+
+/// `name_dentry` is set for `inode_create`/`unlink`/`rename` so the new file
+/// name travels with the event; user space fills the rest of the path from the
+/// watched-inode map (DESIGN §5.4).
+#[inline(always)]
+fn emit_matched(
+    op: u32,
+    dev: u64,
+    ino: u64,
+    rule: WatchRule,
+    name_dentry: Option<*const u8>,
+    source: u8,
+    ctx: *mut c_void,
+    deny: bool,
 ) -> bool {
     if rule.flags & op_mask(op) == 0 {
         return false;
@@ -229,13 +233,9 @@ fn emit_matched(
     if helpers::exe_allowed(rule.rule_id) {
         return false;
     }
-    let Some(config) = helpers::config_ref() else {
-        return false;
-    };
-    // Only LSM hooks can veto; fentry/kprobe observe-only variants pass
-    // `can_block = false` so a forced lower rung never denies silently.
-    let blocked =
-        can_block && rule.action != rule_action::OBSERVE && helpers::enforcement_active(config);
+    // `deny` already includes the mode/break-glass/pid-rail decision; only LSM
+    // hooks pass a true-capable value.
+    let blocked = deny && rule.action != rule_action::OBSERVE;
     // `FileEvent` is 352 bytes; build it inside the ring-buffer reservation so
     // it never lands on the 512-byte BPF stack.
     let Some(mut entry) = helpers::reserve::<FileEvent>() else {
@@ -245,24 +245,21 @@ fn emit_matched(
     // SAFETY: every field is written before the entry is submitted.
     let event = unsafe { entry.assume_init_mut() };
     helpers::write_header(&mut event.hdr, EventKind::File, source);
-    if blocked {
-        event.hdr.action = Action::Blocked as u8;
-    }
+    // Branchless: a second `if blocked` arm in every emit path multiplies the
+    // verifier states of the large LSM hooks (DESIGN §19.1).
+    event.hdr.action = Action::Observed as u8 + blocked as u8;
     event.op = op;
     event.rule_id = rule.rule_id;
-    event.dev = key.dev;
-    event.ino = key.ino;
-    event.path.fill(0);
-    if let Some(path) = path {
-        fill_path(path, event);
-    }
+    event.dev = dev;
+    event.ino = ino;
+    helpers::zero_bytes(&mut event.path);
     if let Some(dentry) = name_dentry {
-        let _ = helpers::dentry_name(dentry, &config.offsets, &mut event.path);
+        if let Some(config) = helpers::config_ref() {
+            let _ = helpers::dentry_name(dentry, &config.offsets, &mut event.path);
+        }
     }
     helpers::bump(stats::FILE_MATCH);
-    if blocked {
-        helpers::bump(stats::BLOCKED);
-    }
+    helpers::bump_if(stats::BLOCKED, blocked);
     helpers::commit_with_context(entry, ctx);
     blocked
 }
@@ -306,13 +303,19 @@ fn container_rule(
         if let Some(rule) = crate::CONTAINER_PATH_RULES.get_ptr(index) {
             // SAFETY: the array map value is owned by the kernel and valid.
             let rule = unsafe { &*rule };
-            let len = rule.len as usize;
-            // Masked for the verifier; `len <= PREFIX_BYTES` keeps it the real
-            // index at runtime and HASH_SLOTS covers the masked maximum.
-            let slot = len & (consts::HASH_SLOTS - 1);
-            if len > 0
-                && len <= path_len
+            let stored = rule.len as usize;
+            // Mask first: the verifier sees a constant range for every index
+            // derived from map data. Kernels before 6.8 otherwise lose it at
+            // `path.get(len)` and reject with off=65535. A prefix may be
+            // exactly PREFIX_BYTES long, so the mask is 0xff and `slot` is
+            // clamped (0..=PREFIX_BYTES) instead of wrapped.
+            let len = stored & 0xff;
+            let slot = len.min(consts::PREFIX_BYTES);
+            if stored > 0
+                && stored == len
+                && len > 0
                 && len <= consts::PREFIX_BYTES
+                && len <= path_len
                 && rule.ops_mask & mask != 0
                 && (path_len == len || path.get(len) == Some(&b'/'))
                 && hash1[slot] == rule.hash1
@@ -326,24 +329,22 @@ fn container_rule(
     None
 }
 
-/// Emit a `file` event for an in-container path rule. `path` is the path
-/// built by [`helpers::dentry_path`] (already rooted at the task root).
+/// Emit a `file` event for an in-container path rule. The path lives in
+/// `PATH_SCRATCH.bytes` (already rooted at the task root, zero-filled past its
+/// length) and is copied into the ring-buffer reservation with one helper call:
+/// a byte loop here would be inlined once per hook variant and become the
+/// dominant verifier cost.
 #[inline(always)]
 fn emit_container(
     op: u32,
     index: u32,
     action: u8,
-    path: &[u8],
-    path_len: usize,
     source: u8,
     ctx: *mut c_void,
-    can_block: bool,
-    config: &oxmoat_common::Config,
+    deny: bool,
 ) -> bool {
     // Container path blocking is LSM-only (DESIGN §5.5).
-    let blocked = can_block
-        && u32::from(action) != rule_action::OBSERVE
-        && helpers::enforcement_active(config);
+    let blocked = deny && u32::from(action) != rule_action::OBSERVE;
     let Some(mut entry) = helpers::reserve::<FileEvent>() else {
         helpers::dropped();
         return false;
@@ -351,45 +352,55 @@ fn emit_container(
     // SAFETY: every field is written before the entry is submitted.
     let event = unsafe { entry.assume_init_mut() };
     helpers::write_header(&mut event.hdr, EventKind::File, source);
-    if blocked {
-        event.hdr.action = Action::Blocked as u8;
-    }
+    event.hdr.action = Action::Observed as u8 + blocked as u8;
     event.op = op;
     event.rule_id = CONTAINER_RULE_ID_BASE | index;
     event.dev = 0;
     event.ino = 0;
-    event.path.fill(0);
-    for (dst, src) in event.path.iter_mut().zip(path.iter().take(path_len)) {
-        *dst = *src;
+    let copied = match crate::PATH_SCRATCH.get_ptr(0) {
+        Some(scratch) => {
+            // SAFETY: per-CPU map value owned by this CPU. The whole 256-byte
+            // window is valid; `dentry_path` zero-filled the bytes past the
+            // path, so the record stays NUL-terminated.
+            let bytes = unsafe { &(*scratch).bytes };
+            unsafe { aya_ebpf::helpers::bpf_probe_read_kernel_buf(bytes.as_ptr(), &mut event.path) }
+                .is_ok()
+        }
+        None => false,
+    };
+    if !copied {
+        helpers::zero_bytes(&mut event.path);
     }
     helpers::bump(stats::FILE_MATCH);
-    if blocked {
-        helpers::bump(stats::BLOCKED);
-    }
+    helpers::bump_if(stats::BLOCKED, blocked);
     helpers::commit_with_context(entry, ctx);
     blocked
 }
 
 /// Evaluate the in-container path rules for `dentry` (DESIGN §5.5).
+///
+/// This is a BPF-to-BPF subprogram with **scalar arguments only** (the dentry
+/// address and the operation) and a packed scalar result:
+/// `(index + 1) << 32 | action << 8`, or 0 for no match. Keeping the path
+/// walk and the rule loop in one static subprogram means the verifier checks
+/// them once instead of once per inline call site, and kernels before 6.8 —
+/// which reject global subprogs with pointer arguments — load it unchanged.
+/// The caller emits the event, because ring-buffer submission needs the
+/// program context.
 #[inline(never)]
-fn container_check(
-    dentry: *const u8,
-    op: u32,
-    source: u8,
-    ctx: *mut c_void,
-    can_block: bool,
-) -> bool {
+fn container_check(dentry: u64, op: u32) -> u64 {
+    let dentry = dentry as *const u8;
     if dentry.is_null() || helpers::is_agent() {
-        return false;
+        return 0;
     }
     let Some(config) = helpers::config_ref() else {
-        return false;
+        return 0;
     };
     if !helpers::in_container(config) {
-        return false;
+        return 0;
     }
     let Some(scratch) = crate::PATH_SCRATCH.get_ptr_mut(0) else {
-        return false;
+        return 0;
     };
     // SAFETY: per-CPU array entry owned by the current CPU; no other program
     // runs on this CPU concurrently.
@@ -397,19 +408,29 @@ fn container_check(
         bytes,
         hash1,
         hash2,
-        _pad: _,
+        ..
     } = unsafe { &mut *scratch };
-    let len = helpers::dentry_path(dentry, &config.offsets, bytes);
+    let len = helpers::dentry_path_scratch(dentry as u64) as usize;
     if len == 0 {
-        return false;
+        return 0;
     }
     helpers::fill_prefix_hashes(bytes, hash1, hash2);
     let Some((index, action)) = container_rule(op, bytes, len, hash1, hash2) else {
-        return false;
+        return 0;
     };
-    emit_container(
-        op, index, action, bytes, len, source, ctx, can_block, config,
-    )
+    ((u64::from(index) + 1) << 32) | (u64::from(action) << 8)
+}
+
+/// Run the container rule check and emit an event when it matched.
+#[inline(always)]
+fn check_container(dentry: *const u8, op: u32, source: u8, ctx: *mut c_void, deny: bool) -> bool {
+    let hit = container_check(dentry as u64, op);
+    if hit == 0 {
+        return false;
+    }
+    let index = ((hit >> 32) as u32) - 1;
+    let action = ((hit >> 8) & 0xff) as u8;
+    emit_container(op, index, action, source, ctx, deny)
 }
 
 #[inline(always)]
@@ -434,21 +455,6 @@ fn dentry_from_file(file: *const u8, offsets: &KernelOffsets) -> Option<*const u
     }
     let path = file.wrapping_add(offsets.file_f_path as usize);
     helpers::read_ptr(path, offsets.path_dentry)
-}
-
-/// Best-effort path string from a `struct path *` via `bpf_d_path`.
-#[inline(always)]
-fn fill_path(path: *const u8, event: &mut FileEvent) {
-    let result = unsafe {
-        aya_ebpf::helpers::bpf_d_path(
-            path.cast(),
-            event.path.as_mut_ptr().cast(),
-            consts::PATH_BYTES as u32,
-        )
-    };
-    if result <= 0 {
-        event.path.fill(0);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -506,7 +512,6 @@ pub fn path_chmod_lsm(ctx: LsmContext) -> i32 {
         event_source::LSM,
         ctx.as_ptr(),
         true,
-        true,
     ))
 }
 
@@ -549,7 +554,6 @@ pub fn path_chmod_fentry(ctx: FEntryContext) -> i32 {
         ctx.arg::<*const u8>(0),
         event_source::FENTRY,
         ctx.as_ptr(),
-        false,
         false,
     );
     0
@@ -594,7 +598,6 @@ pub fn path_chmod_kprobe(ctx: ProbeContext) -> i32 {
         probe_arg(&ctx, 0),
         event_source::KPROBE,
         ctx.as_ptr(),
-        false,
         false,
     );
     0
@@ -713,8 +716,9 @@ fn inode_setattr_impl(
     let Some(op) = setattr_op(ia_valid, config.dedupe_chmod != 0) else {
         return (ia_valid, 0, false);
     };
+    let deny = can_block && helpers::enforcement_active(config);
     let blocked =
-        handle_dentry(dentry, core::ptr::null(), op, source, ctx, can_block).unwrap_or(false);
+        handle_dentry_with(dentry, core::ptr::null(), op, source, ctx, deny).unwrap_or(false);
     (ia_valid, op, blocked)
 }
 
@@ -722,16 +726,13 @@ fn inode_setattr_impl(
 #[inline(always)]
 pub fn inode_setattr_lsm(ctx: LsmContext) -> i32 {
     helpers::bump(stats::FILE_HOOK);
-    let (valid, op, blocked) = inode_setattr_impl(
+    let (_, _, blocked) = inode_setattr_impl(
         lsm_arg(&ctx, 0),
         lsm_arg(&ctx, 1),
         event_source::LSM,
         ctx.as_ptr(),
         true,
     );
-    if helpers::debug_enabled() {
-        aya_log_ebpf::debug!(&ctx, "setattr base=0 valid={} op={}", valid, op);
-    }
     helpers::verdict(blocked)
 }
 
@@ -741,16 +742,13 @@ pub fn inode_setattr_lsm(ctx: LsmContext) -> i32 {
 #[inline(always)]
 pub fn inode_setattr_lsm_idmap(ctx: LsmContext) -> i32 {
     helpers::bump(stats::FILE_HOOK);
-    let (valid, op, blocked) = inode_setattr_impl(
+    let (_, _, blocked) = inode_setattr_impl(
         lsm_arg(&ctx, 1),
         lsm_arg(&ctx, 2),
         event_source::LSM,
         ctx.as_ptr(),
         true,
     );
-    if helpers::debug_enabled() {
-        aya_log_ebpf::debug!(&ctx, "setattr base=1 valid={} op={}", valid, op);
-    }
     helpers::verdict(blocked)
 }
 
@@ -758,16 +756,13 @@ pub fn inode_setattr_lsm_idmap(ctx: LsmContext) -> i32 {
 #[inline(always)]
 pub fn inode_setattr_fentry(ctx: FEntryContext) -> i32 {
     helpers::bump(stats::FILE_HOOK);
-    let (valid, op, _) = inode_setattr_impl(
+    let _ = inode_setattr_impl(
         ctx.arg::<*const u8>(0),
         ctx.arg::<*const u8>(1),
         event_source::FENTRY,
         ctx.as_ptr(),
         false,
     );
-    if helpers::debug_enabled() {
-        aya_log_ebpf::debug!(&ctx, "setattr base=0 valid={} op={}", valid, op);
-    }
     0
 }
 
@@ -776,16 +771,13 @@ pub fn inode_setattr_fentry(ctx: FEntryContext) -> i32 {
 #[inline(always)]
 pub fn inode_setattr_fentry_idmap(ctx: FEntryContext) -> i32 {
     helpers::bump(stats::FILE_HOOK);
-    let (valid, op, _) = inode_setattr_impl(
+    let _ = inode_setattr_impl(
         ctx.arg::<*const u8>(1),
         ctx.arg::<*const u8>(2),
         event_source::FENTRY,
         ctx.as_ptr(),
         false,
     );
-    if helpers::debug_enabled() {
-        aya_log_ebpf::debug!(&ctx, "setattr base=1 valid={} op={}", valid, op);
-    }
     0
 }
 
@@ -793,16 +785,13 @@ pub fn inode_setattr_fentry_idmap(ctx: FEntryContext) -> i32 {
 #[inline(always)]
 pub fn inode_setattr_kprobe(ctx: ProbeContext) -> i32 {
     helpers::bump(stats::FILE_HOOK);
-    let (valid, op, _) = inode_setattr_impl(
+    let _ = inode_setattr_impl(
         probe_arg(&ctx, 0),
         probe_arg(&ctx, 1),
         event_source::KPROBE,
         ctx.as_ptr(),
         false,
     );
-    if helpers::debug_enabled() {
-        aya_log_ebpf::debug!(&ctx, "setattr base=0 valid={} op={}", valid, op);
-    }
     0
 }
 
@@ -811,15 +800,12 @@ pub fn inode_setattr_kprobe(ctx: ProbeContext) -> i32 {
 #[inline(always)]
 pub fn inode_setattr_kprobe_idmap(ctx: ProbeContext) -> i32 {
     helpers::bump(stats::FILE_HOOK);
-    let (valid, op, _) = inode_setattr_impl(
+    let _ = inode_setattr_impl(
         probe_arg(&ctx, 1),
         probe_arg(&ctx, 2),
         event_source::KPROBE,
         ctx.as_ptr(),
         false,
     );
-    if helpers::debug_enabled() {
-        aya_log_ebpf::debug!(&ctx, "setattr base=1 valid={} op={}", valid, op);
-    }
     0
 }

@@ -18,6 +18,7 @@ const SERVICE: &str = include_str!("../../deploy/k8s/service.yaml");
 const DAEMON_SET: &str = include_str!("../../deploy/k8s/daemonset.yaml");
 const GOLDEN: &str = include_str!("../../deploy/helm/oxmoat/tests/golden/default.yaml");
 const CONTAINERFILE: &str = include_str!("../../deploy/Containerfile");
+const SYSTEMD_UNIT: &str = include_str!("../../deploy/systemd/oxmoat.service");
 
 const NAMESPACE_NAME: &str = "oxmoat";
 const POLICY_CONFIGMAP: &str = "oxmoat-policies";
@@ -338,4 +339,12 @@ fn containerfile_is_shell_less_and_copies_binary_and_policy() {
     assert!(CONTAINERFILE.contains("COPY ${POLICY} /etc/oxmoat/policy.yaml"));
     assert!(CONTAINERFILE.contains("ENTRYPOINT [\"/oxmoat\"]"));
     assert!(!CONTAINERFILE.contains(":latest"));
+}
+
+#[test]
+fn systemd_unit_has_the_memory_budget_and_hardening() {
+    assert!(SYSTEMD_UNIT.contains("MemoryMax=256M"));
+    assert!(SYSTEMD_UNIT.contains("ProtectSystem=strict"));
+    assert!(SYSTEMD_UNIT.contains("NoNewPrivileges=yes"));
+    assert!(!SYSTEMD_UNIT.contains("MemoryMax=64M"));
 }

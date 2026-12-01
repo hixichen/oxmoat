@@ -142,6 +142,7 @@ pub fn run(
     cli_require_enforcement: bool,
     listen: &str,
     stats_interval: Duration,
+    ringbuf_bytes: u32,
 ) -> Result<()> {
     let capabilities = crate::probe::capabilities();
     for line in capabilities.lines() {
@@ -182,9 +183,14 @@ pub fn run(
         "attach plan"
     );
 
-    let mut ebpf = load_ebpf(&plan)?;
+    validate_ringbuf(ringbuf_bytes)?;
+    let mut ebpf = load_ebpf(&plan, ringbuf_bytes)?;
+    // The parsed kernel BTF (6.8 MB on the test host) was dropped by
+    // `load_ebpf`, but glibc keeps freed arena pages. Return them (DESIGN §24.1).
+    trim_allocator();
 
     let mut config = build_config(&compiled, ebpf_debug, &plan);
+    trim_allocator();
     // Keep the map handles alive until the programs are loaded: map
     // relocations store the map file descriptors in the program instructions,
     // so closing a map before `program.load()` makes the verifier see a bad fd.
@@ -352,7 +358,12 @@ pub fn run(
 
     let listen_addr = parse_listen(listen)?;
     let result_telemetry = Arc::clone(&telemetry);
-    let runtime = tokio::runtime::Runtime::new().context("creating the tokio runtime")?;
+    // The reader, fswatch, HTTP server and sinks are I/O-bound; a
+    // current-thread runtime saves the multi-thread pool's stacks (DESIGN §24.1).
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("creating the tokio runtime")?;
     let result = runtime.block_on(async move {
         let _ebpf = ebpf;
         let mut config_map = config_map;
@@ -445,6 +456,33 @@ pub fn run(
     }
     result
 }
+
+fn page_size() -> u32 {
+    // SAFETY: `sysconf` has no preconditions; a failure returns -1.
+    let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u32::try_from(value).unwrap_or(4096).max(4096)
+}
+
+fn validate_ringbuf(bytes: u32) -> Result<()> {
+    oxmoat_core::limits::validate_ringbuf_size(bytes, page_size())
+        .map_err(|err| anyhow!("invalid --ringbuf-size {bytes}: {err}"))
+}
+
+/// Return freed heap pages to the OS (glibc; musl unmaps large blocks itself).
+#[cfg(target_env = "gnu")]
+fn trim_allocator() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> libc::c_int;
+    }
+    // SAFETY: `malloc_trim` only releases free pages; no allocator state is
+    // read by the caller.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_allocator() {}
 
 fn parse_listen(spec: &str) -> Result<Option<SocketAddr>> {
     if spec.trim() == "off" {
@@ -562,8 +600,14 @@ fn build_facts(
 }
 
 #[tracing::instrument(skip_all)]
-fn load_ebpf(plan: &AttachPlan) -> Result<Ebpf> {
+fn load_ebpf(plan: &AttachPlan, ringbuf_bytes: u32) -> Result<Ebpf> {
     let mut loader = EbpfLoader::new();
+    let limits = oxmoat_core::limits::Limits::default();
+    loader
+        .map_max_entries(consts::MAP_WATCH_INODES, limits.watched_inodes)
+        .map_max_entries(consts::MAP_CGROUP_SCOPE, limits.cgroups)
+        .map_max_entries(consts::MAP_RATE, limits.rate_buckets)
+        .map_max_entries(consts::MAP_EVENTS, ringbuf_bytes);
     if plan.transport == Transport::PerfEventArray {
         let cpus = online_cpus().map_err(|(_, err)| err)?;
         let entries = cpus.iter().copied().max().unwrap_or(0) + 1;

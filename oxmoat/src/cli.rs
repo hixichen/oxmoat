@@ -77,6 +77,9 @@ struct RunArgs {
     /// Period of the `stats` INFO log line, in seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     stats_interval: u64,
+    /// Event ring-buffer size in bytes (power of two, at least one page).
+    #[arg(long, value_name = "BYTES", default_value_t = oxmoat_core::limits::DEFAULT_RINGBUF_BYTES)]
+    ringbuf_size: u32,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -168,6 +171,7 @@ fn run_agent(args: RunArgs) -> Result<()> {
             args.require_enforcement,
             &args.listen,
             std::time::Duration::from_secs(args.stats_interval),
+            args.ringbuf_size,
         )
     }
     #[cfg(not(target_os = "linux"))]
@@ -180,6 +184,7 @@ fn run_agent(args: RunArgs) -> Result<()> {
             args.require_enforcement,
             &args.listen,
             args.stats_interval,
+            args.ringbuf_size,
         );
         anyhow::bail!(
             "`oxmoat run` requires Linux; this build targets {}",

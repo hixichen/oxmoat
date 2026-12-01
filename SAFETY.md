@@ -5,6 +5,11 @@ processes. This document explains **why it cannot crash the kernel**, what *can*
 on a production node, how each risk is contained, and how the claims are checked. Statements
 marked **(evidence)** are backed by a test or command you can run; see `testbed/README.md`.
 
+> **Scope of the guarantee.** The verifier guarantees that *Oxmoat's programs* are memory-safe and
+> terminate. It does not protect against bugs in the kernel's own BPF/kprobe machinery. One such
+> bug is known and gated: `bpf_override_return` firing on arm64 5.15 livelocks the kernel (§4).
+> This is why every attach method is matrix-tested per kernel before it is enabled there.
+
 ## 1. Why an eBPF agent cannot crash the kernel
 
 Oxmoat ships **no kernel module**. Everything that runs in kernel context is eBPF bytecode, and
@@ -55,14 +60,14 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | `Sigkill` kills after the fact | Documented: kill-only rungs terminate the task but the current operation may complete; use `Override` for prevention. |
 | Kernel feature missing / different kernel | Every attach goes through the probe + plan (DESIGN §14/§16). Missing features degrade with a WARN; they never crash the agent, and never cause a program to load that the kernel does not support. |
 | Performance impact on hot paths | O(1) early return on `sys_enter`; per-syscall rate limiting; file matching keyed by inode, not string compare; drops are counted (`oxmoat_events_dropped_total`). |
-| kprobes on internal functions change between kernels | kprobes are a fallback rung only, and only on symbols verified present in `kallsyms`; overrides only on functions the kernel lists in `error_injection/list`. |
+| kprobes on internal functions change between kernels | kprobes are a fallback rung only, and only on symbols verified present in `kallsyms`; overrides only on functions the kernel lists in `error_injection/list`, and only on kernels where the override rung passed the matrix (it livelocks arm64 5.15 — §4). |
 | Agent compromise (it runs privileged) | Static `scratch` image with no shell; systemd unit with `ProtectSystem=strict`, `NoNewPrivileges`, minimal capability set; K8s mounts host paths read-only except `/sys/fs/bpf`; no network listener except the local health/metrics endpoint (GET-only, size- and time-limited). |
 
 ## 3. How the claims are verified
 
 | Claim | Check |
 |---|---|
-| every program passes the verifier on supported kernels | `oxmoat doctor --load-all` on each kernel via `testbed/matrix/run.sh` (5.15, 6.3, 6.5, 6.7, 7.0) and on the 6.8 dev VM — **currently fails off 6.8, see §4** |
+| every program passes the verifier on supported kernels | `oxmoat doctor --load-all` on each kernel via `testbed/matrix/run.sh` (5.15, 6.3, 6.5, 6.7, 7.0) and on the 6.8 dev VM: 0 failed everywhere; only probe-predicted skips on 5.15 (no arm64 trampolines) |
 | programs vanish when the agent stops or is killed | vm-test leak checks after every scenario (`kill`, `systemd`, `container-image`) |
 | audit mode never blocks | vm-test `enforce-audit` (same rules, operations succeed, `would_block: true`) |
 | enforcement is precise (no collateral blocks) | vm-test `enforce*`: normal file I/O, ssh login and package tools keep working while enforcing |
@@ -76,10 +81,15 @@ Verifier report on the 6.8 baseline (`sudo oxmoat doctor --load-all --json`,
 | Metric | Value | Limit |
 |---|---|---|
 | program variants loaded | 36 (0 skipped, 0 failed) | — |
-| max verifier-processed instructions | 870,776 (`inode_rename_lsm`) | 1,000,000 |
-| max stack use (object instruction scan; all helpers inlined) | 152 B (`sys_enter_raw`, `sys_enter_tp`) | 512 B |
-| max jited size | 23,128 B | — |
-| max translated (xlated) size | 33,168 B | — |
+| max verifier-processed instructions | 260,481 (`inode_setattr_lsm_idmap`, 26 %) | 1,000,000 (target ≤ 500,000) |
+| max stack use (object instruction scan) | 200 B | 512 B |
+| max jited size | 15,480 B | — |
+| max translated (xlated) size | 20,152 B | — |
+
+Matrix (`testbed/matrix/run.sh`, static binary): 5.15 17 loaded / 19 skipped / 0 failed (9 PASS,
+11 SKIP, 0 FAIL); 6.3 17/19/0 with max 120,686 (9/11/0); 6.5 and 6.7 36/0/0 with max 199,251
+(20/0/0); 7.0 36/0/0 with max 201,173 (20/0/0); 6.8 36/0/0 with max 236,577 (20/0/0 with both
+binaries). Kernels before 5.16 do not expose `verified_insns`, so 5.15 reports no count.
 
 The instruction count comes from `bpf_prog_info.verified_insns` (kernel ≥5.16);
 `oxmoat-core::verifier` also parses the verifier log's `processed N insns
@@ -89,13 +99,36 @@ expose it; the kernel's 512 B limit remains the hard bound.
 
 ## 4. Known limits (honest list)
 
-- **Kernel matrix result (first run): file monitoring only loads on 6.8.** On 6.3/6.5/6.7 all 21
-  file-hook variants are rejected (`reg type unsupported for arg#0`: non-inlined handler emitted as
-  a global BTF function), on 5.15 the file hooks and `sys_enter` fail, and on 7.0
-  `inode_rename_lsm` exceeds the 1M-instruction verifier limit (it uses 87 % of it on 6.8). In every
-  case the kernel **refused to load** the program — the safety property held (no instability, the
-  agent kept running and reported the degraded feature) — but coverage is missing. Fixing this is
-  milestone M8.5 (DESIGN §19.1); the verifier budget target is ≤ 50 % of 1M on every matrix kernel.
+- **Kernel matrix (M8.5):** every program loads on 5.15, 6.3, 6.5, 6.7, 7.0 and 6.8. On 5.15 the
+  probe predicts 19 skips (all LSM and fentry variants) because arm64 kernels before 6.0 have no BPF
+  trampolines; there is no file blocking on that kernel, as documented in DESIGN §23. Kernels before
+  5.16 do not expose `verified_insns`, so the processed count is unavailable (the loads still
+  succeed). The previous failures were all *refusals to load*, never runtime instability.
+- Container path rules are capped at **12 prefixes** (DESIGN §19.1) to stay inside the verifier
+  budget on 6.3; policies with more are rejected at validation time.
+- **Known kernel hazard: `bpf_override_return` on arm64 5.15.** On the 5.15.0 arm64 mainline kernel,
+  the kprobe + `bpf_override_return` syscall rung **livelocks the guest** (all vCPUs at 100 %, SSH
+  dead, no lockup report) the first time the override fires (a denied `ptrace`). Bisected by the
+  coordinator: attaching the program is harmless (20 s idle with it attached, no effect); the hang
+  needs the override to fire; it reproduces with preallocated maps too, so it is not caused by
+  `BPF_F_NO_PREALLOC`. The programs passed the verifier, so this is a kernel bug in that
+  arm64 error-injection path, but **Oxmoat is what triggers it**, which is why the rung is gated
+  rather than tried: the probe reports `override_return` unavailable on arm64 kernels without BPF
+  trampolines (< 6.0, and Ubuntu mainline 6.3), the plan degrades with a WARN, and the scenario
+  SKIPs. Verified working: arm64 6.5, 6.7, 6.8, 7.0. **Not yet tested: arm64 6.0–6.2/6.4 and x86_64
+  5.15** — the gate allows the rung there, so those kernels must pass the override scenario in the
+  matrix before `enforce` with kprobe override is used on them. This rung is only reached in
+  `enforce` mode when BPF LSM is unavailable; the default `audit` mode never calls
+  `bpf_override_return`.
+- Ubuntu mainline 6.3 cannot attach LSM/fentry programs: `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS`
+  returns ENOTSUPP from `bpf_tracing_prog_attach`, so the probe treats its trampolines as
+  unavailable and those scenarios SKIP with that reason.
+- On 5.15 the kernel prints a one-time `WARNING: ... trace type BPF program uses run-time
+  allocation` stack trace at load, because tracing programs reference `BPF_F_NO_PREALLOC` hash maps.
+  Oxmoat's programs only *look up* those maps (no in-kernel allocation), so this is noise, not a
+  hazard — but it alarms operators; TODO: preallocate those maps on kernels < 6.1.
+- `path_chmod` events carry `(dev, ino)`; user space resolves the path from the watched-inode map
+  instead of the kernel calling `bpf_d_path` (not legal outside sleepable hooks on 6.3–6.7).
 - Verified end-to-end (full vm-test suite): 6.8 aarch64 (Ubuntu 24.04), with and without BPF LSM.
   x86_64 has not run yet (DESIGN §23).
 - Kernels older than 5.8 (no ring buffer) cannot load the object yet (DESIGN §14.3).

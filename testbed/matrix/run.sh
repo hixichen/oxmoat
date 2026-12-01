@@ -36,7 +36,7 @@ file "$bin" | grep -q "statically linked" || { echo "not a static binary: $bin" 
 
 vmsh() { "$LIMACTL" shell "$VM" -- bash -lc "$1"; }
 summary="$OUT/summary.tsv"
-printf 'kernel\tuname\tlsm_bpf\tbtf\tdoctor\tload_all\tsuite_pass\tsuite_fail\n' > "$summary"
+printf 'kernel\tuname\tlsm_bpf\tbtf\tdoctor\tload_all\tsuite_pass\tsuite_skip\tsuite_fail\n' > "$summary"
 
 for k in "${kernels[@]}"; do
   d="$OUT/$k"; mkdir -p "$d"
@@ -47,9 +47,11 @@ for k in "${kernels[@]}"; do
   got=$(vmsh 'uname -r')
   if [ "$got" != "$rel" ]; then
     echo "[$k] booted $got, expected $rel" | tee "$d/error.txt"
-    printf '%s\t%s\t-\t-\tBOOT-FAIL\t-\t0\t0\n' "$k" "$got" >> "$summary"; continue
+    printf '%s\t%s\t-\t-\tBOOT-FAIL\t-\t0\t0\t0\n' "$k" "$got" >> "$summary"; continue
   fi
   "$LIMACTL" copy "$bin" "$VM:/tmp/oxmoat-bin" >/dev/null
+  # limactl copy does not always preserve the executable bit.
+  vmsh 'sudo chmod 0755 /tmp/oxmoat-bin' >/dev/null
   vmsh 'cat /sys/kernel/security/lsm; echo; ls /sys/kernel/btf/vmlinux; getconf PAGESIZE; nproc' > "$d/host.txt" 2>&1 || true
   lsm=$(grep -q bpf "$d/host.txt" && echo yes || echo no)
   btf=$(grep -q /sys/kernel/btf/vmlinux "$d/host.txt" && echo yes || echo no)
@@ -60,8 +62,10 @@ for k in "${kernels[@]}"; do
   if [ "${SUITE:-1}" = 1 ]; then
     vmsh 'cd /oxmoat && t=testbed/vm-test.sh; [ -f $t ] || t=scripts/vm-test.sh; sudo env OXMOAT_BIN=/tmp/oxmoat-bin ./$t' > "$d/suite.log" 2>&1 || true
   else : > "$d/suite.log"; fi
-  pass=$(grep -c '\] PASS' "$d/suite.log" || true); fail=$(grep -cE '\] FAIL|^FAIL' "$d/suite.log" || true)
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "$got" "$lsm" "$btf" "$doc" "$la" "$pass" "$fail" >> "$summary"
+  pass=$(grep -c '\] PASS' "$d/suite.log" || true)
+  skip=$(grep -c '\] SKIP' "$d/suite.log" || true)
+  fail=$(grep -cE '\] FAIL|^FAIL' "$d/suite.log" || true)
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "$got" "$lsm" "$btf" "$doc" "$la" "$pass" "$skip" "$fail" >> "$summary"
   vmsh 'rm -f /tmp/oxmoat-bin; pgrep -xc oxmoat || true' > "$d/leftover-agents.txt" 2>&1 || true
 done
 

@@ -170,6 +170,9 @@ pub struct Capabilities {
     pub bpf_lsm_active: bool,
     /// `CONFIG_BPF_LSM=y` was found in the kernel config.
     pub bpf_lsm_compiled: bool,
+    /// BPF trampolines can be attached (arm64 ≥ 6.0, and not the 6.3
+    /// `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build that returns ENOTSUPP).
+    pub trampolines: bool,
     pub fentry: bool,
     pub kprobe: bool,
     pub override_return: bool,
@@ -208,6 +211,8 @@ impl Capabilities {
                 self.bpf_lsm_active,
                 if self.bpf_lsm_active {
                     "active".into()
+                } else if self.bpf_lsm_compiled && !self.trampolines {
+                    "compiled; this kernel cannot attach BPF trampolines (arm64 < 6.0 or 6.3 call-ops)".into()
                 } else if self.bpf_lsm_compiled {
                     "compiled but inactive; add 'bpf' to lsm=".into()
                 } else {
@@ -900,6 +905,7 @@ ffffffff81000200 T security_file_open
             btf: true,
             bpf_lsm_active: false,
             bpf_lsm_compiled: true,
+            trampolines: true,
             fentry: true,
             kprobe: true,
             override_return: false,

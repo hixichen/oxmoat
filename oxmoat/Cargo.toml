@@ -9,7 +9,7 @@ description = "Oxmoat agent and CLI"
 anyhow.workspace = true
 clap.workspace = true
 log.workspace = true
-object.workspace = true
+object = { workspace = true, features = ["read"] }
 serde.workspace = true
 oxmoat-core.workspace = true
 serde_json.workspace = true
@@ -18,6 +18,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya.workspace = true
+libc.workspace = true
 aya-log.workspace = true
 oxmoat-common = { workspace = true, features = ["user"] }
 procfs.workspace = true
@@ -25,6 +26,7 @@ tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 aya-build.workspace = true
+object = { workspace = true, features = ["read"] }
 
 [dev-dependencies]
 serde_yaml.workspace = true

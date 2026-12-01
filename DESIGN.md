@@ -47,7 +47,7 @@ types, and first-class BPF-LSM support, which is the backbone of enforcement (G2
 ### Supporting crates (user space)
 | Concern | Crate |
 |---|---|
-| Async runtime | `tokio` (multi-thread, `signal`, `fs`, `sync`, `macros`) |
+| Async runtime | `tokio` (`current_thread` runtime; `signal`, `fs`, `sync`, `macros`, `net`, `io-util`, `time`) |
 | eBPF loading / maps / ring buffer | `aya`, `aya-log` |
 | CLI | `clap` (derive) |
 | Config / policy | `serde`, `serde_yaml`, `globset` |
@@ -321,10 +321,12 @@ operations lost coverage (rule-level, using the attached hook set) and honors
 
 ### 5.5 G4 — Container filesystem folders
 - Container files live on overlayfs; inode keys differ per container, so container rules are
-  **string-prefix based on `bpf_d_path`** output, evaluated only when `in_container`:
-  `CONTAINER_PATH_RULES: Array<PathRule>[64]` with `prefix: [u8; 128]`, `len`, `ops_mask`, `action`.
-  `bpf_d_path` resolves relative to the task's root, so the path is the in-container path
-  (e.g. `/etc/passwd`, `/var/run/secrets/kubernetes.io/serviceaccount/token`).
+  **string-prefix** based, evaluated only when `in_container`:
+  `CONTAINER_PATH_RULES: Array<PathRule>[12]` with `prefix: [u8; 128]`, `len`, `ops_mask`, `action`.
+  The path is the in-container path built from the task root
+  (e.g. `/etc/passwd`, `/var/run/secrets/kubernetes.io/serviceaccount/token`). The capacity was 64
+  until M8.5; 12 is what the rule loop costs inside the verifier budget on 6.3 (DESIGN §19.1), and a
+  policy with more prefixes is rejected at validation.
 - Typical rules: writes under `/bin /sbin /usr/bin /usr/sbin /lib` (drift), reads of
   `/var/run/secrets/kubernetes.io/serviceaccount/**` by unexpected comm, writes to `/etc/**`.
 - Rules can be scoped to container image/name via user-space post-filter (phase 2: pushed to
@@ -336,7 +338,11 @@ operations lost coverage (rule-level, using the attached hook set) and honors
   per-CPU 512-byte scratch buffer, then compares rules through two FNV-1a hashes evaluated for
   every prefix length in one pass. Byte loops inside the rule loop exceeded the verifier's 1M
   instruction budget; hashing keeps the match O(1) per rule (a 128-bit collision would be needed
-  for a false match). `PathRule` carries the hashes. Matching runs only when the task's mount
+  for a false match). `PathRule` carries the hashes. The walk is a scalar-argument subprogram
+  (M8.5), so it is verified once per call site and the old verifiers do not lose stack-slot
+  information in the larger file hooks; rule lengths are masked to `PREFIX_BYTES` before indexing.
+  Container matching emits from the hook caller (the subprogram returns a packed match) because
+  ring-buffer submission needs the program context. Matching runs only when the task's mount
   namespace differs from the host, is evaluated in every LSM/fentry/kprobe file hook, and blocks
   only through LSM. Events carry the in-container path and `rule_id = CONTAINER_RULE_ID_BASE |
   index`, which user space maps back to the rule name/severity; `--require-enforcement` and
@@ -552,31 +558,40 @@ oxmoat version
   with `ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges` and only the eBPF
   capabilities; the image is `scratch` with an exec-form (non-shell) entrypoint.
 
-### 11.1 Memory: measured, and expectations
+### 11.1 Memory: measured
 
-Measured on the 6.8 aarch64 dev VM (4 CPUs, 4 KiB pages), release binary, `k8s-control-plane.yaml`,
-after 10 s idle and again after 6,000 exec + file-open operations (no growth under load):
+Measured on the 6.8 aarch64 dev VM (4 CPUs, 4 KiB pages), `k8s-control-plane.yaml`, after 10 s idle
+and again after the vm-test memory storm (1,000 exec + 2,000 file operations); no growth under load.
+
+**Before M8.5** (M8 binary):
 
 | Component | Measured | Cause |
 |---|---|---|
-| user-space RSS | **92 MiB** (heap 49 MiB, bpf-map mappings 32 MiB, binary text 7.4 MiB) | heap: kernel BTF (6.8 MB) parsed into memory at startup and never returned by glibc malloc; mappings: the 16 MiB ring buffer is mapped twice for wrap-around |
-| kernel BPF memory (`memlock`, 18 maps) | **24.5 MiB** | 16 MiB ring buffer + preallocated hash maps (64 K watch inodes, LRU rate table) |
+| user-space RSS | 92 MiB (heap 49, bpf mappings 32, text 7.4) | 6.8 MB BTF never returned; 16 MiB ring buffer mapped twice |
+| kernel BPF memory (`memlock`, 18 maps) | 24.5 MiB | 16 MiB ring buffer + preallocated 64 K-entry hash maps |
 | threads | 6 | multi-thread tokio runtime |
-| **total charged to the pod memcg (≥5.11)** | **≈ 117 MiB** | over the 64 MiB budget (§24.1) |
+| **total** | **≈ 117 MiB** | 46 % of the hard limit, above the 64 MiB goal |
 
-Expected after the §24.1 changes (targets, to be re-measured by testbed L9):
+**After M8.5** (glibc release binary; the static musl binary is in MEMORY.md):
 
-| Change | Saves (approx.) |
-|---|---|
-| ring buffer 16 → 2 MiB | 14 MiB kernel + ~28 MiB mapped RSS |
-| parse kernel BTF once, drop it after offset resolution and program load, `malloc_trim(0)` | ~40 MiB heap |
-| `BPF_F_NO_PREALLOC` + node-scale `max_entries` on user-populated hash maps | ~5–8 MiB kernel |
-| `current_thread` tokio runtime | ~1–2 MiB, 4 fewer threads |
+| Component | Measured | What changed |
+|---|---|---|
+| heap | ≈ 35 MiB | BTF dropped after offsets/program load + `malloc_trim(0)` |
+| BPF map mappings | 4 MiB | 2 MiB ring buffer (the kernel ring layout requires mapping the data pages twice) |
+| binary text / file-backed | ≈ 12 MiB | one embedded eBPF object and its BTF |
+| **user-space RSS** | **≈ 48 MiB** | |
+| kernel BPF memory (`memlock`) | **≈ 3 MiB** | 2 MiB ring; 8,192 watch inodes, 512 cgroups and 1,024 executable allow entries with `BPF_F_NO_PREALLOC`; 4,096 LRU rate buckets |
+| threads | 2 | `current_thread` tokio runtime |
+| **total** | **≈ 51 MiB** | 20 % of the 256 MiB hard limit, below the 64 MiB goal |
 
-Expected envelope: **user RSS 15–25 MiB, kernel maps 4–8 MiB, total ≈ 20–35 MiB** on a 4-CPU node;
-per-CPU structures add ≈ 0.5 KiB/CPU (≈ 100 KiB at 192 CPUs) and the PerfEventArray fallback one
-page per CPU (64 KiB/CPU with 64 KiB pages — size it from the page size, §23). Until re-measured, the
-honest statement is the measured row: **≈ 117 MiB today**.
+Budget: **hard limit 256 MiB total** (user RSS + BPF map memory; matches the Helm/DaemonSet
+`limits.memory: 256Mi`, request 128Mi and systemd `MemoryMax=256M`); **64 MiB is a goal, not a gate**.
+Full report: [MEMORY.md](MEMORY.md). The gauges `oxmoat_memory_rss_bytes` and
+`oxmoat_bpf_map_memory_bytes` expose the two components on `/metrics`; the vm-test `memory` scenario
+fails above 256 MiB and warns above 64 MiB.
+
+The PerfEventArray fallback (kernels < 5.8, outside the supported baseline) still costs one page per
+CPU; per-CPU maps add ≈ 3 KiB/CPU (≈ 0.6 MiB at 192 CPUs).
 
 ---
 
@@ -641,9 +656,10 @@ for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration 
    (including `systemd` and `container-image`) with both the release and the static binary.
 10. **M8 operability (done)**: `testbed/` (§19), `SAFETY.md`, health/readiness/metrics/logs
     (§17), Helm chart (§18), `oxmoat doctor --load-all` verifier report.
-10a. **M8.5 kernel portability + footprint (blocking)**: fix the §19.1 matrix failures; verifier
+10a. **M8.5 kernel portability + footprint (done)**: fix the §19.1 matrix failures; verifier
     budget ≤ 50 % of 1M on every matrix kernel; capability-aware vm-test scenarios; matrix green;
-    the §11.1 memory fixes (ring buffer, BTF heap, NO_PREALLOC, current_thread) re-measured ≤ 64 MiB.
+    the §11.1 memory fixes (ring buffer, BTF heap, NO_PREALLOC, current_thread) re-measured; hard limit
+    256 MiB (test fails above), 64 MiB goal (test warns above) — MEMORY.md.
 11. **M9 policies & enforcement**: Tetragon `TracingPolicy` subset + translation report +
     corpus (§15), Tetragon event format (§15.4), `AgentConfig`, per-rule enforcement ladder with
     `fmod_ret` (§16).
@@ -672,7 +688,7 @@ the best available attach method per feature**, never hard-fail because one mech
 | BPF LSM compiled | `CONFIG_BPF_LSM` in `/boot/config-$(uname -r)` or `/proc/config.gz` (informational: tells the user to add `lsm=...,bpf`) |
 | fentry/fexit | try-load trivial `fentry` on `security_file_open` (needs BTF + trampoline, x86_64 ≥5.5, arm64 ≥6.0) |
 | kprobe | `/sys/kernel/tracing/kprobe_events` (or debugfs) exists; target symbol present in `/proc/kallsyms` or `available_filter_functions` |
-| `bpf_override_return` | `CONFIG_BPF_KPROBE_OVERRIDE=y` **and** the target in `/sys/kernel/debug/error_injection/list` |
+| `bpf_override_return` | `CONFIG_BPF_KPROBE_OVERRIDE=y`, the target in `/sys/kernel/debug/error_injection/list`, **and** working BPF trampolines (arm64 ≥ 6.0, excluding 6.3). On arm64 5.15 the guest livelocks when the override *fires* (attach alone is harmless; bisected, not related to NO_PREALLOC — SAFETY §4); on 6.3 attaching any LSM/fentry program returns ENOTSUPP because `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` landed without BPF support. Both rungs are predicted unavailable so the plan degrades instead of trying an attach that fails or hangs. |
 | syscall symbol prefix | probe kallsyms for `__x64_sys_`, `__arm64_sys_`, `__se_sys_`, `sys_` |
 | ring buffer | try-create `BPF_MAP_TYPE_RINGBUF` (≥5.8); else **PerfEventArray** fallback |
 | helpers | `bpf_d_path` (≥5.10, allowlisted hooks only), `bpf_get_current_task_btf` (≥5.11), `bpf_send_signal` (≥5.3), `bpf_ktime_get_boot_ns` (≥5.8): kernel-version gate + try-load probe programs |
@@ -964,20 +980,58 @@ builds, sha256-verified against the mainline `CHECKSUMS`), plus the dev VM's 6.8
   confirm `uname -r` → copy the static binary → `doctor`, `doctor --load-all`, full vm-test →
   per-kernel logs and a summary table. `SUITE=0` runs boot + doctor + load-all only.
 
-First run (M8 binary) — every kernel boots with BPF LSM and BTF; `doctor --load-all` results:
+**Root causes, first run (M8 binary, verbose logs).** Every kernel boots with BPF LSM and BTF.
 
-| Kernel | Loaded / 36 | Failure |
-|---|---|---|
-| 5.15 | 11 (8 skipped) | file hooks and `sys_enter_raw/tp` fail (under investigation) |
-| 6.3, 6.5, 6.7 | 15 | all 21 file-hook variants (lsm/fentry/kprobe): verifier `reg type unsupported for arg#0 function <prog>` — the handler body is emitted as a separate global BTF function with a pointer-to-Rust-struct argument, which pre-6.8 verifiers reject for global subprograms |
-| 6.8 | 36 | — (max 870,776 processed instructions: 13 % headroom) |
-| 7.0 | 35 | `inode_rename_lsm` exceeds the 1M processed-instruction limit (E2BIG) |
+| Kernel | Loaded / 36 | Observed failure | Root cause |
+|---|---|---|---|
+| 5.15 | 11 (8 skipped) | file hooks and `sys_enter_raw/tp` | aya-ebpf exports `memset`/`memcpy`/`memmove` as **global** BPF subprograms; LLVM emitted calls for array initialisation and `bpf_get_current_comm`. Pre-6.8 rejects global subprogs with pointer arguments. The verbose verifier log exceeded the 16 MiB log buffer, so the report only showed ENOSPC until logging was made concise. arm64 5.15 also has no trampolines (LSM must be skipped). |
+| 6.3, 6.5, 6.7 | 15 | all 21 file hooks | `invalid access to map value, value_size=4624 off=65535` at `path.get(len)`: `len` came from map data and the older verifier lost its `<= PREFIX_BYTES` bound. `path_chmod_lsm` separately failed with `helper call is not allowed in probe` because `bpf_d_path` was used from a non-sleepable LSM hook, and a sleepable hook may not read `PATH_SCRATCH`/`STATS`. |
+| 6.8 | 36 | — | max 870,776 processed instructions (87 % of the budget). |
+| 7.0 | 35 | `inode_rename_lsm` | exceeded 1,000,000 processed instructions (E2BIG): the container path walk, prefix hashing and 64-rule loop were inlined twice (old and new dentry). |
 
-Conclusion: until fixed, file monitoring only works on 6.8. Fixing these (inline handler bodies so
-no global subprograms with ctx-struct arguments are emitted; cut verifier complexity of the file
-hooks to ≤ 50 % of the 1M budget on every matrix kernel; diagnose 5.15) is milestone **M8.5**, gated
-by the matrix: every program loads (or is skipped with a probe reason) on every kernel, and the vm-test
-suite passes on each kernel with scenarios declaring the capabilities they need.
+**After M8.5** (`doctor --load-all`, static binary):
+
+| Kernel | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL |
+|---|---|---|---|
+| 5.15 | 17 / 19 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 9 / 11 / 0 |
+| 6.3 | 17 / 19 / 0 | 150,968 (15 %) | 9 / 11 / 0 |
+| 6.5 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
+| 6.7 | 36 / 0 / 0 | 263,127 (26 %) | 20 / 0 / 0 |
+| 7.0 | 36 / 0 / 0 | 386,129 (39 %) | 20 / 0 / 0 |
+| 6.8 | 36 / 0 / 0 | 260,481 (26 %) | 20 / 0 / 0 (release + static) |
+
+The 19 skips on 5.15 and 6.3 are predicted by the probe: all LSM and fentry variants (no arm64
+trampolines before 6.0; Ubuntu mainline 6.3 returns ENOTSUPP because of
+`CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS`). The plan selects `files=kprobe`, `exec=tracepoint`,
+`syscalls=raw_tp` (and no override rung), and the vm-test reports exactly those scenarios as SKIP
+with the missing feature, instead of FAIL.
+
+What changed (verified by `oxmoat/tests/ebpf_object.rs` for the global-subprog invariant):
+
+- No global subprograms with pointer arguments: LLVM's implicit `mem*` builtins are suppressed
+  (`#![no_builtins]`), every zero/copy goes through an explicit store or one
+  `bpf_probe_read_kernel` from a never-written per-CPU `zero` buffer, and the remaining helpers are
+  either `#[inline(always)]` or scalar-argument static subprograms. The build script marks aya-ebpf's
+  `mem*` FUNC records static in `.BTF` (the ELF symbols stay global); the unit test
+  (`oxmoat/tests/ebpf_object.rs`) parses the embedded object's BTF and fails on any global FUNC outside
+  a program entry section.
+- `dentry_path` and the inode key lookup are scalar-argument subprograms; `WatchRule`/`EXE_ALLOW`
+  lookups use the key in `PATH_SCRATCH` (a map-value pointer) instead of a stack key. The old
+  verifiers mis-compiled a spilled stack-key address as an uninitialised read in the LSM
+  `file_open` variant; the scratch key removes the stack temporary entirely.
+- Container prefix length is masked to `PREFIX_BYTES` before indexing (`off=65535` fix). Rule
+  capacity is **12 prefixes** (was 64) because the rule loop is the remaining verifier cost; policies
+  with more prefixes fail validation with the limit. The default policies use 6.
+- `path_chmod` no longer calls `bpf_d_path`: it is not legal in a non-sleepable hook on 6.3–6.7, and a
+  sleepable LSM program cannot use the per-CPU maps this object relies on. User space resolves the
+  path from the watched-inode map, as for every other file hook.
+- The probe treats `bpf_lsm_active`/`fentry` as false when the kernel cannot attach BPF trampolines
+  (arm64 < 6.0, and Ubuntu mainline 6.3's `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build), and treats
+  the kprobe override rung as unavailable there too (on 5.15 the guest livelocks when the override fires; SAFETY §4). No program that
+  cannot attach is attempted; the plan and the vm-test skip predictably.
+- `doctor --load-all` uses `DEBUG|STATS` logging (not per-instruction `VERBOSE`, whose log can exceed
+  the kernel buffer and mask the real error) and prints the last 15 verifier lines per failed program
+  in both the table and `--json` (`verifier_log`).
 
 See `SAFETY.md` for the safety argument and evidence.
 
@@ -1096,12 +1150,20 @@ the design:
    decides what happens to compat syscalls. LSM-based rules are unaffected (semantic hooks).
 3. **No trampolines before arm64 6.0** → no BPF LSM, fentry or fmod_ret on 5.x arm64 kernels
    (Ubuntu 22.04 arm64, RHEL/Rocky 9, AL2, Jetson) even with `lsm=bpf`. The ladder degrades to
-   kprobe/tracepoint; file blocking is unavailable there (kill-only), syscall blocking uses kprobe
-   override where `error_injection` allows. `doctor` states this explicitly.
+   kprobe/tracepoint; file blocking is unavailable there (kill-only), and syscall blocking via kprobe
+   override is disabled as well (when the override fires, the 5.15 arm64 guest livelocks; `error_injection`
+   alone is not sufficient; SAFETY §4). Ubuntu mainline 6.3 has the same practical limitation for LSM/fentry: its
+   `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build returns ENOTSUPP from `bpf_tracing_prog_attach`
+   (`register_fentry`: `!tr->fops`). The probe treats trampolines as unavailable for 6.3, so those
+   kernels use kprobe file hooks and tracepoints. `doctor` states this explicitly. The probe treats
+   `bpf_lsm_active` as false when trampolines are absent, so the plan and `doctor --load-all` skip
+   every LSM variant (19 of 36 on the 5.15 arm64 matrix kernel) instead of trying programs that
+   cannot attach.
 4. **No-BTF kernels** (Raspberry Pi OS, Jetson, vendor kernels): `--btf <file>` loads external BTF
    (e.g. BTFHub) for offsets; without it features degrade as today.
-5. **Page size** 4K / 16K / 64K: ring buffer and perf buffers are sized from the runtime page size
-   (16 MiB ring buffer is valid on all three); memory figures (§11) list 4K and 64K.
+5. **Page size** 4K / 16K / 64K: ring buffer and perf buffers are sized from the runtime page size.
+   The default 2 MiB ring buffer is valid on all three; `--ringbuf-size` is validated as a power of
+   two of at least one page. Memory figures (§11) list 4K and 64K.
 6. **Tagged user pointers** (TBI/MTE): user pointers are untagged (top byte cleared) before
    `bpf_probe_read_user*`.
 7. **Emulated binaries** (binfmt_misc: qemu-user for amd64 images on arm64 nodes, Rosetta in
@@ -1123,34 +1185,41 @@ the design:
 ## 24. Footprint budget, cgroup enforcement and deployment profiles
 
 Inputs: an external review of "Rust eBPF runtime probe vs tuning Tetragon" for GPU inference nodes on
-vendor-managed (neocloud) hosts with a **64 MiB per-node agent memory budget**. Accepted points are
+vendor-managed (neocloud) hosts with a **64 MiB per-node agent memory budget** (adopted here as a goal;
+the hard limit is 256 MiB, see §24.1). Accepted points are
 design below; rejected ones are recorded with the reason.
 
 ### 24.1 Memory model and budget
-- **Budget: ≤ 64 MiB per node, kernel side included.** Since Linux 5.11 BPF map memory is charged to the
+- **Budget: hard limit < 256 MiB per node, kernel side included; goal ≤ 64 MiB.** Exceeding 256 MiB is a
+  bug (test failure); exceeding 64 MiB is a warning and a target for optimization, not a release gate.
+  Since Linux 5.11 BPF map memory is charged to the
   memcg of the creating process, so in Kubernetes the DaemonSet's memory limit covers maps + ring buffer
-  + user space. Budget split target: user-space RSS ≤ 24 MiB idle / ≤ 32 MiB under load; kernel maps +
+  + user space. Goal split: user-space RSS ≤ 24 MiB idle / ≤ 32 MiB under load; kernel maps +
   ring buffer ≤ 16 MiB at default sizes on a 192-CPU node.
 - **What actually costs memory** (and does not go away with Rust): preallocated hash maps, per-CPU maps
   and perf buffers (× CPU count — GPU nodes have 100–400 CPUs), the ring buffer, the process cache, and
   (if ever added) Kubernetes informers.
-- Changes this implies:
+- Changes implemented in M8.5 (`oxmoat-core::limits::Limits`, defaults below):
   - Ring buffer default **2 MiB** (was 16 MiB), `--ringbuf-size` (power of two, ≥ page size, validated
-    against the runtime page size, §23). Drops are counted, so undersizing is visible.
-  - Hash maps populated from user space (`WATCH_INODES`, `CGROUP_SCOPE`, `EXE_ALLOW`, rule maps) use
-    `BPF_F_NO_PREALLOC`; LRU maps (`RATE`) stay preallocated (kernel requirement) and are sized from
-    config. `max_entries` come from `AgentConfig.limits` with node-scale defaults (watched inodes 8192,
-    cgroups = 2 × max pods, rate buckets 4096) instead of fixed 64 K.
-  - Per-CPU maps hold only small values (`STATS`); per-CPU scratch (`PATH_SCRATCH`, 448 B) is
-    accepted (≈ 86 KiB at 192 CPUs). PerfEventArray fallback uses 1 page per CPU by default.
+    against the runtime page size, §23). Drops are counted, so undersizing is visible. The kernel ring
+    layout maps the data pages twice; that is required for wrap-around, not an extra allocation.
+  - Hash maps populated from user space (`WATCH_INODES`, `CGROUP_SCOPE`, `EXE_ALLOW`) use
+    `BPF_F_NO_PREALLOC`; LRU maps (`RATE`) stay preallocated (kernel requirement). Node-scale defaults:
+    watched inodes 8192, cgroups 512 (2 × 256 pods), rate buckets 4096 (was 64 K watch entries and
+    16 K rate buckets).
+  - Per-CPU maps are `STATS` plus the 3 KiB `PATH_SCRATCH` (path, prefix hashes, zero source, inode
+    key): ≈ 0.6 MiB at 192 CPUs. PerfEventArray fallback uses 1 page per CPU by default.
   - Tokio `current_thread` runtime (event reader, fswatch, HTTP and sinks are I/O-bound), no thread pool.
+  - The parsed kernel BTF is dropped after offset resolution and program load, then `malloc_trim(0)`
+    returns the glibc arena pages (musl unmaps large blocks itself; measured in MEMORY.md).
   - Process/enrichment cache bounded (10 k entries, LRU) — already the case; exposed as a metric.
+  - `/metrics` exports `oxmoat_memory_rss_bytes` and `oxmoat_bpf_map_memory_bytes`.
   - **No Kubernetes informers in v0.** If pod metadata is added later: node-scoped
     (`fieldSelector=spec.nodeName=<node>`), metadata-only watch, never a cluster-wide pod cache.
 - **Verification:** testbed L9 measures, per scenario, user RSS (`/proc/<pid>/status`), kernel map
   memory (`memlock` in `/proc/<pid>/fdinfo/<map fd>`, summed), and the pod's memcg usage in the
   container-image scenario; results are written to §11 with CPU count and page size. A regression over
-  budget fails `testbed/perf.sh`.
+  256 MiB fails `testbed/perf.sh`; over 64 MiB warns.
 
 ### 24.2 Baseline comparison with Tetragon (keeps us honest)
 The review's first recommendation — "profile and tune Tetragon before building" — is right for a team

@@ -5,6 +5,11 @@
 
 #![cfg_attr(target_arch = "bpf", no_std)]
 #![cfg_attr(target_arch = "bpf", no_main)]
+// Suppress LLVM's implicit `mem*` builtins. aya-ebpf exports them as GLOBAL
+// BTF subprograms with pointer arguments, which kernels before 6.8 reject;
+// with this attribute the object contains only the explicit stores and helper
+// copies in `helpers` (DESIGN §19.1).
+#![cfg_attr(target_arch = "bpf", no_builtins)]
 
 #[cfg(target_arch = "bpf")]
 mod enforce;
@@ -42,10 +47,12 @@ pub(crate) static CONFIG: Array<Config> = Array::with_max_entries(1, 0);
 #[map]
 pub(crate) static TP_OFFSETS: Array<TpOffsets> = Array::with_max_entries(1, 0);
 
-/// Watched inodes resolved by the agent's fswatch loop.
+/// Watched inodes resolved by the agent's fswatch loop. User-populated, so
+/// `BPF_F_NO_PREALLOC`: memory follows live entries (DESIGN §24.1).
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static WATCH_INODES: HashMap<InodeKey, WatchRule> = HashMap::with_max_entries(65536, 0);
+pub(crate) static WATCH_INODES: HashMap<InodeKey, WatchRule> =
+    HashMap::with_max_entries(8192, aya_ebpf::bindings::BPF_F_NO_PREALLOC);
 
 /// Per-syscall level (`syscall_action`): 0 ignore, 1 observe, 2 enforce.
 #[cfg(target_arch = "bpf")]
@@ -55,12 +62,13 @@ pub(crate) static SYSCALL_FILTER: Array<u8> = Array::with_max_entries(SYSCALL_FI
 /// Optional cgroup filter for syscall events (`CONFIG.cgroup_scope` selects it).
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static CGROUP_SCOPE: HashMap<u64, u8> = HashMap::with_max_entries(4096, 0);
+pub(crate) static CGROUP_SCOPE: HashMap<u64, u8> =
+    HashMap::with_max_entries(512, aya_ebpf::bindings::BPF_F_NO_PREALLOC);
 
 /// Per-tgid syscall token buckets (DESIGN §5.2).
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static RATE: LruHashMap<u32, TokenBucket> = LruHashMap::with_max_entries(16384, 0);
+pub(crate) static RATE: LruHashMap<u32, TokenBucket> = LruHashMap::with_max_entries(4096, 0);
 
 /// Packed `(rule_action, scope)` per syscall nr (DESIGN §5.3).
 #[cfg(target_arch = "bpf")]
@@ -93,7 +101,8 @@ pub(crate) static PATH_SCRATCH: PerCpuArray<PathScratch> = PerCpuArray::with_max
 /// Executable inodes allow-listed per file rule (bitmask of rule ids).
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static EXE_ALLOW: HashMap<InodeKey, u32> = HashMap::with_max_entries(1024, 0);
+pub(crate) static EXE_ALLOW: HashMap<InodeKey, u32> =
+    HashMap::with_max_entries(1024, aya_ebpf::bindings::BPF_F_NO_PREALLOC);
 
 /// Per-CPU counters reported as the periodic `agent` event (DESIGN §11).
 #[cfg(target_arch = "bpf")]

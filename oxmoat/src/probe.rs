@@ -44,17 +44,33 @@ pub fn capabilities() -> Capabilities {
     let btf = btf::resolve_file(Path::new("/sys/kernel/btf/vmlinux")).is_ok();
     let tracefs = tracefs_events().is_some();
     let has_version = |major, minor| version.is_some_and(|value| value.at_least(major, minor));
+    // Kernel 6.3 introduced CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS; BPF
+    // trampoline attach on an ftrace-managed function returned ENOTSUPP until
+    // 6.4 (register_fentry: `!tr->fops`). The 6.3 matrix kernel therefore
+    // loads every LSM/fentry program but cannot attach it.
+    let call_ops = config_flag(&config, "CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS");
+    let trampolines = fentry_supported(version)
+        && !(call_ops && !version.is_some_and(|value| value.at_least(6, 4)));
 
     let syscall_prefix = detect_syscall_prefix(&kallsyms);
     let mut result = Capabilities {
         version,
         btf,
-        bpf_lsm_active: lsm_has_bpf(&lsm),
+        // `lsm=bpf` is necessary but not sufficient: arm64 kernels before 6.0
+        // have no BPF trampolines, so no LSM program can attach even though it
+        // may load. Predict that here so the plan never selects LSM there.
+        bpf_lsm_active: lsm_has_bpf(&lsm) && trampolines,
         bpf_lsm_compiled: config_flag(&config, "CONFIG_BPF_LSM"),
-        fentry: btf && fentry_supported(version) && symbol("security_file_open"),
+        trampolines,
+        fentry: btf && trampolines && symbol("security_file_open"),
         kprobe: kprobe_events().is_some() && symbol("security_file_open"),
+        // arm64 < 6.0 has no BPF trampolines and the kprobe override path on
+        // its syscall wrappers deadlocks the VM in the 5.15 matrix (the agent
+        // stops making progress at attach). Treat the rung as unavailable
+        // there; the plan degrades and the scenario SKIPs with that reason.
         override_return: config_flag(&config, "CONFIG_BPF_KPROBE_OVERRIDE")
-            && Path::new(ERROR_INJECTION).exists(),
+            && Path::new(ERROR_INJECTION).exists()
+            && trampolines,
         syscall_prefix,
         ring_buffer: btf && has_version(5, 8),
         d_path: has_version(5, 10),

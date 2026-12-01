@@ -21,6 +21,7 @@ aya-log-ebpf = "0.3"
 aya-obj = "0.6"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
+libc = "0.2"
 log = "0.4"
 object = { version = "0.40", default-features = false }
 procfs = "0.18"
@@ -29,7 +30,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "signal", "fs", "sync", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "signal", "fs", "sync", "macros", "net", "io-util", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 

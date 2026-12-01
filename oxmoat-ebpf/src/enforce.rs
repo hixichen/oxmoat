@@ -100,7 +100,7 @@ pub fn syscall_block_kprobe(ctx: ProbeContext) -> i32 {
     }
     // `sys_enter` skips override-governed syscalls (`override_owns`), so this
     // probe owns the blocked record. Read the arguments before overriding.
-    let mut args = [0u64; 6];
+    let mut args = helpers::zeroed_args();
     helpers::syscall_args_from_regs(regs, config, &mut args);
     crate::syscall::emit_record(nr, &args, event_source::KPROBE, true, config, ctx.as_ptr());
     helpers::bump(stats::BLOCKED);

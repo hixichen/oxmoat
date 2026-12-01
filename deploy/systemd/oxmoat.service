@@ -19,6 +19,9 @@ RestartSec=5s
 # processes' /proc/<pid>/ns and maps, CAP_DAC_READ_SEARCH for walking host PKI
 # directories, CAP_SYS_RESOURCE for rlimits.
 LimitMEMLOCK=infinity
+# Same hard memory budget as the DaemonSet (DESIGN §24.1): BPF map memory is
+# charged to this cgroup, so exceeding it OOM-kills only the agent.
+MemoryMax=256M
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes

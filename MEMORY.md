@@ -1,0 +1,106 @@
+# Oxmoat memory report
+
+**Budget: total memory < 256 MiB per node (hard limit). 64 MiB is a goal, not a limit.**
+"Total" means user-space RSS plus kernel BPF map memory. On Linux ≥ 5.11 both are charged to the
+agent's memory cgroup, so a pod or systemd memory limit covers both.
+
+| Level | Value | Meaning | Enforced by |
+|---|---|---|---|
+| **Hard limit** | **256 MiB** | Must never exceed, on any supported node (any CPU count, 4 KiB or 64 KiB pages, any load). | Helm/DaemonSet `limits.memory: 256Mi`; vm-test `memory` scenario **fails** above it |
+| Request / typical | 128 MiB | Scheduling reservation; today's agent fits inside it. | Helm/DaemonSet `requests.memory: 128Mi` |
+| Goal | ≤ 64 MiB | Efficiency target from the GPU-node review (§24 in DESIGN.md). Worth reaching, not a release gate. | vm-test `memory` scenario **warns** above it |
+
+## 1. Measured
+
+Measured on kernel 6.8 aarch64 in the dev VM (4 CPUs, 4 KiB pages) with the `k8s-control-plane.yaml`
+policy. Taken after 10 s idle, then again after a 3,000-operation exec/file storm (the vm-test
+`memory` scenario). Memory does not grow under load.
+
+### Before (M8 binary)
+
+| Component | Measured | Why |
+|---|---|---|
+| Heap | 49 MiB | Kernel BTF (6.8 MB) parsed at startup and never returned |
+| BPF map mappings | 32 MiB | 16 MiB ring buffer mapped twice (wrap-around layout) |
+| Binary text | 7.4 MiB | Embedded eBPF object + BTF |
+| **User-space RSS** | **92 MiB** | |
+| Kernel BPF maps (`memlock`, 18 maps) | **24.5 MiB** | 16 MiB ring; preallocated 64 K-entry maps |
+| Threads | 6 | Multi-threaded tokio runtime |
+| **Total** | **≈ 117 MiB** | 46 % of the limit, 1.8 × the goal |
+
+### After M8.5 (both binaries, idle and after the storm — no growth)
+
+| Measure | glibc release | static musl |
+|---|---|---|
+| User-space RSS | **48.4 MiB** | **11.4 MiB** |
+| Kernel BPF maps (`memlock`) | **3.0 MiB** | **3.0 MiB** |
+| **Total** | **51.3 MiB** | **14.3 MiB** |
+| Threads | 2 | 2 |
+| % of the 256 MiB limit | 21 % | 6 % |
+| 64 MiB goal | **met** | **met** |
+
+RSS varies by ±2 MiB between runs (allocator and page-cache state); the total stays far below
+both limits. Per matrix kernel (static binary, same policy, idle = after storm): 5.15 11.9 MiB (11.2 RSS + 0.6
+BPF); 6.3 13.5 (12.8 + 0.6); 6.5 14.2 (11.2 + 3.0); 6.7 14.3 (11.3 + 3.0); 7.0 15.4 (12.5 + 3.0).
+On 5.15 and 6.3 the summed fdinfo `memlock` is only 0.6 MiB although the same 2 MiB ring buffer is
+created. The cause is not confirmed: 6.3 is newer than 5.16, so "older kernels don't report it" does
+not explain both. Until it is, read those two BPF figures as a lower bound (≤ +2.4 MiB).
+
+The glibc heap retains ≈ 35 MiB of freed arena even after `malloc_trim(0)`; musl unmaps the BTF
+blocks outright. This is an allocator difference, not a leak: both are flat under load. Kernel maps:
+2 MiB ring + 8,192 watch inodes, 512 cgroups and 1,024 executable allow entries with
+`BPF_F_NO_PREALLOC` (only live entries), 4,096 preallocated LRU rate buckets.
+
+**Verdict: inside budget, goal met.**
+
+## 2. How memory scales
+
+| Factor | Effect | Worst case covered by the limit |
+|---|---|---|
+| CPU count | `STATS`, plus ≈3 KiB of path scratch (path, hashes, zero source, inode key) per CPU. | 192 CPUs ≈ 0.6 MiB |
+| PerfEventArray fallback (kernels without ring buffer) | 1 page per CPU | 192 CPUs × 64 KiB pages = 12 MiB |
+| Page size 64 KiB (arm64) | Ring buffer and map sizes are rounded up to pages. | A few MiB |
+| Watched files, cgroups, rules | Bounded by each map's `max_entries`. With `BPF_F_NO_PREALLOC`, memory is used only by live entries. | Configurable; defaults in DESIGN §24.1 |
+| Event rate | Ring buffer size is fixed. Events beyond it are dropped and counted (`oxmoat_events_dropped_total`). Memory does not grow. | 0 |
+| Process cache | LRU, 10 k entries | ≈ 2–3 MiB |
+
+There are no unbounded allocations on the event path. A burst of events increases drops, not memory.
+
+## 3. Reductions implemented in M8.5
+
+| Change | Effect (measured) |
+|---|---|
+| Ring buffer 16 → 2 MiB by default; `--ringbuf-size` (power of two, ≥ page size, validated) | 14 MiB kernel + 28 MiB mapped RSS |
+| Parsed kernel BTF dropped after offset resolution and program load; `malloc_trim(0)` on glibc | 49 → 35 MiB glibc heap; musl returns it entirely (49 → ≈ 4 MiB) |
+| `BPF_F_NO_PREALLOC` + node-scale `max_entries` (8,192 inodes / 512 cgroups / 4,096 rate buckets) | 24.5 → 3.0 MiB kernel |
+| `current_thread` tokio runtime | 6 → 2 threads |
+| `oxmoat_memory_rss_bytes`, `oxmoat_bpf_map_memory_bytes` gauges on `/metrics` | live visibility |
+
+Measured result: **51.3 MiB glibc / 14.3 MiB static, flat under load** — the 64 MiB goal is met.
+
+## 4. What happens at the limit
+
+- In Kubernetes, the 256 Mi limit is a memcg limit. If the agent exceeds it, the kernel OOM-kills the
+  **agent only**, never the workload.
+- Oxmoat does not pin programs or maps. When the process dies, its programs detach and its maps are freed.
+  Nothing is left blocking in the kernel; enforcement is fail-open (SAFETY.md §2).
+- The DaemonSet restarts the pod. Restarts and `container_memory_working_set_bytes` are the signals to alert on.
+- **systemd:** set `MemoryMax=256M` (and optionally `MemoryHigh=192M`) in the unit so a bare-host
+  install has the same limit as Kubernetes.
+
+## 5. How it is measured
+
+- **vm-test `memory` scenario:**
+  1. Start the agent and measure after 10 s idle.
+  2. Run the exec/file storm and measure again.
+  3. In each measurement, read `VmRSS` from `/proc/<pid>/status` and sum `memlock` over
+     `/proc/<pid>/fdinfo/*` for the BPF map fds.
+  4. Fail if the total is over 256 MiB. Warn if it is over 64 MiB.
+  5. Print the numbers.
+- Both binaries (glibc release and static musl) are measured. The kernel matrix (5.15–7.0) reports the
+  same numbers for each kernel.
+- Live monitoring: `oxmoat_memory_rss_bytes` (VmRSS) and `oxmoat_bpf_map_memory_bytes` (summed
+  `memlock` over open BPF fds) on `/metrics`; the vm-test `memory` scenario asserts both are present.
+
+Numbers in this file are updated each time they are re-measured. DESIGN.md §11.1 and §24.1 hold the
+design rationale.

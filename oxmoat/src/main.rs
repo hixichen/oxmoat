@@ -13,6 +13,8 @@ mod loadall;
 mod loader;
 mod logging;
 #[cfg(target_os = "linux")]
+mod memory;
+#[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]
 mod server;

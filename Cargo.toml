@@ -33,8 +33,23 @@ tokio = { version = "1", features = ["rt-multi-thread", "signal", "fs", "sync", 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+# Release artifacts are single static binaries; LTO keeps them small and the
+# user-space binary ships without DWARF. The eBPF package keeps its line info
+# and BTF (override below) because verifier logs need it.
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
+
 # Debug line tables in the kernel object make verifier logs legible.
 [profile.release.package.oxmoat-ebpf]
 debug = 2
 codegen-units = 1
 strip = false
+
+# Keep dev/test builds small: full DWARF for every dependency was most of target/.
+# Workspace crates keep line tables (backtraces still have file:line); deps get none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

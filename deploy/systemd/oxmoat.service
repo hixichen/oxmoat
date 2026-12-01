@@ -1,0 +1,55 @@
+[Unit]
+Description=Oxmoat runtime security agent
+Documentation=https://github.com/hixichen/oxmoat
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/oxmoat/policy.yaml
+
+[Service]
+Type=simple
+# Optional overrides (currently only RUST_LOG / RUST_LOG_STYLE).
+EnvironmentFile=-/etc/oxmoat/oxmoat.env
+ExecStart=/usr/local/bin/oxmoat run --policy /etc/oxmoat/policy.yaml --log-format json
+Restart=on-failure
+RestartSec=5s
+
+# eBPF needs locked memory and the capability set below: CAP_BPF for maps and
+# programs, CAP_PERFMON for perf_event_open (tracepoints/kprobes/uprobes),
+# CAP_SYS_ADMIN for BPF LSM attach, CAP_SYS_PTRACE for reading other
+# processes' /proc/<pid>/ns and maps, CAP_DAC_READ_SEARCH for walking host PKI
+# directories, CAP_SYS_RESOURCE for rlimits.
+LimitMEMLOCK=infinity
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# Hardening. ProtectSystem=strict leaves /dev, /proc and /sys usable (they are
+# read-only for the agent) but makes the rest of the filesystem read-only.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+
+# Event sinks: the shipped policy writes JSON Lines to stdout, which lands in
+# the journal. If the policy also uses `file: /var/log/oxmoat/events.jsonl`,
+# LogsDirectory creates it writable under ProtectSystem=strict.
+LogsDirectory=oxmoat
+ReadWritePaths=/sys/fs/bpf
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=oxmoat
+
+[Install]
+WantedBy=multi-user.target

@@ -16,17 +16,36 @@ Rust + eBPF (Aya) runtime security agent. Workspace crates:
 
 ## Commands
 ```bash
-cargo fmt --all
+# Fast inner loop on macOS (blaze: incremental, caches unchanged tests). Not authoritative.
+blaze check
+blaze test                              # whole workspace; `-p <pkg>` for one crate
+blaze build -p oxmoat -o target/blaze/oxmoat   # ALWAYS pass -o: the default output ./oxmoat
+                                        # collides with the oxmoat/ crate dir and fails
+
+# Authoritative gates (must be green before reporting anything as done):
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                 # core + common + agent unit tests (any OS)
 cargo run -p oxmoat -- policy check policies/default.yaml
-# Linux only, needs nightly + bpf-linker:
-cargo build --release
-sudo ./target/release/oxmoat doctor
 ```
-The dev machine is macOS (aarch64) with no Linux VM. Code that only compiles on Linux cannot be
-built here, so keep it small, `cfg`-gated, and push the logic into `oxmoat-core`, where it can be
-tested.
+blaze only targets the native host (and wasm64): it cannot build the `bpfel-unknown-none`
+eBPF object, cross/musl binaries or release artifacts. Those, clippy and CI always use cargo.
+Tests must not read workspace files at runtime (blaze runs them sandboxed): embed fixtures with
+`include_str!`/`include_bytes!`, or create them in a `tempfile` dir.
+
+Linux builds and runtime tests run in the Lima VM `oxmoat` (repo mounted at `/oxmoat`):
+```bash
+limactl shell oxmoat -- bash -lc 'source ~/.cargo/env; cd /oxmoat; export CARGO_TARGET_DIR=$HOME/target; cargo build --release'
+sudo $HOME/target/release/oxmoat doctor     # inside the VM
+sudo scripts/vm-test.sh                     # end-to-end scenarios
+```
+Keep code that only compiles on Linux small and `cfg`-gated; push the logic into `oxmoat-core`.
+
+### Disk hygiene
+`[profile.dev]` keeps line tables only for workspace crates and no debuginfo for deps (full
+DWARF was ~80% of `target/`). cargo never prunes old `target/debug/incremental/*` sessions or
+artifacts for flag combinations no longer used, so `target/` regrows over weeks: run
+`cargo clean` when it passes ~2 GB. Blaze's store is `~/.blaze` (`blaze gc --max-gb 2`).
 
 ## Rules
 - Kernel/user shared structs are defined **only** in `oxmoat-common`. Never redefine them.

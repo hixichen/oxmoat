@@ -105,8 +105,10 @@ oxmoat/
 │       ├── sinks.rs           # stdout JSONL, file, (later) OTLP/webhook
 │       └── probe.rs           # `oxmoat doctor`: kernel feature detection
 ├── policies/                  # example policies (default.yaml, k8s-control-plane.yaml, test-smoke.yaml)
-├── scripts/vm-test.sh         # Linux-VM release smoke test (exec + file events)
-├── deploy/                    # DaemonSet manifest, systemd unit
+├── scripts/vm-test.sh         # Linux-VM release/static smoke test (all scenarios)
+├── scripts/build-static.sh    # static musl build with the embedded eBPF object
+├── scripts/install.sh         # host install/uninstall (binary + unit + policy)
+├── deploy/                    # Containerfile, k8s/ manifests, systemd unit + env
 └── docs/
 ```
 
@@ -505,12 +507,31 @@ oxmoat version
 
 ## 10. Deployment
 - Single static binary (`x86_64/aarch64-unknown-linux-musl`), eBPF object embedded.
-- Kubernetes: DaemonSet, `hostPID: true`, `privileged: true` (or caps `BPF`, `PERFMON`,
-  `SYS_ADMIN`, `SYS_RESOURCE`, `SYS_PTRACE`), mounts `/sys/fs/bpf`, `/sys/kernel/btf`
-  (ro), `/proc` → `/host/proc` (ro), `/etc/kubernetes` (ro, for inode resolution), `/etc/ssh`,
-  `/home`, `/root` (ro). Tolerate control-plane taints.
-- Host: systemd unit with `AmbientCapabilities` as above.
-- When running in a container, all host paths are resolved under `--host-root /host`.
+  `scripts/build-static.sh` builds it and checks `file`/`ldd` (static) plus `.BTF` in the embedded
+  object. Release profile: `lto = "thin"`, user-space DWARF stripped, the eBPF package keeps
+  `debug = 2` and `strip = false` so verifier logs stay legible. aarch64 is built in the Lima VM;
+  x86_64-musl on CI's native x86_64 runner (the aarch64 dev VM has no x86_64 cross linker).
+- Host: `scripts/install.sh` installs `/usr/local/bin/oxmoat`,
+  `/etc/oxmoat/{policy.yaml,oxmoat.env}` and `deploy/systemd/oxmoat.service`. The unit is
+  `Type=simple`, `Restart=on-failure`, events to the journal (stdout), with
+  `LimitMEMLOCK=infinity`, `ProtectSystem=strict`, `ProtectHome=read-only`,
+  `NoNewPrivileges=yes`, `ProtectKernelTunables/Modules/Logs`, `RestrictNamespaces`,
+  `MemoryDenyWriteExecute`, and `CapabilityBoundingSet`/`AmbientCapabilities` of
+  `CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`
+  (`CAP_MAC_ADMIN` is not needed for BPF LSM on the 6.8 baseline). It only enables/starts with
+  `--now`; `--uninstall` removes the unit, binary and env file and keeps a modified policy.
+- Kubernetes: `deploy/k8s/` contains the namespace, a no-RBAC ServiceAccount (token not
+  automounted), the policy ConfigMap and a DaemonSet with `hostPID: true`, `privileged: true`,
+  host paths mounted read-only at their real paths, writable `/sys/fs/bpf`, tolerations for all
+  taints, resource limits, a `/oxmoat version` liveness probe and events to stdout.
+  The image is `deploy/Containerfile` (`FROM scratch`, exec-form entrypoint, policy baked in at
+  `/etc/oxmoat/policy.yaml`). `deploy/k8s/*.yaml` is covered by Rust tests (security invariants,
+  ConfigMap policy compilation for both arches).
+- **Deviation:** §3/§10 originally proposed `--host-root /host` for containers. The DaemonSet
+  mounts host paths at their real paths instead (`/etc/kubernetes`, `/var/lib/{etcd,kubelet,
+  containerd,docker}`, `/etc/ssh`), so policy paths, fswatch inode keys and event paths match the
+  host as written, with no rewriting. The container still joins the host pid namespace, so `/proc`
+  and `CONFIG.host_*_ns` are host values.
 
 ---
 
@@ -522,6 +543,10 @@ oxmoat version
 - Every kernel program must pass the verifier on 5.15 and 6.x; loops bounded (`#[unroll]` or
   `bpf_loop` not required — use fixed small bounds).
 - User-space enrichment cache: LRU, 10k entries, entries evicted on `sched_process_exit`.
+- Packaging keeps the same safety rails: the DaemonSet mounts host paths read-only except
+  `/sys/fs/bpf` and never mounts `/`, `/proc`, `/etc` or the repository; the systemd unit runs
+  with `ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges` and only the eBPF
+  capabilities; the image is `scratch` with an exec-form (non-shell) entrypoint.
 
 ---
 
@@ -536,6 +561,8 @@ oxmoat version
 | eBPF programs | `cargo build` of ebpf crate + load test in VM | Linux ≥5.15 with BTF+LSM |
 | Integration | `tests/integration/*.sh` in a Lima/kind VM: cat a PKI file, `kubectl exec`, edit sshd_config, ssh wrong password; assert JSONL | Linux VM / CI |
 | Smoke | `scripts/vm-test.sh`: release agent, `/bin/true`, read a file under `/tmp/oxmoat-smoke`, assert exec+file JSONL with `jq` | Linux VM |
+| CLI | `oxmoat/tests/*.rs` against `CARGO_BIN_EXE_oxmoat`: version, policy check/compile, exit codes | macOS + Linux |
+| Packaging | Rust tests parse `deploy/k8s/*.yaml` (hostPID, capabilities, read-only mounts, policy compiles both arches); vm-test `systemd` and `container-image` scenarios | macOS + Linux VM |
 
 CI: GitHub Actions ubuntu-24.04 (kernel 6.8, BPF LSM requires `lsm=` boot param → integration
 for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration runs directly).
@@ -552,7 +579,10 @@ for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration 
 6. **M5 container paths**: `bpf_d_path` prefix rules (G4).
 7. **M6 ssh auth**: libpam uprobes + correlation (G5).
 8. **M3.5 capability probing & fallback (§14)**: probes, `AttachPlan`, per-method program variants, PerfEventArray fallback; retrofit M1/M2 programs.
-9. **M7 packaging**: musl builds, DaemonSet, systemd, integration tests.
+9. **M7 packaging (done)**: `scripts/build-static.sh` (static musl, embedded eBPF, `.BTF`
+   checked), systemd unit + `scripts/install.sh`, scratch Containerfile + `deploy/k8s`, CLI and
+   manifest tests, CI with a pinned prebuilt `bpf-linker`. `scripts/vm-test.sh` runs the full suite
+   (including `systemd` and `container-image`) with both the release and the static binary.
 
 ---
 

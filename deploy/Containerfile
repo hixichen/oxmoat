@@ -1,0 +1,28 @@
+# Minimal, non-shell agent image. Build from a directory that contains the
+# static binary and the policy:
+#
+#   sudo podman build -f deploy/Containerfile -t localhost/oxmoat:vmtest \
+#     --build-arg BINARY=path/to/oxmoat --build-arg POLICY=policies/default.yaml .
+#
+# (paths are relative to the build context). The image contains only the
+# statically linked agent and its policy: no libc, shell or package manager.
+ARG BINARY=oxmoat
+ARG POLICY=policy.yaml
+
+FROM scratch
+
+ARG BINARY
+ARG POLICY
+
+LABEL org.opencontainers.image.title="oxmoat" \
+      org.opencontainers.image.description="Rust + eBPF runtime security agent" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
+COPY ${BINARY} /oxmoat
+COPY ${POLICY} /etc/oxmoat/policy.yaml
+
+# Root is required for BPF LSM and host tracing. Run with hostPID and the host
+# paths from deploy/k8s/daemonset.yaml (see its comments for the exact mounts).
+USER 0:0
+ENTRYPOINT ["/oxmoat"]
+CMD ["run", "--policy", "/etc/oxmoat/policy.yaml", "--log-format", "json"]

@@ -130,6 +130,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
 
 fn run_agent(args: RunArgs) -> Result<()> {
     logging::init(args.log_format, args.log_level.as_deref())?;
+    logging::log_startup();
     #[cfg(target_os = "linux")]
     {
         let policy = Policy::load(&args.policy)

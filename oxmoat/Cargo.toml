@@ -24,6 +24,10 @@ tokio.workspace = true
 [target.'cfg(target_os = "linux")'.build-dependencies]
 aya-build.workspace = true
 
+[dev-dependencies]
+serde_yaml.workspace = true
+tempfile.workspace = true
+
 [[bin]]
 name = "oxmoat"
 path = "src/main.rs"

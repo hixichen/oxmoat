@@ -1,0 +1,157 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: oxmoat
+  namespace: oxmoat
+  labels:
+    app.kubernetes.io/name: oxmoat
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oxmoat
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 10%
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oxmoat
+      annotations:
+        # Keep the policy in one place: edit the ConfigMap, then roll the
+        # DaemonSet (kubectl rollout restart ds/oxmoat -n oxmoat).
+        oxmoat.dev/policy: oxmoat-policy
+    spec:
+      # Host pid namespace: events must carry host pids, and the agent reads
+      # /proc/<host-pid> for enrichment.
+      hostPID: true
+      serviceAccountName: oxmoat
+      automountServiceAccountToken: false
+      priorityClassName: system-node-critical
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        kubernetes.io/os: linux
+      # Tolerate every taint so the agent runs on control-plane and
+      # custom-tainted nodes as well as workers.
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: oxmoat
+          image: ghcr.io/hixichen/oxmoat:0.1.0
+          imagePullPolicy: IfNotPresent
+          command: ["/oxmoat"]
+          args:
+            - run
+            - --policy
+            - /etc/oxmoat/policy.yaml
+            - --log-format
+            - json
+          # Privileged is required for the full feature set: BPF LSM program
+          # loads (CAP_BPF + CAP_SYS_ADMIN), perf_event_open for tracepoints,
+          # kprobes and uprobes (CAP_PERFMON), reading other processes'
+          # /proc/<pid>/ns and maps (CAP_SYS_PTRACE) and walking host PKI
+          # directories without DAC overrides (CAP_DAC_READ_SEARCH). A
+          # capability-only variant is possible on clusters that forbid
+          # privileged pods; the set above is exactly what the agent needs.
+          securityContext:
+            privileged: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          livenessProbe:
+            exec:
+              command: ["/oxmoat", "version"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: btf
+              mountPath: /sys/kernel/btf
+              readOnly: true
+            - name: debugfs
+              mountPath: /sys/kernel/debug
+              readOnly: true
+            - name: tracing
+              mountPath: /sys/kernel/tracing
+              readOnly: true
+            - name: securityfs
+              mountPath: /sys/kernel/security
+              readOnly: true
+            # Map pins only; no host system directory is mounted read-write.
+            - name: bpf
+              mountPath: /sys/fs/bpf
+            - name: kube
+              mountPath: /etc/kubernetes
+              readOnly: true
+            - name: etcd
+              mountPath: /var/lib/etcd
+              readOnly: true
+            - name: kubelet
+              mountPath: /var/lib/kubelet
+              readOnly: true
+            - name: containerd
+              mountPath: /var/lib/containerd
+              readOnly: true
+            - name: docker
+              mountPath: /var/lib/docker
+              readOnly: true
+            - name: ssh
+              mountPath: /etc/ssh
+              readOnly: true
+            - name: policy
+              mountPath: /etc/oxmoat
+              readOnly: true
+      volumes:
+        - name: btf
+          hostPath:
+            path: /sys/kernel/btf
+            type: Directory
+        - name: debugfs
+          hostPath:
+            path: /sys/kernel/debug
+            type: Directory
+        - name: tracing
+          hostPath:
+            path: /sys/kernel/tracing
+            type: Directory
+        - name: securityfs
+          hostPath:
+            path: /sys/kernel/security
+            type: Directory
+        - name: bpf
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        - name: kube
+          hostPath:
+            path: /etc/kubernetes
+            type: DirectoryOrCreate
+        - name: etcd
+          hostPath:
+            path: /var/lib/etcd
+            type: DirectoryOrCreate
+        - name: kubelet
+          hostPath:
+            path: /var/lib/kubelet
+            type: DirectoryOrCreate
+        - name: containerd
+          hostPath:
+            path: /var/lib/containerd
+            type: DirectoryOrCreate
+        - name: docker
+          hostPath:
+            path: /var/lib/docker
+            type: DirectoryOrCreate
+        - name: ssh
+          hostPath:
+            path: /etc/ssh
+            type: Directory
+        - name: policy
+          configMap:
+            name: oxmoat-policy

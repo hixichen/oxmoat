@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use super::*;
 use crate::syscalls::Arch;
 
@@ -352,20 +350,39 @@ files:
 
 #[test]
 fn example_policies_compile_for_both_arches() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
-    for name in [
-        "default.yaml",
-        "k8s-control-plane.yaml",
-        "test-smoke.yaml",
-        "test-enforce.yaml",
-        "test-kill.yaml",
+    // Embedded with include_str! so the files are tracked compile inputs; tests
+    // must not read the workspace at runtime (blaze runs them in a sandbox).
+    for (name, text) in [
+        (
+            "default.yaml",
+            include_str!("../../../policies/default.yaml"),
+        ),
+        (
+            "k8s-control-plane.yaml",
+            include_str!("../../../policies/k8s-control-plane.yaml"),
+        ),
+        (
+            "test-smoke.yaml",
+            include_str!("../../../policies/test-smoke.yaml"),
+        ),
+        (
+            "test-enforce.yaml",
+            include_str!("../../../policies/test-enforce.yaml"),
+        ),
+        (
+            "test-kill.yaml",
+            include_str!("../../../policies/test-kill.yaml"),
+        ),
+        (
+            "test-container-paths.yaml",
+            include_str!("../../../policies/test-container-paths.yaml"),
+        ),
     ] {
-        let path = dir.join(name);
-        let policy = Policy::load(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        let policy = Policy::from_yaml_str(text).unwrap_or_else(|err| panic!("{name}: {err}"));
         for arch in Arch::ALL {
             policy
                 .compile(arch)
-                .unwrap_or_else(|err| panic!("{} ({arch}): {err}", path.display()));
+                .unwrap_or_else(|err| panic!("{name} ({arch}): {err}"));
         }
     }
 }

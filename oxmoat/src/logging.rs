@@ -8,6 +8,65 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use tracing_subscriber::EnvFilter;
 
+/// Build facts recorded by `build.rs` for the startup line and `version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub git: &'static str,
+    pub commit: &'static str,
+    pub target: &'static str,
+    pub statically_linked: bool,
+}
+
+/// Collected at compile time. `build.rs` falls back to `"unknown"` outside a
+/// git checkout (CI tarballs).
+#[must_use]
+pub fn build_info() -> BuildInfo {
+    BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        git: env!("OXMOAT_GIT_DESCRIBE"),
+        commit: env!("OXMOAT_GIT_COMMIT"),
+        target: env!("OXMOAT_TARGET"),
+        statically_linked: env!("OXMOAT_STATIC") == "true",
+    }
+}
+
+/// One-line startup summary: version, git describe/commit, target triple and
+/// linkage. Pure so it is unit-tested without a subscriber.
+#[must_use]
+pub fn startup_line(info: &BuildInfo) -> String {
+    format!(
+        "oxmoat {} ({} @ {}, target {}, {})",
+        info.version,
+        info.git,
+        info.commit,
+        info.target,
+        if info.statically_linked {
+            "static"
+        } else {
+            "dynamic"
+        }
+    )
+}
+
+/// Emit the startup INFO line with structured fields.
+pub fn log_startup() {
+    let info = build_info();
+    tracing::info!(
+        version = info.version,
+        git = info.git,
+        commit = info.commit,
+        target = info.target,
+        linkage = if info.statically_linked {
+            "static"
+        } else {
+            "dynamic"
+        },
+        "{}",
+        startup_line(&info)
+    );
+}
+
 /// Log record format selected by `--log-format`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lower")]
@@ -110,6 +169,36 @@ mod tests {
         assert!(!ansi_enabled(LogFormat::Text, false));
         assert!(!ansi_enabled(LogFormat::Json, true));
         assert!(!ansi_enabled(LogFormat::Json, false));
+    }
+
+    #[test]
+    fn startup_line_carries_build_facts() {
+        let info = BuildInfo {
+            version: "1.2.3",
+            git: "v1.2.3-4-gabc123-dirty",
+            commit: "abc1234",
+            target: "aarch64-unknown-linux-musl",
+            statically_linked: true,
+        };
+        assert_eq!(
+            startup_line(&info),
+            "oxmoat 1.2.3 (v1.2.3-4-gabc123-dirty @ abc1234, target aarch64-unknown-linux-musl, static)"
+        );
+    }
+
+    #[test]
+    fn startup_line_marks_dynamic_linkage() {
+        let info = BuildInfo {
+            version: "0.1.0",
+            git: "unknown",
+            commit: "unknown",
+            target: "x86_64-unknown-linux-gnu",
+            statically_linked: false,
+        };
+        assert_eq!(
+            startup_line(&info),
+            "oxmoat 0.1.0 (unknown @ unknown, target x86_64-unknown-linux-gnu, dynamic)"
+        );
     }
 
     #[test]

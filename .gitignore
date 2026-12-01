@@ -1,1 +1,3 @@
 /target
+# blaze temp outputs if a build is run without -o
+.*.bstd-new

@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BPF_LINKER_VERSION: v0.13.0
+  # Prebuilt release assets, pinned by version and sha256 (not cargo install).
+  BPF_LINKER_SHA_X86_64: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+  BPF_LINKER_SHA_AARCH64: 248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+
+jobs:
+  test:
+    name: fmt, clippy and tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Install nightly and bpf-linker (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd
+          rustup toolchain install nightly --profile minimal
+          asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          curl -fsSL -o "/tmp/$asset" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER_VERSION/$asset"
+          echo "$BPF_LINKER_SHA_X86_64  /tmp/$asset" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar --zstd -xOf "/tmp/$asset" bpf-linker >"$HOME/.cargo/bin/bpf-linker"
+          chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+          bpf-linker --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+  static-musl:
+    name: static musl (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            sha: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            sha: 248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains, musl and bpf-linker
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools zstd
+          arch="$(uname -m)"
+          asset="bpf-linker-${arch}-unknown-linux-musl.tar.zst"
+          curl -fsSL -o "/tmp/$asset" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER_VERSION/$asset"
+          echo "${{ matrix.sha }}  /tmp/$asset" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar --zstd -xOf "/tmp/$asset" bpf-linker >"$HOME/.cargo/bin/bpf-linker"
+          chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+          bpf-linker --version
+
+      - name: Build static binary
+        run: ./scripts/build-static.sh --target "${{ matrix.target }}"
+
+      - name: Verify static binary
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/oxmoat"
+          file "$bin" | tee /tmp/file.txt
+          grep -q 'statically linked' /tmp/file.txt
+          if ldd "$bin"; then
+            echo "expected ldd to reject the static binary" >&2
+            exit 1
+          fi
+          "$bin" version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxmoat-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/oxmoat
+          if-no-files-found: error
+
+  # Optional image build on the native x86_64 runner (no eBPF execution here).
+  container:
+    name: container image (x86_64)
+    needs: static-musl
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: oxmoat-x86_64-unknown-linux-musl
+          path: dist
+
+      - name: Build the scratch image
+        run: |
+          set -euo pipefail
+          chmod 0755 dist/oxmoat
+          docker build -f deploy/Containerfile -t oxmoat:ci \
+            --build-arg BINARY=dist/oxmoat \
+            --build-arg POLICY=policies/default.yaml .
+          docker image inspect oxmoat:ci --format '{{.Id}} {{.Config.Entrypoint}}'

@@ -128,16 +128,33 @@ after the storm): **release 47.2 MiB RSS + 3.0 MiB BPF = 50.2 MiB**, **static
 12.9 + 3.0 = 15.9 MiB**; flat under load (the full M11 vm-test suite, 52/52 PASS). Both remain inside the 64 MiB goal and far
 inside the 256 MiB hard limit.
 
-## 7. Performance and soak (M10)
+## 7. Performance and soak (M10, re-measured in M12)
+
+M12 hot-path changes: no `sys_enter` attach without a syscall rule; no task-flags
+probe in audit mode; no container path walk or `f_path.dentry` read when
+`CONFIG.has_container_rules == 0`; fentry for observe-only file plans. Measured on
+6.8 aarch64, release, `test-smoke`, `PERF_RUNS=7`:
+
+| Benchmark | M10 | M12 |
+|---|---|---|
+| syscall loop | +7.0 % | ≈0 % (6.6 % in one run; `sys_enter` is not attached) |
+| open/close | +42.3 % | **13–21 %** (29 % if observe is forced onto LSM) |
+| fork+exec | −10.0 % (noise) | 3.1 % |
+
+Per program (`bpf_stats_enabled`): `file_open_fentry` ≈102 ns per
+non-matching open; the remaining open overhead is the hook call itself. Cgroup
+programs verify at 36k–41k instructions. The 5 % open budget is still missed; see
+DESIGN §11.1 and `testbed/compare-tetragon.sh`.
+
 
 `testbed/perf.sh` (6.8 aarch64, glibc release, 4 CPUs, median of 5 runs; `syscall` =
 200k `getpid`, `open` = 200k open/close, `exec` = 300 fork+exec+wait):
 
 | Benchmark | Baseline | With agent | Overhead |
 |---|---|---|---|
-| syscall loop | measured per run | measured per run | **+7.0 %** |
-| open/close loop | measured per run | measured per run | **+42.3 %** |
-| fork+exec loop | measured per run | measured per run | **−10.0 %** (noise) |
+| syscall loop | measured per run | measured per run | **+7.0 %** (M10) / ≈0 % (M12) |
+| open/close loop | measured per run | measured per run | **+42.3 %** (M10) / **13.4 %** (M12) |
+| fork+exec loop | measured per run | measured per run | **−10.0 %** (noise) / 3.1 % (M12) |
 
 Event throughput: **22,377 events/s**, 0 ring-buffer drops. Agent at the time of the run:
 51.4 MiB RSS + 3.0 MiB BPF memlock = **54.6 MiB**. The `open` micro-benchmark exceeds the 5 %
@@ -149,3 +166,29 @@ low hundreds of nanoseconds; the real workload test is `testbed/benign.sh`.
 `testbed/soak.sh 15` (15 min, 4 KiB pages, 101 samples): RSS +720 KiB, fds +0, BPF memlock +0
 between the first and second half medians; **0 drops** at the nominal rate; no restart. Verdict:
 plateau (well inside the ±2 MiB allocator variance), no leak.
+
+
+## 8. M12 features
+
+| Feature | State | Bound |
+|---|---|---|
+| 32-bit compat syscall guard | `TIF_32BIT`/`TIF_IA32` check on `task_struct.thread_info.flags`; one `compat_syscall` event; built-in `builtin-no-32bit`; `COMPAT_ENFORCE[1]` | one 8-byte map entry and ~1 probe read per syscall; the `i386`/`arm` tables (≈860 entries) are gone |
+| Cgroup egress/device enforcement | `AgentConfig egress:`/`devices:`; programs attached to one explicit cgroup v2 directory via `bpf_link` | 64 egress rules / 32 device rules (Array maps), sampled events |
+| Exec-session audit | `exec_session_id` on every exec in a `container_exec` subtree | session map bounded by tracked processes, entries removed on exit |
+| Preflight | `testbed/preflight.sh`, compared with `doctor` in `run.sh` | read-only, no allocation |
+| Tetragon baseline | `testbed/compare-tetragon.sh`, pinned v1.4.0 + sha256 | opt-in, mktemp dir, SIGINT + removal |
+
+M12 memory (6.8, `memory` scenario, flat after the storm): **release 45.2 MiB RSS +
+3.0 MiB BPF = 48.2 MiB**, **static 13.1 + 3.0 = 16.1 MiB**. Both inside the 64 MiB
+goal.
+
+M12 follow-up (64-bit only, DESIGN §23): the i386/AArch32 tables (~860 static
+entries, ≈30 KiB of user `.rodata`) are gone. On the 6.8 dev VM, static binary
+**19,419,960 → 19,596,512 B**; the embedded eBPF object **4,405,000 → 4,516,360 B**,
+of which loaded `.text` is only **10,464 → 13,928 B** (the rest is BTF/DWARF metadata
+that never enters the kernel). Idle user RSS with the default audit policy, 5 s
+after start: **14,052 → 14,020 KiB** (allocator noise, no measurable growth).
+
+Tetragon v1.4.0 comparison (same VM/workload/policy, `testbed/compare-tetragon.sh`):
+Tetragon 123.0 MiB RSS + 64.1 MiB BPF, +61 % open / +37 % exec, 457 records;
+Oxmoat 45.5 MiB RSS + 3.0 MiB BPF, +24 % open / +5 % exec, 218 records.

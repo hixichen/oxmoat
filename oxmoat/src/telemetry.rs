@@ -54,6 +54,9 @@ pub struct KernelCounters {
     pub blocked: u64,
     pub killed: u64,
     pub matched: u64,
+    pub cgroup_egress: u64,
+    pub cgroup_device: u64,
+    pub cgroup_denied: u64,
 }
 
 /// Runtime mode view updated on a switch.
@@ -83,7 +86,7 @@ pub struct Telemetry {
     http_requests: Mutex<BTreeMap<(String, u16), u64>>,
     drift: Mutex<BTreeMap<(String, String), u64>>,
     escape: Mutex<BTreeMap<String, u64>>,
-    mode_switches: AtomicU64,
+    mode_switches: Mutex<BTreeMap<String, u64>>,
     watched_inodes: AtomicU64,
     ports_listening: AtomicU64,
     ports_unexpected: AtomicU64,
@@ -112,7 +115,7 @@ impl Telemetry {
             http_requests: Mutex::new(BTreeMap::new()),
             drift: Mutex::new(BTreeMap::new()),
             escape: Mutex::new(BTreeMap::new()),
-            mode_switches: AtomicU64::new(0),
+            mode_switches: Mutex::new(BTreeMap::new()),
             watched_inodes: AtomicU64::new(0),
             ports_listening: AtomicU64::new(0),
             ports_unexpected: AtomicU64::new(0),
@@ -218,21 +221,35 @@ impl Telemetry {
         if event.would_block {
             self.would_block.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(rule) = &event.rule {
-            let verdict = if event.action == Action::Blocked {
-                "blocked"
-            } else if event.would_block {
-                "would_block"
-            } else {
-                "observed"
-            };
-            let mut verdicts = self
-                .verdicts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *verdicts
-                .entry((rule.clone(), verdict.to_owned()))
-                .or_insert(0) += 1;
+        // Verdicts are policy-rule outcomes only. Agent lifecycle events
+        // (`started`, `capabilities`, `break_glass`, ...), drift/escape/port
+        // observations and the sampled cgroup events are not per-rule verdicts
+        // and must not be counted under their names.
+        let verdict_event = matches!(
+            event.kind,
+            EventKind::Syscall
+                | EventKind::CompatSyscall
+                | EventKind::File
+                | EventKind::Exec
+                | EventKind::ContainerExec
+        );
+        if verdict_event {
+            if let Some(rule) = &event.rule {
+                let verdict = if event.action == Action::Blocked {
+                    "blocked"
+                } else if event.would_block {
+                    "would_block"
+                } else {
+                    "observed"
+                };
+                let mut verdicts = self
+                    .verdicts
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                *verdicts
+                    .entry((rule.clone(), verdict.to_owned()))
+                    .or_insert(0) += 1;
+            }
         }
         match event.kind {
             EventKind::ProcessDrift => {
@@ -267,8 +284,14 @@ impl Telemetry {
         *counters.entry((path.to_owned(), code)).or_insert(0) += 1;
     }
 
-    pub fn record_mode_switch(&self) {
-        self.mode_switches.fetch_add(1, Ordering::Relaxed);
+    /// Record one runtime mode switch. `scope` is `agent`, a policy name, or
+    /// `break_glass` (DESIGN §16.1; break-glass is a mode switch too).
+    pub fn record_mode_switch(&self, scope: &str) {
+        let mut switches = self
+            .mode_switches
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *switches.entry(scope.to_owned()).or_insert(0) += 1;
     }
 
     pub fn set_watched_inodes(&self, count: u64) {
@@ -439,10 +462,40 @@ impl Telemetry {
             sink_errors,
         );
         registry.counter(
+            "oxmoat_kernel_blocked_total",
+            "Kernel enforcement verdicts that denied the operation.",
+            &[],
+            kernel.blocked,
+        );
+        registry.counter(
+            "oxmoat_kernel_killed_total",
+            "Kernel enforcement verdicts that sent SIGKILL.",
+            &[],
+            kernel.killed,
+        );
+        registry.counter(
             "oxmoat_kernel_events_total",
             "Events recorded by the kernel STATS map.",
             &[],
             kernel.events,
+        );
+        registry.counter(
+            "oxmoat_cgroup_egress_total",
+            "Cgroup egress decisions recorded by the kernel STATS map.",
+            &[],
+            kernel.cgroup_egress,
+        );
+        registry.counter(
+            "oxmoat_cgroup_device_total",
+            "Cgroup device decisions recorded by the kernel STATS map.",
+            &[],
+            kernel.cgroup_device,
+        );
+        registry.counter(
+            "oxmoat_cgroup_denied_total",
+            "Cgroup decisions that denied the operation.",
+            &[],
+            kernel.cgroup_denied,
         );
         registry.counter(
             "oxmoat_kernel_matches_total",
@@ -450,26 +503,24 @@ impl Telemetry {
             &[],
             kernel.matched,
         );
-        registry.counter(
-            "oxmoat_verdicts_total",
-            "Policy verdicts by rule and action.",
-            &[("action", "blocked"), ("rule", "kernel")],
-            kernel.blocked,
-        );
-        registry.counter(
-            "oxmoat_verdicts_total",
-            "Policy verdicts by rule and action.",
-            &[("action", "killed"), ("rule", "kernel")],
-            kernel.killed,
-        );
         let verdicts = self
             .verdicts
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if verdicts.is_empty() {
+            // Keep the family visible before the first verdict. It is a
+            // sentinel, not a rule: `rule="none"` never appears on an event.
+            registry.counter(
+                "oxmoat_verdicts_total",
+                "Policy verdicts by rule and action (`rule=none` before the first verdict).",
+                &[("rule", "none"), ("action", "observed")],
+                0,
+            );
+        }
         for ((rule, action), count) in verdicts.iter() {
             registry.counter(
                 "oxmoat_verdicts_total",
-                "Policy verdicts by rule and action.",
+                "Policy verdicts by rule and action (`rule=none` before the first verdict).",
                 &[("rule", rule), ("action", action)],
                 *count,
             );
@@ -594,12 +645,29 @@ impl Telemetry {
             &[("reason", "load")],
             facts.policy_load_errors,
         );
-        registry.counter(
-            "oxmoat_mode_switches_total",
-            "Runtime mode switches.",
-            &[("scope", "agent")],
-            self.mode_switches.load(Ordering::Relaxed),
-        );
+        {
+            let switches = self
+                .mode_switches
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if switches.is_empty() {
+                registry.counter(
+                    "oxmoat_mode_switches_total",
+                    "Runtime mode switches by scope.",
+                    &[("scope", "agent")],
+                    0,
+                );
+            } else {
+                for (scope, count) in switches.iter() {
+                    registry.counter(
+                        "oxmoat_mode_switches_total",
+                        "Runtime mode switches by scope.",
+                        &[("scope", scope)],
+                        *count,
+                    );
+                }
+            }
+        }
         let port_counts = self
             .port_counts
             .lock()
@@ -732,6 +800,7 @@ fn unix_now() -> u64 {
 fn kind_name(kind: EventKind) -> &'static str {
     match kind {
         EventKind::Syscall => "syscall",
+        EventKind::CompatSyscall => "compat_syscall",
         EventKind::File => "file",
         EventKind::Exec => "exec",
         EventKind::ContainerExec => "container_exec",
@@ -743,6 +812,8 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::ContainerEscape => "container_escape",
         EventKind::PortListen => "port_listen",
         EventKind::PortClose => "port_close",
+        EventKind::Egress => "egress",
+        EventKind::Device => "device",
     }
 }
 
@@ -834,13 +905,25 @@ mod tests {
             killed: 0,
             events: 0,
             matched: 0,
+            cgroup_egress: 4,
+            cgroup_device: 5,
+            cgroup_denied: 3,
         });
         let text = telemetry.render_metrics();
         assert!(text.contains("oxmoat_build_info{commit=\"abc1234\""));
         assert!(text.contains("oxmoat_events_total{action=\"observed\",kind=\"exec\",severity=\"info\",source=\"tracepoint\"} 1"));
         assert!(text.contains("oxmoat_events_dropped_total{reason=\"ringbuf\"} 2"));
         assert!(text.contains("oxmoat_events_dropped_total{reason=\"rate_limit\"} 3"));
-        assert!(text.contains("oxmoat_verdicts_total{action=\"blocked\",rule=\"kernel\"} 1"));
+        assert!(text.contains("oxmoat_kernel_blocked_total 1"));
+        assert!(text.contains("oxmoat_cgroup_egress_total 4"));
+        assert!(text.contains("oxmoat_cgroup_device_total 5"));
+        assert!(text.contains("oxmoat_cgroup_denied_total 3"));
+        assert!(!text.contains("oxmoat_verdicts_total{action=\"blocked\",rule=\"kernel\"}"));
+        telemetry.record_mode_switch("agent");
+        telemetry.record_mode_switch("break_glass");
+        let text = telemetry.render_metrics();
+        assert!(text.contains("oxmoat_mode_switches_total{scope=\"agent\"} 1"));
+        assert!(text.contains("oxmoat_mode_switches_total{scope=\"break_glass\"} 1"));
         assert!(text.contains(
             "oxmoat_attach_method{degraded=\"false\",feature=\"files\",method=\"lsm\"} 1"
         ));

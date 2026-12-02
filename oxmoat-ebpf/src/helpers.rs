@@ -11,9 +11,10 @@ use aya_ebpf::helpers::{
 };
 use aya_ebpf::maps::ring_buf::RingBufEntry;
 use oxmoat_common::{
-    arch_kind, consts, header_flags, is_agent as is_agent_tgid, may_enforce, rule_enforces,
-    scope_matches, stats, transport, unpack_enforcement, Action, Config, EventHeader, EventKind,
-    InodeKey, KernelOffsets, Scope, TokenBucket, WatchRule, FNV_OFFSET1, FNV_OFFSET2, FNV_PRIME,
+    arch_kind, consts, header_flags, is_agent as is_agent_tgid, may_enforce, rule_action,
+    rule_enforces, scope_matches, stats, transport, unpack_enforcement, Action, Config,
+    EventHeader, EventKind, InodeKey, KernelOffsets, Scope, TokenBucket, WatchRule, FNV_OFFSET1,
+    FNV_OFFSET2, FNV_PRIME,
 };
 
 /// Borrow `CONFIG[0]` in place instead of copying the 128-byte struct onto the
@@ -91,6 +92,21 @@ pub(crate) fn read_comm(base: *const u8, offset: u32, out: &mut [u8; 16]) -> boo
     let source = base.wrapping_add(offset as usize);
     // `bpf_probe_read_kernel_str_bytes` always NUL-terminates `out`; the
     // returned slice is unused because callers read the array.
+    unsafe { bpf_probe_read_kernel_str_bytes(source, out) }.is_ok()
+}
+
+/// Copy a NUL-terminated kernel string reached through a pointer field at
+/// `offset` into `out`. Fails closed (returns false, leaves `out` untouched)
+/// when the offset or pointer is missing.
+#[inline(always)]
+pub(crate) fn read_kernel_str<const N: usize>(
+    base: *const u8,
+    offset: u32,
+    out: &mut [u8; N],
+) -> bool {
+    let Some(source) = read_ptr(base, offset) else {
+        return false;
+    };
     unsafe { bpf_probe_read_kernel_str_bytes(source, out) }.is_ok()
 }
 
@@ -737,6 +753,23 @@ pub(crate) fn event_key() -> (u64, u64) {
     }
 }
 
+/// Look up the watch rule for a dentry's *parent* directory only.
+///
+/// Used by `file_open` after the file inode missed: the file's inode has
+/// already been resolved, so re-reading it in `watch_dentry` would be duplicate
+/// work. The parent rule catches a file created/replaced after the last inode
+/// rescan (PKI rotation).
+#[inline(always)]
+pub(crate) fn watch_parent(dentry: *const u8, offsets: &KernelOffsets) -> Option<WatchRule> {
+    let parent = read_ptr(dentry, offsets.dentry_d_parent)?;
+    let inode = read_ptr(parent, offsets.dentry_d_inode)?;
+    if !set_inode_key(inode, offsets) {
+        return None;
+    }
+    save_event_key();
+    watch_rule_current()
+}
+
 /// Look up the watch rule for a dentry's inode, then for its parent directory.
 #[inline(always)]
 pub(crate) fn watch_dentry(dentry: *const u8, offsets: &KernelOffsets) -> Option<WatchRule> {
@@ -818,6 +851,53 @@ pub(crate) fn verdict(blocked: bool) -> i32 {
     }
 }
 
+/// Whether the current task used the 32-bit compat ABI (DESIGN §23.2).
+///
+/// Reads `task_struct.thread_info.flags` and tests the arch's `TIF_32BIT` /
+/// `TIF_IA32` bit. A missing BTF offset or `CONFIG.compat_flag == 0` disables
+/// detection; the agent then reports the guard as unavailable at startup.
+#[inline(never)]
+pub(crate) fn is_compat(config: &Config) -> bool {
+    if config.compat_flag == 0 || !KernelOffsets::is_present(config.offsets.task_thread_info_flags)
+    {
+        return false;
+    }
+    let flags = read_u32(current_task(), config.offsets.task_thread_info_flags).unwrap_or(0);
+    flags & config.compat_flag != 0
+}
+
+/// Whether the built-in `builtin-no-32bit` guard denies the current task's
+/// compat syscall right now: enforce mode, break-glass clear, safety rails,
+/// selector scope and the policy mask all have to agree (DESIGN §23.2).
+///
+/// This is the same decision as every other rule; there is no per-number
+/// compat table. Callers are the syscall LSM/fmod shells and the override
+/// probe, so the guard can only veto syscalls that reach one of those hooks.
+#[inline(always)]
+pub(crate) fn compat_guard_enforces(config: &Config) -> bool {
+    if !enforcement_possible(config) || !is_compat(config) {
+        return false;
+    }
+    match crate::COMPAT_ENFORCE.get_ptr(0) {
+        Some(value) => {
+            let (action, scope, bits) = unpack_enforcement(unsafe { *value });
+            action == rule_action::BLOCK
+                && rule_scope_allows(config, scope)
+                && policy_enforces(bits)
+        }
+        None => false,
+    }
+}
+
+/// Cheap precondition for `enforcement_active`: global mode and break-glass
+/// only, no task dereference. False in the default audit mode.
+#[inline(always)]
+pub(crate) fn enforcement_possible(config: &Config) -> bool {
+    config.mode == oxmoat_common::Mode::Enforce as u8
+        && config.break_glass == 0
+        && enforcement_active(config)
+}
+
 /// Whether the mandatory safety rails allow a verdict right now (DESIGN §5.3).
 #[inline(always)]
 pub(crate) fn enforcement_active(config: &Config) -> bool {
@@ -894,6 +974,9 @@ pub(crate) fn read_user_str(src: u64, out: &mut [u8; consts::SYSCALL_STR_BYTES])
     if src == 0 {
         return 0;
     }
+    // TBI/MTE tagged pointers (arm64) carry an address tag in the top byte;
+    // `bpf_probe_read_user*` requires the untagged address (DESIGN §23.6).
+    let src = src & 0x00ff_ffff_ffff_ffff;
     match unsafe { bpf_probe_read_user_str_bytes(src as *const u8, out) } {
         Ok(bytes) => bytes.len().min(out.len()),
         Err(_) => {
@@ -939,6 +1022,21 @@ pub(crate) fn syscall_nr_from_regs(regs: *const u8, config: &Config) -> Option<u
 pub(crate) fn bump_if(counter: u32, cond: bool) {
     if let Some(ptr) = crate::STATS.get_ptr_mut(counter) {
         unsafe { *ptr = (*ptr).wrapping_add(cond as u64) };
+    }
+}
+
+/// Increment a `STATS` counter for the current CPU and return the new value
+/// (used by the sampled cgroup events).
+#[inline(always)]
+pub(crate) fn bump_count(counter: u32) -> u64 {
+    if let Some(ptr) = crate::STATS.get_ptr_mut(counter) {
+        // SAFETY: per-CPU value owned by this CPU.
+        unsafe {
+            *ptr = (*ptr).wrapping_add(1);
+            *ptr
+        }
+    } else {
+        0
     }
 }
 

@@ -3,12 +3,17 @@
 
 use core::ffi::c_void;
 
-use oxmoat_common::{exec_flags, rule_action, stats, Action, EventKind, ExecEvent};
+use oxmoat_common::{exec_flags, header_flags, rule_action, stats, Action, EventKind, ExecEvent};
 
 use crate::helpers;
 
 #[inline(always)]
-pub(crate) fn emit_bprm_exec(source: u8, ctx: *mut c_void, can_block: bool) -> bool {
+pub(crate) fn emit_bprm_exec(
+    bprm: *const u8,
+    source: u8,
+    ctx: *mut c_void,
+    can_block: bool,
+) -> bool {
     if helpers::is_agent() {
         return false;
     }
@@ -28,6 +33,12 @@ pub(crate) fn emit_bprm_exec(source: u8, ctx: *mut c_void, can_block: bool) -> b
     event.vpid = 0;
     helpers::zero_bytes(&mut event.parent_comm);
     helpers::zero_bytes(&mut event.filename);
+    helpers::zero_bytes(&mut event.interp);
+    if !bprm.is_null() {
+        // `linux_binprm.interp` is the binfmt_misc/qemu-user interpreter; the
+        // filename stays the original binary (DESIGN §23.7).
+        let _ = helpers::read_kernel_str(bprm, offsets.bprm_interp, &mut event.interp);
+    }
     if let Some(vpid) = helpers::task_vpid(task, offsets) {
         event.vpid = vpid;
     }
@@ -46,6 +57,9 @@ pub(crate) fn emit_bprm_exec(source: u8, ctx: *mut c_void, can_block: bool) -> b
         && helpers::policy_enforces(config.container_exec_policy_bits)
         && helpers::enforcement_active(config);
     event.hdr.action = Action::Observed as u8 + blocked as u8;
+    if blocked {
+        event.hdr.flags |= header_flags::ENFORCED_RULE;
+    }
     helpers::bump_if(stats::BLOCKED, blocked);
     helpers::bump(stats::EXEC);
     helpers::commit_with_context(entry, ctx);

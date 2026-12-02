@@ -10,7 +10,7 @@ use aya_ebpf::programs::{LsmContext, ProbeContext};
 use aya_ebpf::EbpfContext;
 use oxmoat_common::{event_source, lsm_class, rule_action, stats, EPERM};
 
-use crate::enforce_core::lsm_verdict;
+use crate::enforce_core::{compat_verdict, lsm_verdict};
 use crate::helpers;
 
 /// `PTRACE_MODE_ATTACH` bit. The same LSM hook also gates `/proc/<pid>/ns/*`
@@ -22,7 +22,9 @@ const PTRACE_MODE_ATTACH: u64 = 0x02;
 #[inline(always)]
 pub fn ptrace_access_check_lsm(ctx: LsmContext) -> i32 {
     if ctx.arg::<u64>(1) & PTRACE_MODE_ATTACH == 0 {
-        return 0;
+        // Still evaluate the 32-bit guard: a compat task touching another
+        // task's namespaces is exactly the anomalous case it covers.
+        return compat_verdict();
     }
     lsm_verdict(lsm_class::PTRACE)
 }

@@ -13,7 +13,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 OUT="${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/oxmoat-targets.XXXXXX")}"
 mkdir -p "$OUT"
 want=" $* "
-printf 'target\tkernel\tlsm_bpf\tbtf\tdoctor\tload_all\tsuite_pass\tsuite_skip\tsuite_fail\n' > "$OUT/summary.tsv"
+printf 'target\tkernel\tlsm_bpf\tbtf\tdoctor\tload_all\tpreflight\tsuite_pass\tsuite_skip\tsuite_fail\n' > "$OUT/summary.tsv"
 # Inner commands get </dev/null: limactl reads stdin and would swallow the target list.
 while read -r id vm token _; do
   [ "$#" -eq 0 ] || [[ "$want" == *" $id "* ]] || continue

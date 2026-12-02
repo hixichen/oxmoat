@@ -7,8 +7,8 @@
 use core::ffi::c_void;
 
 use oxmoat_common::{
-    consts, file_event_op, file_op, fmode, rule_action, setattr_op, stats, Action, EventKind,
-    FileEvent, KernelOffsets, WatchRule, CONTAINER_RULE_ID_BASE,
+    consts, file_event_op, file_op, fmode, header_flags, rule_action, setattr_op, stats, Action,
+    EventKind, FileEvent, KernelOffsets, WatchRule, CONTAINER_RULE_ID_BASE,
 };
 
 use crate::helpers;
@@ -32,10 +32,16 @@ pub(crate) fn file_open_impl(
     } else {
         file_event_op::READ
     };
-    let deny = can_block && helpers::enforcement_active(config);
+    // In audit mode (the default) no verdict can fire: skip the task_flags
+    // probe read that `enforcement_active` would do on every open.
+    let deny = can_block && helpers::enforcement_possible(config);
     let mut blocked = handle_file(file, op, source, ctx, deny).unwrap_or(false);
-    if let Some(dentry) = dentry_from_file(file, &config.offsets) {
-        blocked |= check_container(dentry, op, source, ctx, deny);
+    // Only read `file->f_path.dentry` when in-container path rules exist: this
+    // is the hottest hook and the read was pure overhead on host-only nodes.
+    if config.has_container_rules != 0 {
+        if let Some(dentry) = dentry_from_file(file, &config.offsets) {
+            blocked |= check_container(dentry, op, source, ctx, deny);
+        }
     }
     blocked
 }
@@ -54,7 +60,9 @@ pub(crate) fn inode_rename_impl(
     let Some(config) = helpers::config_ref() else {
         return false;
     };
-    let deny = can_block && helpers::enforcement_active(config);
+    // In audit mode (the default) no verdict can fire: skip the task_flags
+    // probe read that `enforcement_active` would do on every open.
+    let deny = can_block && helpers::enforcement_possible(config);
     let mut blocked = handle_dentry_with(
         old_dentry,
         core::ptr::null(),
@@ -92,7 +100,9 @@ pub(crate) fn path_chmod_impl(
         return false;
     };
     let offsets = &config.offsets;
-    let deny = can_block && helpers::enforcement_active(config);
+    // In audit mode (the default) no verdict can fire: skip the task_flags
+    // probe read that `enforcement_active` would do on every open.
+    let deny = can_block && helpers::enforcement_possible(config);
     let Some(dentry) = dentry_from_path(path, offsets) else {
         return false;
     };
@@ -135,11 +145,25 @@ pub(crate) fn handle_file(
             return Some(emit_matched(op, dev, ino, rule, None, source, ctx, deny));
         }
     }
-    // Not the file itself: try the containing directory.
+    // The file's inode missed. A file created or replaced after the last
+    // rescan (cert rotation) is still covered by its watched parent directory;
+    // skip the duplicate inode read in `watch_dentry`.
     let dentry = dentry_from_file(file, offsets)?;
-    let rule = helpers::watch_dentry(dentry, offsets)?;
+    let rule = helpers::watch_parent(dentry, offsets)?;
     let (dev, ino) = helpers::event_key();
-    Some(emit_matched(op, dev, ino, rule, None, source, ctx, deny))
+    // Carry the file name: `dev/ino` is the parent directory, so user space
+    // joins the resolved parent with this name (a read after cert rotation
+    // must still report ca.key, not the directory).
+    Some(emit_matched(
+        op,
+        dev,
+        ino,
+        rule,
+        Some(dentry),
+        source,
+        ctx,
+        deny,
+    ))
 }
 
 #[inline(always)]
@@ -215,7 +239,9 @@ pub(crate) fn handle_dentry(
         return None;
     }
     let config = helpers::config_ref()?;
-    let deny = can_block && helpers::enforcement_active(config);
+    // In audit mode (the default) no verdict can fire: skip the task_flags
+    // probe read that `enforcement_active` would do on every open.
+    let deny = can_block && helpers::enforcement_possible(config);
     handle_dentry_with(dentry, dir, op, source, ctx, deny)
 }
 
@@ -264,6 +290,10 @@ pub(crate) fn emit_matched(
     // Branchless: a second `if blocked` arm in every emit path multiplies the
     // verifier states of the large LSM hooks (DESIGN §19.1).
     event.hdr.action = Action::Observed as u8 + blocked as u8;
+    if blocked {
+        // Exact decision-time mode for the user-space race (DESIGN §16.1).
+        event.hdr.flags |= header_flags::ENFORCED_RULE;
+    }
     event.op = op;
     event.rule_id = rule.rule_id;
     event.dev = dev;
@@ -371,6 +401,9 @@ pub(crate) fn emit_container(
     let event = unsafe { entry.assume_init_mut() };
     helpers::write_header(&mut event.hdr, EventKind::File, source);
     event.hdr.action = Action::Observed as u8 + blocked as u8;
+    if blocked {
+        event.hdr.flags |= header_flags::ENFORCED_RULE;
+    }
     event.op = op;
     event.rule_id = CONTAINER_RULE_ID_BASE | index;
     event.dev = 0;
@@ -507,7 +540,9 @@ pub(crate) fn inode_setattr_impl(
     let Some(op) = setattr_op(ia_valid, config.dedupe_chmod != 0) else {
         return (ia_valid, 0, false);
     };
-    let deny = can_block && helpers::enforcement_active(config);
+    // In audit mode (the default) no verdict can fire: skip the task_flags
+    // probe read that `enforcement_active` would do on every open.
+    let deny = can_block && helpers::enforcement_possible(config);
     let blocked =
         handle_dentry_with(dentry, core::ptr::null(), op, source, ctx, deny).unwrap_or(false);
     (ia_valid, op, blocked)

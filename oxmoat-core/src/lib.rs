@@ -6,6 +6,7 @@ pub mod audit;
 pub mod baseline;
 pub mod btf;
 pub mod caps;
+pub mod cgroup;
 pub mod config;
 pub mod container;
 pub mod control;

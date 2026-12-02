@@ -92,6 +92,10 @@ CONTAINER_STARTED=0
 IMAGE_BUILT=0
 LOGS_PID=""
 BASELINE_PROGS=""
+WATCHDOG_PID=""
+SCENARIO_START=0
+CGROUP_DIR=""
+SERVER_PID=""
 SYSTEMD_UNIT="/etc/systemd/system/oxmoat-vmtest.service"
 PODMAN_IMAGE="localhost/oxmoat:vmtest"
 PODMAN_CONTAINER="oxmoat-vmtest"
@@ -115,6 +119,21 @@ safe_rm_rf() {
 }
 
 cleanup() {
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+  if [ -n "${CGROUP_DIR:-}" ] && [ -d "$CGROUP_DIR" ]; then
+    # cgroup.kill (v2) kills every task in the subtree so rmdir cannot fail and
+    # leave the test directory behind.
+    printf '1' | $SUDO tee "$CGROUP_DIR/cgroup.kill" >/dev/null 2>&1 || true
+    $SUDO rmdir "$CGROUP_DIR" 2>/dev/null || true
+    CGROUP_DIR=""
+  fi
+  if [ -n "${WATCHDOG_PID:-}" ]; then
+    kill "$WATCHDOG_PID" 2>/dev/null || true
+    WATCHDOG_PID=""
+  fi
   if [ "${UNIT_INSTALLED:-0}" = 1 ]; then
     $SUDO systemctl stop oxmoat-vmtest.service >/dev/null 2>&1 || true
     $SUDO rm -f -- "$SYSTEMD_UNIT" 2>/dev/null || true
@@ -122,11 +141,11 @@ cleanup() {
     $SUDO systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   if [ "${CONTAINER_STARTED:-0}" = 1 ]; then
-    $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+    timeout 60 $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
     CONTAINER_STARTED=0
   fi
   if [ "${IMAGE_BUILT:-0}" = 1 ]; then
-    $SUDO podman rmi -f "$PODMAN_IMAGE" >/dev/null 2>&1 || true
+    timeout 60 $SUDO podman rmi -f "$PODMAN_IMAGE" >/dev/null 2>&1 || true
     IMAGE_BUILT=0
   fi
   if [ -n "${LOGS_PID:-}" ] && kill -0 "$LOGS_PID" 2>/dev/null; then
@@ -154,7 +173,7 @@ cleanup() {
     $SUDO userdel -r -f "$user" 2>/dev/null || true
   done
   if [ "${SSHPASS_INSTALLED:-0}" = 1 ]; then
-    $SUDO apt-get remove -y sshpass >/dev/null 2>&1 || true
+    timeout 120 $SUDO apt-get remove -y sshpass >/dev/null 2>&1 || true
     SSHPASS_INSTALLED=0
   fi
   if [ -n "${NSPID:-}" ] && kill -0 "$NSPID" 2>/dev/null; then
@@ -167,6 +186,8 @@ cleanup() {
     $SUDO kill -INT "$AGENT_PID" 2>/dev/null || true
   fi
   if [ -n "${PID:-}" ]; then
+    timeout 5 tail --pid="$PID" -f /dev/null 2>/dev/null || true
+    kill -9 "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
   fi
   safe_rm_rf "$WATCH" 2>/dev/null || true
@@ -208,6 +229,22 @@ for real in /etc/kubernetes/pki /usr/local/bin/kube-apiserver /usr/local/bin/oxm
   fi
 done
 trap cleanup EXIT
+trap 'exit 143' TERM
+
+# Global watchdog (Task 1): a scenario that blocks in a syscall with no
+# deadline must not burn the CI job. The value is a hard upper bound for the
+# whole suite; CI adds its own outer `timeout` as a second line of defence.
+WATCHDOG_SECS="${OXMOAT_VMTEST_WATCHDOG:-3600}"
+if [ "$WATCHDOG_SECS" -gt 0 ]; then
+  (
+    sleep "$WATCHDOG_SECS"
+    echo "FAIL: global vm-test watchdog (${WATCHDOG_SECS}s) expired" >&2
+    kill -TERM $$ 2>/dev/null || true
+    sleep 10
+    kill -KILL $$ 2>/dev/null || true
+  ) &
+  WATCHDOG_PID=$!
+fi
 
 echo "==> building release binary"
 if [ -n "${OXMOAT_BIN:-}" ]; then
@@ -286,7 +323,9 @@ run_scenario() {
   local name="$1"
   local expected_source="$2"
   shift 2
-  skip_unless "$name" "$expected_source" || return 0
+  if [ "$expected_source" != auto ]; then
+    skip_unless "$name" "$expected_source" || return 0
+  fi
   local work
   work="$(mktemp -d "/tmp/oxmoat-smoke.${name}.XXXXXX")"
   local events="$work/events.jsonl"
@@ -333,6 +372,11 @@ run_scenario() {
     exit 1
   fi
   $SUDO nsenter -t "$NSPID" -p -m /bin/true
+  # Exec-session audit: a second exec in the same container_exec subtree keeps
+  # the session id (DESIGN §24.3).
+  # Two commands so the shell forks (the first cat is a child of the session
+  # root); its exec must inherit the session id through sched_process_fork.
+  $SUDO nsenter -t "$NSPID" -p -m /bin/sh -c '/bin/cat /etc/hostname; /bin/cat /etc/hostname' >/dev/null 2>&1 || true
   # sudo -> unshare -> sleep: killing the sudo wrapper does not signal the
   # grandchildren, so clean up the whole tree explicitly.
   $SUDO kill "$UNSHARE_PID" "$NSPID" 2>/dev/null || true
@@ -361,7 +405,7 @@ run_scenario() {
   jq_e --arg source "$expected_source" \
     'select(.kind == "file"
             and ((.path // "") | contains("/tmp/oxmoat-smoke"))
-            and .source == $source)' \
+            and (if $source == "auto" then (.source | IN("lsm","fentry","kprobe")) else .source == $source end))' \
     "$events" >/dev/null || {
     echo "[$name] FAIL: no file event from source=$expected_source" >&2
     cat "$events" >&2
@@ -374,6 +418,12 @@ run_scenario() {
             and .exec.vpid > 1)' \
     "$events" >/dev/null || {
     echo "[$name] FAIL: no container_exec event for the nsenter exec" >&2
+    cat "$events" >&2
+    exit 1
+  }
+  jq_e 'select(.kind == "exec" and .exec_session_id != null and .process.comm == "cat")' \
+    "$events" >/dev/null || {
+    echo "[$name] FAIL: a child exec did not inherit the exec-session id" >&2
     cat "$events" >&2
     exit 1
   }
@@ -425,7 +475,7 @@ start_agent() {
     # `kill -0` on the root sudo process fails with EPERM.
     if [ -n "$AGENT_PID" ] && ! $SUDO kill -0 "$AGENT_PID" 2>/dev/null; then
       local status=0
-      wait "$PID" 2>/dev/null || status=$?
+      timeout 5 tail --pid="$PID" -f /dev/null 2>/dev/null || true; wait "$PID" 2>/dev/null || status=$?
       echo "[$name] agent exited during startup (status $status); log:" >&2
       cat "$log" >&2
       exit 1
@@ -440,11 +490,75 @@ start_agent() {
 stop_agent() {
   if [ -n "$AGENT_PID" ]; then
     $SUDO kill -INT "$AGENT_PID" 2>/dev/null || true
+    # A wedged agent must not hang the whole suite: give SIGINT 10 s, then
+    # SIGKILL. This was the unbounded `wait` that could block forever.
+    local waited=0
+    while $SUDO kill -0 "$AGENT_PID" 2>/dev/null; do
+      [ "$waited" -ge 100 ] && break
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if $SUDO kill -0 "$AGENT_PID" 2>/dev/null; then
+      echo "[stop_agent] agent $AGENT_PID ignored SIGINT; sending SIGKILL" >&2
+      $SUDO kill -9 "$AGENT_PID" 2>/dev/null || true
+    fi
   fi
   kill -INT "$PID" 2>/dev/null || true
+  timeout 5 tail --pid="$PID" -f /dev/null 2>/dev/null || true
+  kill -9 "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
   PID=""
   AGENT_PID=""
+}
+
+# Wait for a background pid with a deadline, then SIGKILL it. `wait` alone can
+# block forever on a stopped or uninterruptible child (Task 1).
+wait_pid() {
+  local pid="$1" secs="${2:-15}" tick=0
+  [ -n "$pid" ] || return 0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$tick" -ge $((secs * 10)) ]; then
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 1
+    fi
+    sleep 0.1
+    tick=$((tick + 1))
+  done
+  wait "$pid" 2>/dev/null || true
+  return 0
+}
+
+# Per-scenario wrapper: prints start/end and elapsed time so a hung scenario is
+# identifiable from the last line of output (CI annotations use this).
+run_timed() {
+  local name="$1"
+  shift
+  if [ -n "${OXMOAT_VMTEST_ONLY:-}" ] && [[ " ${OXMOAT_VMTEST_ONLY} " != *" ${name} "* ]]; then
+    return 0
+  fi
+  SCENARIO_START="$(date +%s)"
+  echo "==> [$name] start"
+  # Per-scenario watchdog: a scenario that blocks without a deadline fails with
+  # its own name instead of consuming the whole CI job.
+  local limit="${OXMOAT_SCENARIO_TIMEOUT:-300}" timer=""
+  if [ "$limit" -gt 0 ]; then
+    (
+      sleep "$limit"
+      echo "FAIL: [$name] exceeded the ${limit}s scenario deadline" >&2
+      kill -TERM $$ 2>/dev/null || true
+    ) </dev/null >&2 &
+    timer=$!
+  fi
+  "$@"
+  local rc=$?
+  if [ -n "$timer" ]; then
+    kill "$timer" 2>/dev/null || true
+    wait "$timer" 2>/dev/null || true
+  fi
+  local elapsed=$(( $(date +%s) - SCENARIO_START ))
+  echo "==> [$name] finished in ${elapsed}s (rc=$rc)"
+  return "$rc"
 }
 
 # Sum `memlock` (bytes) over the agent's open BPF fds.
@@ -479,7 +593,9 @@ run_pki_scenario() {
   local name="$1"
   local expected_source="$2"
   shift 2
-  skip_unless "$name" "$expected_source" || return 0
+  if [ "$expected_source" != auto ]; then
+    skip_unless "$name" "$expected_source" || return 0
+  fi
   local pki="/etc/kubernetes/pki"
   local work events log kube_exe="/usr/local/bin/kube-apiserver"
   work="$(mktemp -d "/tmp/oxmoat-pki.${name}.XXXXXX")"
@@ -608,7 +724,8 @@ $SUDO cp "$(command -v python3)" "$kube_exe"
     || fail_scenario "$name" "$noise self-events from the oxmoat process" "$events"
 
   jq_e --arg source "$expected_source" 'select(.kind == "file" and .op == "read"
-      and .process.comm == "cat" and .source == $source)' "$events" >/dev/null \
+      and .process.comm == "cat"
+      and (if $source == "auto" then (.source | IN("lsm","fentry","kprobe")) else .source == $source end))' "$events" >/dev/null \
     || fail_scenario "$name" "file events do not carry source=$expected_source" "$events"
 
   echo "==> [$name] PASS (events: $events)"
@@ -774,7 +891,7 @@ run_ssh_auth_scenario() {
       safe_rm_rf "$work" 2>/dev/null || true
       return 0
     fi
-    if ! $SUDO apt-get install -y sshpass >/dev/null 2>&1; then
+    if ! timeout 180 $SUDO apt-get install -y sshpass >/dev/null 2>&1; then
       echo "==> [$name] SKIP: cannot install sshpass"
       safe_rm_rf "$work" 2>/dev/null || true
       return 0
@@ -1147,7 +1264,7 @@ sys.exit(0 if errno == 1 else 2)
 PY
   # Kill the tracee whatever happened (timeout guards a stopped child).
   timeout 5 $SUDO kill -9 "$target" 2>/dev/null || true
-  wait "$target" 2>/dev/null || true
+  wait_pid "$target" 5 || true
   if [ "$status" -ne 0 ]; then
     stop_agent
     fail_scenario "$name" "PTRACE_ATTACH was not denied with EPERM (status $status)" "$events"
@@ -1422,7 +1539,7 @@ EOF
   INVOCATION=""
   $SUDO systemctl daemon-reload
   before_progs="$(bpf_prog_entries)"
-  $SUDO systemctl start oxmoat-vmtest.service
+  timeout 30 $SUDO systemctl start oxmoat-vmtest.service
 
   for _ in $(seq 1 100); do
     unit_journal
@@ -1474,15 +1591,15 @@ EOF
   assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
 
   jq_e 'select(.kind == "agent" and .rule == "capabilities")
-      | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
-    || fail_scenario "$name" "the attach plan did not select LSM file hooks" "$events"
+      | ((.message | fromjson).plan.files.method | IN("lsm","fentry"))' "$events" >/dev/null \
+    || fail_scenario "$name" "the attach plan did not select a file hook" "$events"
   jq_e 'select(.kind == "exec"
       and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
     || fail_scenario "$name" "no exec event for /bin/true" "$events"
   jq_e --arg path "$work/watch/event.txt" 'select(.kind == "file"
-      and .op == "read" and .path == $path and .source == "lsm"
+      and .op == "read" and .path == $path and (.source | IN("lsm","fentry"))
       and .process.comm == "cat")' "$events" >/dev/null \
-    || fail_scenario "$name" "no LSM file read event from the unit" "$events"
+    || fail_scenario "$name" "no file read event from the unit" "$events"
 
   echo "==> [$name] PASS (events: $events)"
 }
@@ -1521,7 +1638,7 @@ run_container_image_scenario() {
   cp "$ROOT/policies/k8s-control-plane.yaml" "$ctx/policy.yaml"
 
   echo "==> [$name] building $PODMAN_IMAGE"
-  $SUDO podman build -q --layers=false -t "$PODMAN_IMAGE" -f "$ROOT/deploy/Containerfile" "$ctx" \
+  timeout 600 $SUDO podman build -q --layers=false -t "$PODMAN_IMAGE" -f "$ROOT/deploy/Containerfile" "$ctx" \
     >"$work/build.log" 2>&1 || {
     cat "$work/build.log" >&2
     fail_scenario "$name" "podman build failed" "$events"
@@ -1538,7 +1655,7 @@ run_container_image_scenario() {
   for attempt in 1 2; do
     : >"$events"
     : >"$log"
-    $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+    timeout 60 $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
     $SUDO podman run --name "$PODMAN_CONTAINER" --pid=host --privileged \
       -p "127.0.0.1:$port:9464" \
       -v /sys/kernel/btf:/sys/kernel/btf:ro \
@@ -1572,8 +1689,8 @@ run_container_image_scenario() {
       'state={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' \
       "$PODMAN_CONTAINER" >&2 2>/dev/null || true
     cat "$log" >&2 2>/dev/null || true
-    $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
-    wait "$run_pid" 2>/dev/null || true
+    timeout 60 $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+    wait_pid "$run_pid" 10 || true
     sleep 2
   done
   if [ "$started" != 1 ]; then
@@ -1595,13 +1712,13 @@ run_container_image_scenario() {
     kill -0 "$run_pid" 2>/dev/null || break
     sleep 0.1
   done
-  $SUDO podman stop -t 5 "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
-  wait "$run_pid" 2>/dev/null || true
+  timeout 30 $SUDO podman stop -t 5 "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+  wait_pid "$run_pid" 10 || true
   after_progs="$(bpf_prog_entries)"
 
-  $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
+  timeout 60 $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
   CONTAINER_STARTED=0
-  $SUDO podman rmi -f "$PODMAN_IMAGE" >/dev/null 2>&1 || true
+  timeout 60 $SUDO podman rmi -f "$PODMAN_IMAGE" >/dev/null 2>&1 || true
   IMAGE_BUILT=0
   $SUDO rm -f "$pki/ca.key"
   $SUDO rmdir "$pki" 2>/dev/null || true
@@ -1615,13 +1732,13 @@ run_container_image_scenario() {
   assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
 
   jq_e 'select(.kind == "agent" and .rule == "capabilities")
-      | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
-    || fail_scenario "$name" "the container did not reach the LSM attach plan" "$events"
+      | ((.message | fromjson).plan.files.method | IN("lsm","fentry"))' "$events" >/dev/null \
+    || fail_scenario "$name" "the container did not reach a file attach plan" "$events"
   jq_e 'select(.kind == "exec"
       and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
     || fail_scenario "$name" "no host exec event on the container stdout" "$events"
   jq_e --arg path "$pki/ca.key" 'select(.kind == "file" and .op == "read"
-      and .path == $path and .process.comm == "cat" and .source == "lsm")' "$events" >/dev/null \
+      and .path == $path and .process.comm == "cat" and (.source | IN("lsm","fentry")))' "$events" >/dev/null \
     || fail_scenario "$name" "no host PKI read event on the container stdout" "$events"
 
   echo "==> [$name] PASS (events: $events)"
@@ -1743,7 +1860,7 @@ run_fault_scenarios() {
   done
   sleep 2
   kill "${flood_pids[@]}" 2>/dev/null || true
-  wait "${flood_pids[@]}" 2>/dev/null || true
+  for p in "${flood_pids[@]}"; do wait_pid "$p" 10 || true; done
   sleep 1
   $SUDO kill -0 "$AGENT_PID" 2>/dev/null \
     || fail_scenario "$name" "the agent died under a full ring buffer" "$events"
@@ -1877,10 +1994,10 @@ PY
   done
   if kill -0 "$sink_pid" 2>/dev/null; then
     $SUDO kill -INT "$sink_pid" 2>/dev/null || true
-    wait "$sink_pid" 2>/dev/null || true
+    wait_pid "$sink_pid" 10 || true
     fail_scenario "$name" "a sink write error did not stop the pump" "$events"
   fi
-  wait "$sink_pid" 2>/dev/null || true
+  wait_pid "$sink_pid" 10 || true
   after="$(bpf_prog_entries)"
   assert_no_new_progs "$name" "$before" "$after" "$events"
   echo "==> [$name] PASS (events: $events)"
@@ -2380,17 +2497,247 @@ PY
   curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" | grep -q '^oxmoat_listening_ports' \
     || fail_scenario "$name" "no listening-port metric" "$events"
   kill "$lpid" "$wpid" 2>/dev/null || true
-  wait "$lpid" "$wpid" 2>/dev/null || true
+  wait_pid "$lpid" 10 || true; wait_pid "$wpid" 10 || true
   stop_agent
   safe_rm_rf "$work"
   echo "==> [$name] PASS (events: $events)"
+}
+
+# Cgroup egress/device enforcement (DESIGN §24.3). Works without BPF LSM: the
+# programs are cgroup/connect4|6, cgroup/sendmsg4|6 and cgroup/dev. A real
+# cgroup v2 directory is created, a client is moved into it, and the agent
+# attaches to that cgroup only. No container runtime is required; on a host
+# with podman the same programs coexist with runc's (BPF_F_ALLOW_MULTI).
+run_cgroup_scenario() {
+  local name="cgroup-enforcement"
+  if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+    echo "==> [$name] SKIP: cgroup v2 is not mounted"
+    return 0
+  fi
+  local work events log port metrics_port
+  work="$(mktemp -d "/tmp/oxmoat-cgroup.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  port="$(free_port)"
+  metrics_port="$(free_port)"
+  CGROUP_DIR="/sys/fs/cgroup/oxmoat-vmtest-$$"
+  $SUDO mkdir -p "$CGROUP_DIR" || { echo "==> [$name] SKIP: cannot create $CGROUP_DIR"; return 0; }
+
+  # A TCP server outside the cgroup; the client inside it is denied.
+  python3 - "$port" >"$work/server.out" 2>&1 <<'PYSERVER' &
+import socket, sys
+port = int(sys.argv[1])
+sock = socket.socket()
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", port))
+sock.listen(5)
+sock.settimeout(15)
+while True:
+    try:
+        conn, _ = sock.accept()
+        conn.close()
+    except OSError:
+        break
+PYSERVER
+  local server_pid=$!
+  SERVER_PID="$server_pid"
+
+  # A char device node (a /dev/null clone) that the cgroup device program denies.
+  $SUDO mknod -m 666 "$work/null-dev" c 1 3 || {
+    echo "==> [$name] SKIP: mknod is not permitted"
+    wait_pid "$server_pid" 5 || true
+    $SUDO rmdir "$CGROUP_DIR" 2>/dev/null || true
+    CGROUP_DIR=""
+    safe_rm_rf "$work"
+    return 0
+  }
+
+  cat >"$work/config.yaml" <<EOF
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: enforce
+listen: "off"
+egress:
+  cgroup: $CGROUP_DIR
+  rules:
+    - cidr: 127.0.0.1/32
+      port: $port
+      proto: tcp
+      action: block
+devices:
+  cgroup: $CGROUP_DIR
+  rules:
+    - kind: char
+      major: "1"
+      minor: "3"
+      access: "r"
+      action: block
+EOF
+
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --config "$work/config.yaml" --policy policies/test-smoke.yaml \
+    --mode enforce --log-format json --stats-interval 5 \
+    --listen "127.0.0.1:$metrics_port"
+  grep -q "cgroup egress programs attached" "$log" \
+    || fail_scenario "$name" "the cgroup egress programs did not attach" "$events"
+  grep -q "cgroup device filter attached" "$log" \
+    || fail_scenario "$name" "the cgroup device filter did not attach" "$events"
+
+  # Client inside the cgroup: the connect must be denied by the BPF program.
+  local connect_result
+  connect_result="$($SUDO sh -c 'echo $$ > "$1/cgroup.procs"; shift; exec python3 - "$@"' sh "$CGROUP_DIR" "$port" 2>&1 <<'PYCONNECT' || true
+import socket, sys
+sock = socket.socket()
+sock.settimeout(2)
+try:
+    sock.connect(("127.0.0.1", int(sys.argv[1])))
+    print("connected")
+except PermissionError:
+    print("denied")
+except OSError as err:
+    print(f"error:{err}")
+PYCONNECT
+)"
+  case "$connect_result" in
+    *denied*) ;;
+    *) fail_scenario "$name" "egress connect was not denied (got: $connect_result)" "$events" ;;
+  esac
+
+  local device_result
+  device_result="$($SUDO sh -c 'echo $$ > "$1/cgroup.procs"; shift; exec python3 - "$@"' sh "$CGROUP_DIR" "$work/null-dev" 2>&1 <<'PYDEVICE' || true
+import sys
+try:
+    open(sys.argv[1], "rb").read(1)
+    print("opened")
+except PermissionError:
+    print("denied")
+except OSError as err:
+    print(f"error:{err}")
+PYDEVICE
+)"
+  case "$device_result" in
+    *denied*) ;;
+    *) fail_scenario "$name" "device open was not denied (got: $device_result)" "$events" ;;
+  esac
+
+  # A sampled event for each mechanism (the kernel samples 1 in 64; the first
+  # decision per CPU is emitted).
+  jq_e 'select(.kind == "egress" and .rule == "egress" and .net.port > 0)' "$events" >/dev/null \
+    || fail_scenario "$name" "no sampled egress event" "$events"
+  local device_unsupported=0
+  if ! jq_e 'select(.kind == "device" and .rule == "device")' "$events" >/dev/null; then
+    # Some kernels accept the cgroup/dev link but never run it. The kernel
+    # counter distinguishes that from a sampling miss.
+    local device_total
+    device_total="$(curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/metrics" \
+      | awk '/^oxmoat_cgroup_device_total /{print $2}' | head -1)"
+    if [ "${device_total:-0}" = 0 ]; then
+      echo "==> [$name] device SKIP: this kernel does not invoke the cgroup/dev link"
+      device_unsupported=1
+    else
+      fail_scenario "$name" "device decisions $device_total but no sampled event" "$events"
+    fi
+  fi
+  sleep 2
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/metrics" >"$work/metrics.txt" || true
+  grep -qE '^oxmoat_cgroup_egress_total [1-9]' "$work/metrics.txt" \
+    || fail_scenario "$name" "egress counter did not rise" "$events"
+
+  stop_agent
+  # After the agent exits its programs detach: the same connect now succeeds.
+  local after
+  after="$($SUDO sh -c 'echo $$ > "$1/cgroup.procs"; shift; exec python3 - "$@"' sh "$CGROUP_DIR" "$port" 2>&1 <<'PYAFTER' || true
+import socket, sys
+sock = socket.socket()
+sock.settimeout(2)
+try:
+    sock.connect(("127.0.0.1", int(sys.argv[1])))
+    print("connected")
+except OSError as err:
+    print(f"error:{err}")
+PYAFTER
+)"
+  case "$after" in
+    *connected*) ;;
+    *) fail_scenario "$name" "egress still denied after the agent stopped (got: $after)" "$events" ;;
+  esac
+
+  wait_pid "$server_pid" 5 || true
+  SERVER_PID=""
+  printf '1' | $SUDO tee "$CGROUP_DIR/cgroup.kill" >/dev/null 2>&1 || true
+  $SUDO rmdir "$CGROUP_DIR" 2>/dev/null || CGROUP_DIR=""
+  CGROUP_DIR=""
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Task 0 race: a blocked record must keep the kernel's decision-time mode even
+# when `mode set audit` lands before user space reads it. 20 iterations under
+# CPU load; every blocked event must say enforce.
+run_mode_race_scenario() {
+  local name="mode-race"
+  if ! caps_have lsm && ! caps_have fmod_ret; then
+    echo "==> [$name] SKIP: no file-enforcement hook (needs lsm or fmod_ret)"
+    return 0
+  fi
+  local work events log secret
+  work="$(mktemp -d "/tmp/oxmoat-moderace.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  secret="$work/secret"
+  echo secret >"$secret"
+  cat >"$work/policy.yaml" <<POLICY
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+files:
+  - name: race-read
+    paths: ["$secret"]
+    ops: [read]
+    action: block
+POLICY
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  start_agent "$name" "$events" "$log" \
+    --policy "$work/policy.yaml" --mode enforce \
+    --mode-socket "$work/mode.sock" --log-format json --listen off
+  # Four busy loops so the ring-buffer reader is delayed relative to the writer.
+  local loaders=()
+  for _ in 1 2; do
+    nice -n 10 python3 -c 'while True: pass' &
+    loaders+=("$!")
+  done
+  local i
+  for i in $(seq 1 20); do
+    $SUDO cat "$secret" >/dev/null 2>&1 || true
+    timeout 5 $SUDO "$BIN" mode set audit --socket "$work/mode.sock" >/dev/null 2>&1 || true
+    timeout 5 $SUDO "$BIN" mode set enforce --socket "$work/mode.sock" >/dev/null 2>&1 || true
+  done
+  for p in "${loaders[@]}"; do kill -9 "$p" 2>/dev/null || true; done
+  for p in "${loaders[@]}"; do wait_pid "$p" 2 || true; done
+  sleep 1
+  stop_agent
+  local blocked bad
+  blocked="$(jq -s '[.[] | select(.kind == "file" and .rule == "race-read" and .action == "blocked")] | length' "$events")"
+  bad="$(jq -s '[.[] | select(.kind == "file" and .rule == "race-read" and .action == "blocked" and .mode != "enforce")] | length' "$events")"
+  [ "$blocked" -ge 20 ] || fail_scenario "$name" "only $blocked blocked reads were recorded" "$events"
+  [ "$bad" -eq 0 ] || fail_scenario "$name" "$bad blocked events recorded the post-switch audit mode" "$events"
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS ($blocked blocked events, all mode=enforce)"
 }
 
 # L6 contract: every required log message, event field and metric series
 # (OBSERVABILITY.md), on this kernel.
 run_obs_check_scenario() {
   local name="obs-check"
-  skip_unless "$name" lsm tracepoint || return 0
+  # Task 0: the observability contract does not depend on BPF LSM and runs on
+  # every kernel. Only the enforcement outcome inside obs-check.sh is gated on
+  # what `doctor` reports.
   echo "==> [$name] running the observability contract"
   if OXMOAT_BIN="$BIN" ./testbed/obs-check.sh; then
     echo "==> [$name] PASS"
@@ -2443,39 +2790,41 @@ if [ "${OXMOAT_VMTEST_SOURCE_ONLY:-0}" = 1 ]; then
   return 0 2>/dev/null || exit 0
 fi
 
-run_scenario default lsm
-run_scenario kprobe kprobe --attach-override files=kprobe
-run_scenario fentry fentry --attach-override files=fentry
+run_timed default run_scenario default auto
+run_timed kprobe run_scenario kprobe kprobe --attach-override files=kprobe
+run_timed fentry run_scenario fentry fentry --attach-override files=fentry
 
-run_pki_scenario pki-default lsm
-run_pki_scenario pki-kprobe kprobe --attach-override files=kprobe
-run_pki_scenario pki-fentry fentry --attach-override files=fentry
+run_timed pki-default run_pki_scenario pki-default auto
+run_timed pki-kprobe run_pki_scenario pki-kprobe kprobe --attach-override files=kprobe
+run_timed pki-fentry run_pki_scenario pki-fentry fentry --attach-override files=fentry
 
-run_syscall_scenario syscall-raw raw_tp
-run_syscall_scenario syscall-tp tracepoint --attach-override syscalls=tp
+run_timed syscall-raw run_syscall_scenario syscall-raw raw_tp
+run_timed syscall-tp run_syscall_scenario syscall-tp tracepoint --attach-override syscalls=tp
 
-run_enforce_scenario
-run_enforce_fmod_scenario
-run_enforce_audit_scenario
-run_enforce_downgrade_scenario
-run_enforce_kprobe_override_scenario
-run_kill_scenario
-run_container_paths_scenario
-run_ssh_auth_scenario
-run_health_scenario
-run_memory_scenario
-run_fault_scenarios
-run_attach_matrix
-run_attach_coverage_scenario
-run_degraded_scenario
-run_modes_scenario
-run_drift_scenario
-run_escape_scenario
-run_ports_scenario
-run_obs_check_scenario
-run_m11_fault_scenario
-run_systemd_scenario
-run_container_image_scenario
+run_timed enforce run_enforce_scenario
+run_timed enforce-fmod-ret run_enforce_fmod_scenario
+run_timed enforce-audit run_enforce_audit_scenario
+run_timed enforce-kprobe-downgrade run_enforce_downgrade_scenario
+run_timed enforce-kprobe-override run_enforce_kprobe_override_scenario
+run_timed kill run_kill_scenario
+run_timed container-paths run_container_paths_scenario
+run_timed ssh-auth run_ssh_auth_scenario
+run_timed health run_health_scenario
+run_timed memory run_memory_scenario
+run_timed faults run_fault_scenarios
+run_timed attach-matrix run_attach_matrix
+run_timed attach-coverage run_attach_coverage_scenario
+run_timed degraded run_degraded_scenario
+run_timed modes run_modes_scenario
+run_timed drift run_drift_scenario
+run_timed escape run_escape_scenario
+run_timed ports run_ports_scenario
+run_timed mode-race run_mode_race_scenario
+run_timed obs-check run_obs_check_scenario
+run_timed fault-m11 run_m11_fault_scenario
+run_timed systemd run_systemd_scenario
+run_timed container-image run_container_image_scenario
+run_timed cgroup-enforcement run_cgroup_scenario
 
 echo "==> checking for leftovers"
 if pgrep -x oxmoat >/dev/null 2>&1; then

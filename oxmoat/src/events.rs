@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use oxmoat_common::{
-    exec_flags, file_event_op, header_flags, source_name, ExecEvent, FileEvent, SshAuthEvent,
-    SyscallEvent, CONTAINER_RULE_ID_BASE,
+    exec_flags, file_event_op, header_flags, source_name, CompatSyscallEvent, ExecEvent, FileEvent,
+    SshAuthEvent, SyscallEvent, CONTAINER_RULE_ID_BASE,
 };
 use oxmoat_core::baseline::{Baseline, DriftDedup, DriftReason, ProcessIdentity, ScopeKind};
 use oxmoat_core::caps::{AttachPlan, Capabilities};
@@ -37,6 +37,9 @@ pub struct KernelStats {
     pub syscall_rate_limited: u64,
     pub blocked: u64,
     pub killed: u64,
+    pub cgroup_egress: u64,
+    pub cgroup_device: u64,
+    pub cgroup_denied: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +367,7 @@ impl Handler {
             Decoded::Exec(exec) => self.handle_exec(exec, compiled),
             Decoded::File(file) => self.handle_file(file, compiled, watch),
             Decoded::Syscall(syscall) => self.handle_syscall(syscall, compiled),
+            Decoded::CompatSyscall(compat) => self.handle_compat(compat, compiled),
             Decoded::Fork(fork) => {
                 self.sessions.on_fork(fork.hdr.pid, fork.child_pid);
                 Ok(())
@@ -390,6 +394,8 @@ impl Handler {
                 }
                 Ok(())
             }
+            Decoded::Egress(egress) => self.handle_egress(egress),
+            Decoded::Device(device) => self.handle_device(device),
             Decoded::SshAuth(auth) => self.handle_ssh_auth(auth),
             // `ssh_session` is produced in user space from exec events.
             _ => Ok(()),
@@ -432,6 +438,7 @@ impl Handler {
         } else {
             filename
         };
+        let exec_filename = filename.clone();
         let argv = self.enricher.argv(pid);
         let container = self.enricher.container(pid).map(Container::from);
 
@@ -457,6 +464,10 @@ impl Handler {
         let ssh_session = is_sshd_comm(&parent_comm) && is_shell_name(&filename);
         let session_process = process.clone();
         let blocked = exec.hdr.action == oxmoat_common::Action::Blocked as u8;
+        // The kernel sets ENFORCED_RULE when the rule resolved to enforce at
+        // decision time; a mode switch before the record is read must not turn
+        // a blocked record into an audit one (DESIGN §16.1).
+        let enforced = blocked || exec.hdr.flags & header_flags::ENFORCED_RULE != 0;
         let break_glass = exec.hdr.flags & header_flags::BREAK_GLASS != 0;
         let mut event = Event::new(kind, &host, process);
         if blocked {
@@ -464,6 +475,9 @@ impl Handler {
         }
         event.mode = Some(compiled.mode);
         event.break_glass = break_glass;
+        if break_glass {
+            event.reason = Some("break_glass".to_owned());
+        }
         event.source = source_name(exec.hdr.source).map(str::to_owned);
         event.container = container;
         // The LSM `bprm_check` hook fires before the new image is installed;
@@ -487,12 +501,19 @@ impl Handler {
                 event.process.comm = new_comm;
             }
         }
+        let interp = oxmoat_core::event::bytes_to_string(&exec.interp);
         event.exec = Some(ExecInfo {
             filename,
             argv,
             vpid,
             flags: exec.flags,
+            interp: (!interp.is_empty() && interp != exec_filename).then_some(interp),
         });
+        // Every exec inside a `container_exec` session carries its id
+        // (DESIGN §24.3 exec-session audit). Non-session processes have none.
+        if let Some(id) = self.sessions.get(pid) {
+            event.exec_session_id = Some(id);
+        }
 
         if let Some(finding) = finding {
             event.severity = Some(finding.severity);
@@ -503,7 +524,7 @@ impl Handler {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .rule_mode("container-exec");
             event.mode = Some(oxmoat_core::event::effective_event_mode(
-                blocked,
+                enforced,
                 break_glass,
                 exec_mode,
             ));
@@ -596,6 +617,7 @@ impl Handler {
             .map(Container::from);
         let host = self.enricher.host().to_owned();
         let blocked = syscall.hdr.action == oxmoat_common::Action::Blocked as u8;
+        let enforced = blocked || syscall.hdr.flags & header_flags::ENFORCED_RULE != 0;
         let break_glass = syscall.hdr.flags & header_flags::BREAK_GLASS != 0;
         let mut event = Event::new(EventKind::Syscall, &host, process);
         if blocked {
@@ -603,15 +625,21 @@ impl Handler {
         }
         event.mode = Some(compiled.mode);
         event.break_glass = break_glass;
+        if break_glass {
+            event.reason = Some("break_glass".to_owned());
+        }
         event.source = source_name(syscall.hdr.source).map(str::to_owned);
         event.container = container;
         let nr = u16::try_from(syscall.nr).ok();
-        event.syscall = nr.and_then(|nr| self.arch.name(nr)).map(str::to_owned);
+        let name = nr.and_then(|nr| self.arch.name(nr));
+        event.syscall = name.map(str::to_owned);
         event.args = Some(syscall.args);
+        // Argument decoders are keyed by the canonical (native) name/number.
+        let native_nr = name.and_then(|name| self.arch.nr(name)).or(nr);
         event.syscall_args =
-            nr.and_then(|nr| describe_args(self.arch, nr, &syscall.args, &syscall.strs));
-        if let Some(nr) = nr {
-            if let Some(info) = self.syscall_rules.get(&nr) {
+            native_nr.and_then(|nr| describe_args(self.arch, nr, &syscall.args, &syscall.strs));
+        if let Some(key) = nr {
+            if let Some(info) = self.syscall_rules.get(&key) {
                 if info.suppress {
                     return Ok(());
                 }
@@ -622,16 +650,15 @@ impl Handler {
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
                         .rule_mode(&info.rule);
-                    event.would_block = would_block(
-                        blocked,
-                        info.action,
-                        syscall_mode,
-                        self.downgraded.contains(&info.rule),
-                        break_glass,
-                    );
+                    let downgraded = self.downgraded.contains(&info.rule);
+                    event.would_block =
+                        would_block(blocked, info.action, syscall_mode, downgraded, break_glass);
+                    if event.would_block && downgraded && !break_glass {
+                        event.reason = Some("downgraded".to_owned());
+                    }
                     event.rule = Some(info.rule.clone());
                     event.mode = Some(oxmoat_core::event::effective_event_mode(
-                        blocked,
+                        enforced,
                         break_glass,
                         syscall_mode,
                     ));
@@ -643,6 +670,65 @@ impl Handler {
             }
         }
         self.detect_escape(&event)?;
+        self.write_event(&event)
+    }
+
+    /// One 32-bit compat syscall (DESIGN §23.2). There is no name and no
+    /// per-number rule: the built-in `builtin-no-32bit` rule owns the event.
+    fn handle_compat(
+        &mut self,
+        syscall: CompatSyscallEvent,
+        compiled: &CompiledPolicy,
+    ) -> Result<()> {
+        if syscall.hdr.pid == self.agent_tgid {
+            return Ok(());
+        }
+        let process = self.enricher.process(&syscall.hdr);
+        let container = self
+            .enricher
+            .container(syscall.hdr.pid)
+            .map(Container::from);
+        let host = self.enricher.host().to_owned();
+        let blocked = syscall.hdr.action == oxmoat_common::Action::Blocked as u8;
+        let enforced = blocked || syscall.hdr.flags & header_flags::ENFORCED_RULE != 0;
+        let break_glass = syscall.hdr.flags & header_flags::BREAK_GLASS != 0;
+        let rule = &compiled.compat_guard.rule;
+        let rule_mode = self
+            .modes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .rule_mode(rule);
+        let downgraded = self.downgraded.contains(rule);
+        let mut event = Event::new(EventKind::CompatSyscall, &host, process);
+        event.severity = Some(Severity::Medium);
+        event.source = source_name(syscall.hdr.source).map(str::to_owned);
+        event.container = container;
+        event.syscall_nr = Some(syscall.nr);
+        event.arch = Some(compiled.arch.to_string());
+        event.rule = Some(rule.clone());
+        event.policy = Some("builtin".to_owned());
+        event.break_glass = break_glass;
+        if blocked {
+            event.action = Action::Blocked;
+        }
+        event.would_block = would_block(
+            blocked,
+            compiled.compat_guard.action,
+            rule_mode,
+            downgraded,
+            break_glass,
+        );
+        if event.would_block && downgraded && !break_glass {
+            event.reason = Some("downgraded".to_owned());
+        } else if break_glass {
+            event.reason = Some("break_glass".to_owned());
+        }
+        event.mode = Some(oxmoat_core::event::effective_event_mode(
+            enforced,
+            break_glass,
+            rule_mode,
+        ));
+        event.enforce_method = compiled.enforce_methods.get(rule).cloned();
         self.write_event(&event)
     }
 
@@ -677,12 +763,16 @@ impl Handler {
         let container = self.enricher.container(file.hdr.pid).map(Container::from);
         let host = self.enricher.host().to_owned();
         let blocked = file.hdr.action == oxmoat_common::Action::Blocked as u8;
+        let enforced = blocked || file.hdr.flags & header_flags::ENFORCED_RULE != 0;
         let break_glass = file.hdr.flags & header_flags::BREAK_GLASS != 0;
         let mut event = Event::new(EventKind::File, &host, process);
         if blocked {
             event.action = Action::Blocked;
         }
         event.break_glass = break_glass;
+        if break_glass {
+            event.reason = Some("break_glass".to_owned());
+        }
         event.source = source_name(file.hdr.source).map(str::to_owned);
         event.op = Some(file_op_name(file.op).to_owned());
         event.severity = Some(rule.severity);
@@ -691,15 +781,13 @@ impl Handler {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .rule_mode(&rule.name);
-        event.would_block = would_block(
-            blocked,
-            rule.action,
-            rule_mode,
-            self.downgraded.contains(&rule.name),
-            break_glass,
-        );
+        let downgraded = self.downgraded.contains(&rule.name);
+        event.would_block = would_block(blocked, rule.action, rule_mode, downgraded, break_glass);
+        if event.would_block && downgraded && !break_glass {
+            event.reason = Some("downgraded".to_owned());
+        }
         event.mode = Some(oxmoat_core::event::effective_event_mode(
-            blocked,
+            enforced,
             break_glass,
             rule_mode,
         ));
@@ -710,13 +798,11 @@ impl Handler {
         event.runbook.clone_from(&rule.runbook);
         event.container = container;
         let mut path = bytes_to_string(&file.path);
-        let named = matches!(
-            file.op,
-            file_event_op::CREATE | file_event_op::UNLINK | file_event_op::RENAME
-        );
-        if named && !path.is_empty() && !path.starts_with('/') {
-            // The kernel carries the dentry name and the parent directory key
-            // (DESIGN §5.4); a deleted file's own inode is already gone.
+        if !path.is_empty() && !path.starts_with('/') {
+            // The kernel carried the dentry name and the (parent) directory
+            // key: create/unlink/rename and a read matched through the parent
+            // after rotation (DESIGN §5.4). A deleted file's own inode is
+            // already gone, so the parent is the only resolvable side.
             if let Some(parent) = watch.resolve_path(file.dev, file.ino) {
                 path = join_child_path(&parent, &path);
             }
@@ -729,6 +815,67 @@ impl Handler {
             event.path = Some(path);
         }
         self.detect_escape(&event)?;
+        self.write_event(&event)
+    }
+
+    /// Sampled cgroup egress decision (DESIGN §24.3). The kernel sends one
+    /// record per 64 decisions, so this is never the event stream's hot path.
+    fn handle_egress(&mut self, egress: oxmoat_common::EgressEvent) -> Result<()> {
+        let process = self.enricher.process(&egress.hdr);
+        let host = self.enricher.host().to_owned();
+        let blocked = egress.action == oxmoat_common::rule_action::BLOCK as u8;
+        let mut event = Event::new(EventKind::Egress, &host, process);
+        if blocked {
+            event.action = Action::Blocked;
+        }
+        event.mode = Some(if blocked {
+            Mode::Enforce
+        } else {
+            self.current_agent_mode()
+        });
+        event.severity = Some(Severity::Medium);
+        event.rule = Some("egress".to_owned());
+        event.source = Some("cgroup".to_owned());
+        event.net = Some(oxmoat_core::event::NetInfo {
+            family: format!("ipv{}", egress.family),
+            proto: match egress.proto {
+                oxmoat_common::egress_proto::TCP => "tcp".to_owned(),
+                oxmoat_common::egress_proto::UDP => "udp".to_owned(),
+                _ => "any".to_owned(),
+            },
+            addr: format_addr(egress.family, &egress.addr),
+            port: egress.port,
+        });
+        self.write_event(&event)
+    }
+
+    /// Sampled cgroup device decision (DESIGN §24.3).
+    fn handle_device(&mut self, device: oxmoat_common::DeviceEvent) -> Result<()> {
+        let process = self.enricher.process(&device.hdr);
+        let host = self.enricher.host().to_owned();
+        let blocked = device.action == oxmoat_common::rule_action::BLOCK as u8;
+        let mut event = Event::new(EventKind::Device, &host, process);
+        if blocked {
+            event.action = Action::Blocked;
+        }
+        event.mode = Some(if blocked {
+            Mode::Enforce
+        } else {
+            self.current_agent_mode()
+        });
+        event.severity = Some(Severity::Medium);
+        event.rule = Some("device".to_owned());
+        event.source = Some("cgroup".to_owned());
+        event.device = Some(oxmoat_core::event::DeviceInfo {
+            kind: if device.major == 0 {
+                "any".to_owned()
+            } else {
+                "node".to_owned()
+            },
+            major: device.major,
+            minor: device.minor,
+            access: access_name(device.access),
+        });
         self.write_event(&event)
     }
 
@@ -898,13 +1045,16 @@ impl Handler {
     /// Emitted once when break-glass is engaged: the SIGUSR1 handler flips the
     /// shared flag and the pump reports it (WARN + `agent` event).
     pub fn break_glass_engaged(&mut self) -> Result<()> {
-        tracing::warn!("break glass engaged; all enforcement verdicts disabled until restart");
+        // The SIGUSR1 handler logs the single WARN line (OBSERVABILITY.md);
+        // this only emits the agent event. One signal must produce one log.
         let process = self.agent_process();
         let host = self.enricher.host().to_owned();
         let mut event = Event::new(EventKind::Agent, &host, process);
-        event.mode = Some(self.current_agent_mode());
+        // Break-glass reports audit: nothing is enforced until restart.
+        event.mode = Some(Mode::Audit);
         event.severity = Some(Severity::High);
         event.rule = Some("break_glass".to_owned());
+        event.reason = Some("break_glass".to_owned());
         event.message = Some("break glass engaged; enforcement disabled".to_owned());
         self.write_event(&event)
     }
@@ -918,7 +1068,40 @@ impl Handler {
             blocked: kernel.blocked,
             killed: kernel.killed,
             matched: kernel.matched,
+            cgroup_egress: kernel.cgroup_egress,
+            cgroup_device: kernel.cgroup_device,
+            cgroup_denied: kernel.cgroup_denied,
         });
+    }
+
+    /// Final `agent` `stopped` event (both event formats) carrying the same
+    /// summary as the shutdown log line (OBSERVABILITY.md).
+    pub fn stopped(
+        &mut self,
+        uptime_secs: u64,
+        exit_reason: &str,
+        events: u64,
+        drops: u64,
+        would_block: u64,
+    ) -> Result<()> {
+        let process = self.agent_process();
+        let host = self.enricher.host().to_owned();
+        let mut event = Event::new(EventKind::Agent, &host, process);
+        event.mode = Some(self.current_agent_mode());
+        event.severity = Some(Severity::Info);
+        event.rule = Some("stopped".to_owned());
+        event.message = Some(
+            serde_json::json!({
+                "uptime_secs": uptime_secs,
+                "exit_reason": exit_reason,
+                "kernel_events": events,
+                "drops": drops,
+                "would_block": would_block,
+                "programs_detached": true,
+            })
+            .to_string(),
+        );
+        self.write_event(&event)
     }
 
     pub fn report_stats(&mut self, kernel: KernelStats) -> Result<()> {
@@ -950,5 +1133,41 @@ impl Handler {
             "agent stats"
         );
         self.write_event(&event)
+    }
+}
+
+fn format_addr(family: u8, addr: &[u8; 16]) -> String {
+    if family == 4 {
+        format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3])
+    } else {
+        let mut out = String::new();
+        for (index, chunk) in addr.chunks(2).enumerate() {
+            if index > 0 {
+                out.push(':');
+            }
+            out.push_str(&format!("{:x}", u16::from_be_bytes([chunk[0], chunk[1]])));
+        }
+        out
+    }
+}
+
+fn access_name(access: u32) -> String {
+    const READ: u32 = 1;
+    const WRITE: u32 = 2;
+    const MKNOD: u32 = 4;
+    let mut parts = Vec::new();
+    if access & READ != 0 {
+        parts.push("read");
+    }
+    if access & WRITE != 0 {
+        parts.push("write");
+    }
+    if access & MKNOD != 0 {
+        parts.push("mknod");
+    }
+    if parts.is_empty() {
+        "any".to_owned()
+    } else {
+        parts.join(",")
     }
 }

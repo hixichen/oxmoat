@@ -639,8 +639,8 @@ obey the testbed safety guards (SAFETY.md §3); every e2e scenario asserts both 
 
 CI: GitHub Actions ubuntu-24.04 (kernel 6.8, BPF LSM requires `lsm=` boot param → integration
 for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration runs directly).
-The M10 `e2e-x86_64` job runs the static binary, `doctor`, `doctor --load-all`, the
-capability-aware `testbed/vm-test.sh` and the ia32 compat helper on a real x86_64 runner.
+The M10 `e2e (x86_64)` job runs the static binary, `doctor`, `doctor --load-all`, the
+capability-aware `testbed/vm-test.sh` and the 32-bit syscall guard on a real x86_64 runner.
 
 **Implementation note (M10).** Commands: `cargo test --workspace` (L1), `PROPTEST_CASES=10000
 cargo test -p oxmoat-core --test proptest_properties` (L2, 1k default), `testbed/fuzz.sh 120`
@@ -650,7 +650,11 @@ cargo test -p oxmoat-core --test proptest_properties` (L2, 1k default), `testbed
 `MATRIX_VM=oxmoat-debian12|oxmoat-rocky9 testbed/matrix/run.sh current` (L11).
 `testbed/obs-check.sh` (M11) drives the full lifecycle and asserts every stable log
 message, event field and metric series in `OBSERVABILITY.md`; `verify.sh` runs it and
-`vm-test.sh` runs it as the `obs-check` scenario on every target. Coverage is
+`vm-test.sh` runs it as the `obs-check` scenario on every target (M12: no LSM gate;
+only the enforcement outcome follows `doctor`). M12 adds `testbed/preflight.sh`
+(§24.4, compared with `doctor` per target), `testbed/compare-tetragon.sh` (§24.2,
+opt-in), the `cgroup-enforcement` and `mode-race` vm-test scenarios, and the
+`agentconfig` fuzz target (L3) for the new config sections. Coverage is
 `cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85` and runs in `verify.sh`
 (skippable with `--skip-coverage`). The table-driven L6 matrix is `run_attach_matrix()` in
 `testbed/vm-test.sh`: files/exec rungs `lsm|fentry|kprobe`, syscall transports `rawtp|tp`, modes
@@ -687,15 +691,20 @@ absence of collateral blocks; `verify.sh` runs the whole table with both binarie
     corpora, golden files (Tetragon reports, both event formats, `policy compile`, Helm render),
     a table-driven vm-test matrix (feature × forced rung × mode, both binaries), `testbed/benign.sh`,
     `fault-*` scenarios, `testbed/perf.sh`, `testbed/soak.sh`, the 7-kernel + Debian 12 + Rocky 9
-    matrix, the `e2e-x86_64` CI job with an ia32 compat helper, `testbed/TEST-MATRIX.md` +
+    matrix, the `e2e (x86_64)` CI job with the 32-bit syscall guard, `testbed/TEST-MATRIX.md` +
     `check-matrix.sh`, and the `oxmoat-core ≥ 85 %` line-coverage gate. There is no x86_64/QEMU
     VM on the Apple Silicon host; CI replaces it (DESIGN §23).
 13. **M11 detection features (done)**: process snapshot & drift (§20), container escape (§21),
     listening ports (§22), per-rule modes with a root-only runtime socket and the promotion report
     (§16.1), Oxmoat annotations on Tetragon policies (§15.2.1), and the observability contract
     (`OBSERVABILITY.md`, `testbed/obs-check.sh`).
-14. **M12 multi-arch & footprint**: §23 items, §24 memory budget changes, cgroup egress/device
-    enforcement, preflight, Tetragon comparison benchmark.
+14. **M12 multi-arch & footprint (done)**: all §23 items (64-bit-only targets, the single
+    32-bit compat guard instead of tables, tagged pointers, bprm interp identity,
+    page-size doctor reporting), the file-open hot-path cuts (per-open parent lookup removed; container path
+    walk gated on `has_container_rules`; audit-mode verdict precheck), cgroup
+    egress/device enforcement (§24.3, VM scenario on LSM-less kernels), exec-session
+    `session_id`, `testbed/preflight.sh` compared against `doctor` on every target, and the
+    opt-in Tetragon benchmark (`testbed/compare-tetragon.sh`). Numbers: §11.1 and MEMORY.md.
 
 ---
 
@@ -1102,7 +1111,7 @@ with the golden file. `deploy/k8s` is generated from the chart's default render.
 - `testbed/TEST-MATRIX.md` + `testbed/check-matrix.sh`: feature IDs → test IDs per layer; the
   checker fails when a DESIGN feature ID has no row (CI + `verify.sh`).
 - `testbed/fuzz.sh`, `testbed/benign.sh`, `testbed/perf.sh`, `testbed/soak.sh`,
-  `testbed/x86_64-compat.sh`: L3/L7/L9/L10 and the ia32 compat test (CI).
+  `testbed/x86_64-compat.sh`: L3/L7/L9/L10 and the 32-bit syscall guard (CI).
 
 ### 19.1 Kernel matrix (implemented)
 `testbed/matrix/targets.txt` defines the deduplicated six-target test bed: Ubuntu 22.04 (5.15,
@@ -1131,25 +1140,26 @@ those lines are duplicates and were removed from `kernels.txt`. The previous mai
 **After M10** (`doctor --load-all`, static binary, `testbed/matrix/run-targets.sh`; the 47
 programs include the 11 fmod_ret shells):
 
-| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL (M11) |
+| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL (M12) |
 |---|---|---|---|
-| Ubuntu 22.04 5.15 | 16 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 29 / 23 / 0 |
-| Debian 12 6.1 | 16 / 21 / 0 | 315,894 (31.6 %) | 29 / 23 / 0 (`modes`/`obs-check` SKIP: no attachable LSM) |
-| Ubuntu 24.04 6.8 (`lsm=bpf`) | 47 / 0 / 0 | 258,563 (25.9 %) | 52 / 0 / 0 |
-| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 36 / 11 / 0 | 258,553 (25.9 %) | 38 / 14 / 0 |
-| Rocky 10 6.12 | 46 / 1 / 0 | 354,264 (35.4 %) | 49 / 3 / 0 |
-| Amazon Linux 2023 6.18 | 47 / 0 / 0 | 386,753 (38.7 %) | 50 / 2 / 0 (no podman/sshpass) |
-| Ubuntu 26.04 7.0 | 36 / 11 / 0 | 390,060 (39.0 %) | 38 / 14 / 0 |
-| 6.8 dev VM | 47 / 0 / 0 | 258,563 (25.9 %) | full suite with release + static |
+| Ubuntu 22.04 5.15 | 21 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 33 / 21 / 0 |
+| Debian 12 6.1 | 21 / 21 / 0 | 474,510 (47.5 %) | 33 / 21 / 0 |
+| Ubuntu 24.04 6.8 (`lsm=bpf`) | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
+| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 41 / 11 / 0 | 258,393 (25.8 %) | 43 / 11 / 0 |
+| Rocky 10 6.12 | 52 / 0 / 0 | 354,264 (35.4 %) | 51 / 3 / 0 |
+| Amazon Linux 2023 6.18 | 52 / 0 / 0 | 386,753 (38.7 %) | 52 / 2 / 0 (no podman/sshpass; device SKIP) |
+| Ubuntu 26.04 7.0 | 41 / 11 / 0 | 390,060 (39.0 %) | 43 / 11 / 0 |
+| 6.8 dev VM | 52 / 0 / 0 | 258,401 (25.8 %) | full suite with release + static (54/0/0 each) |
 
 **Task 0 carried over (M11):** the pre-M10 Debian 12 (6.1) verifier cost was
 `inode_setattr_lsm/_fmod` 641,618 (64 %), `file_open_lsm/_fmod` 633,243 (63 %),
 `inode_rename` 412,152 (41 %) and `sys_enter_raw` 312,472 (31 %). The M10 program
 shape (static subprograms, no global subprograms with pointers, the 12-prefix
 container loop, the scratch inode key) already fixed that; M11 adds only the
-`POLICY_MASK` lookup and a 64-bit policy-bit field in each rule. Re-measured after
-M11: Debian is **315,894 (31.6 %)**; every target is ≤ **39.0 %**, well under the
-50 % target. The per-program table is in each target's `load-all.txt`.
+`POLICY_MASK` lookup and a 64-bit policy-bit field in each rule. M12's cgroup programs and the
+64-bit per-rule policy field raised the worst case; after moving `claim` and the verdict helpers
+out of line, Debian is **474,510 (47.5 %)** and every target is ≤ **47.5 %**, under
+the 50 % target. The per-program table is in each target's `load-all.txt`.
 
 The 21 skips on 5.15/5.14 and Debian 6.1 are predicted by the try-attach probe: all LSM, fentry
 and fmod_ret variants (no arm64 trampolines before 6.0, and Debian's 6.1 returns ENOTSUPP). The
@@ -1309,61 +1319,80 @@ one representative pid per container netns every 60 s (`--ports-interval`, 0 dis
 socket inodes to pid/comm/exe through `/proc/<pid>/fd`, emits `port_listen`/`port_close` changes
 and publishes `oxmoat_listening_ports` / `oxmoat_ports_unexpected`.
 
-## 23. ARM64 and multi-arch
+## 23. 64-bit-only architectures and the 32-bit syscall guard
 
-Development and all runtime verification so far are on aarch64 (6.8). Platform facts that shape
-the design:
+Supported targets are exactly **x86_64 and aarch64, 64-bit little-endian**. There
+are no 32-bit tables, no big-endian path and no other architecture. The agent's
+`main` refuses to start on anything else before parsing a command; `doctor`
+reports `byte_order` only as that refusal. Status per item:
 
-1. **Syscall portability.** arm64 uses the generic table: no `open`, `stat`, `lstat`, `fork`,
-   `vfork`, `chmod`, `chown`, `mkdir`, `rmdir`, `unlink`, `rename`, `dup2`, `poll`, `select`, … (only
-   the `*at`/newer forms). A syscall name that does not exist on an architecture is a **per-arch
-   WARN and skipped** for that arch, not a policy error (today it is an error — fix in M9). Tetragon
-   `sys_*` names follow the same rule.
-2. **Compat (32-bit) tasks — enforcement bypass.** arm64 kernels with `CONFIG_COMPAT` (and CPUs
-   with AArch32 EL0) run ARMv7 binaries whose syscall numbers differ (e.g. `ptrace` = 26, which is
-   `inotify_init1` in the arm64 table) and which enter via `__arm64_compat_sys_*`, so number-based
-   rules and wrapper kprobe overrides miss them. x86_64 has the same issue with ia32/`int 0x80`.
-   The kernel side detects compat tasks (thread-info flag via BTF), maps them through the
-   compat table (`oxmoat-core::syscalls` gains arm/i386 tables), and the policy option
-   `compat: observe|deny` (default `deny` inside containers in enforce mode, `observe` elsewhere)
-   decides what happens to compat syscalls. LSM-based rules are unaffected (semantic hooks).
-3. **No trampolines before arm64 6.0** → no BPF LSM, fentry or fmod_ret on 5.x arm64 kernels
-   (Ubuntu 22.04 arm64, RHEL/Rocky 9, AL2, Jetson) even with `lsm=bpf`. The ladder degrades to
-   kprobe/tracepoint; file blocking is unavailable there (kill-only), and syscall blocking via kprobe
-   override is disabled as well (when the override fires, the 5.15 arm64 guest livelocks; `error_injection`
-   alone is not sufficient; SAFETY §4). Ubuntu mainline 6.3 has the same practical limitation for LSM/fentry: its
-   `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build returns ENOTSUPP from `bpf_tracing_prog_attach`
-   (`register_fentry`: `!tr->fops`). The probe treats trampolines as unavailable for 6.3, so those
-   kernels use kprobe file hooks and tracepoints. `doctor` states this explicitly. The probe treats
-   `bpf_lsm_active` as false when trampolines are absent, so the plan and `doctor --load-all` skip
-   every LSM variant (19 of 36 on the 5.15 arm64 matrix kernel) instead of trying programs that
-   cannot attach.
-4. **No-BTF kernels** (Raspberry Pi OS, Jetson, vendor kernels): `--btf <file>` loads external BTF
-   (e.g. BTFHub) for offsets; without it features degrade as today.
-5. **Page size** 4K / 16K / 64K: ring buffer and perf buffers are sized from the runtime page size.
-   The default 2 MiB ring buffer is valid on all three; `--ringbuf-size` is validated as a power of
-   two of at least one page. Memory figures (§11) list 4K and 64K.
-6. **Tagged user pointers** (TBI/MTE): user pointers are untagged (top byte cleared) before
-   `bpf_probe_read_user*`.
-7. **Emulated binaries** (binfmt_misc: qemu-user for amd64 images on arm64 nodes, Rosetta in
-   Lima): exec identity records both the interpreter and the original binary
-   (`bprm->filename` vs `bprm->interp`); `matchBinaries`, drift baselines and the G6 parent check
-   use the original binary.
-8. **Big-endian aarch64** is rejected by `doctor` with a clear message (object is `bpfel`).
-9. **Multi-arch delivery**: one image manifest (amd64+arm64) built natively on both CI runners;
-   static musl binaries for both; Helm chart has no arch pinning.
-10. **Verification gap (reverse)**: x86_64 kernel paths (`__x64_sys_*`, x86 `pt_regs`, ia32) are
-    covered by the M10 `e2e-x86_64` GitHub Actions job (real x86_64 kernel): static build,
-    `doctor`, `doctor --load-all`, capability-aware `vm-test` and an ia32 compat helper. The Apple
-    Silicon host cannot run a QEMU x86 VM, so CI is the x86_64 authority. The ia32 helper
-    (`gcc -m32 -static`, `int 0x80` path) is expected-fail until compat detection/tables are
-    implemented; it prints `EXPECTED-FAIL` with this DESIGN reference instead of silently passing.
-    The kernel matrix includes Ubuntu 22.04 arm64 (5.15, no trampoline), a 64K-page kernel
-    (Rocky 9 `kernel-64k`), and x86_64.
-11. **Performance** is measured on real ARM server hardware (e.g. one Graviton instance) as well as
-    the VM; big.LITTLE boards report per-core-type overhead.
-
----
+1. **Syscall portability — native only.** `oxmoat-core::syscalls` has the native
+   `x86_64` and `aarch64` tables; `SYSCALL_FILTER`, `ENFORCE` and the argument
+   maps are 512 entries (the native maximum), with no offset and no second ABI.
+   A name absent from an architecture is a **WARN + skip for that target**,
+   never a policy error. Tests: `syscalls::tests::*` (round-trip, duplicates,
+   per-arch), proptest `syscall_tables_round_trip`.
+2. **32-bit compat syscalls — one blunt guard, not a model (DESIGN §23.2).**
+   A 64-bit kernel with `CONFIG_COMPAT` still accepts 32-bit syscalls
+   (`int 0x80`, AArch32 tasks), which was a way to dodge number-based rules.
+   Oxmoat supports 64-bit workloads only, so any compat syscall is anomalous:
+   - The kernel reads the BTF-resolved `task_struct.thread_info.flags` and tests
+     `TIF_32BIT` (arm64, bit 22) or `TIF_IA32` (x86, bit 17). No compat names,
+     numbers, `COMPAT_OFFSET` or second map half exist.
+   - The `sys_enter` tracepoint emits **one** event kind, `compat_syscall`,
+     carrying the raw number, `arch` and the usual pid/cgroup/container
+     fields. It is rate-limited per task like every noisy syscall event.
+   - One built-in rule, `builtin-no-32bit` (action `block`, scope `all`), gives
+     the event a rule and a mode. Its mode resolves exactly like every other
+     rule: agent mode ∧ policy mask ∧ selector. It is audit unless the agent
+     and at least one policy are in enforce mode.
+   - In enforce mode the kernel denies the syscall where a syscall enforcement
+     hook exists: the ptrace/bpf/mount LSM or `fmod_ret` shells
+     (`COMPAT_ENFORCE[0]`, same safety rails, break-glass and policy mask). The
+     per-rule override rung attaches to the native wrappers
+     (`__x64_sys_*`/`__arm64_sys_*`), which a compat task never enters, so on a
+     kernel with only that rung the loader downgrades the guard to alert-only
+     with a WARN.
+   - `doctor` reports `compat_syscalls: present|absent` as a warning-level note:
+     "kernel accepts 32-bit syscalls; Oxmoat blocks/alerts them, does not model
+     them". `testbed/x86_64-compat.sh` proves the block (enforce) and the alert
+     (audit) on the x86_64 CI runner.
+   - A policy that still sets `compat:` fails validation with
+     "32-bit compat is not supported; see DESIGN §23".
+   Tests: `compile::tests::compat_option_is_rejected`,
+   `compile::tests::compat_guard_is_a_builtin_block_rule`,
+   `syscalls::tests::compat_tif_flag_is_per_arch`, vm-test `syscall-*`, CI
+   `32-bit syscall guard`.
+3. **No trampolines before arm64 6.0 — done (probe/gating).** Unchanged from
+   M8.5: the probe predicts, the attach probe proves, the plan degrades,
+   `doctor` states why. Tests: `caps::tests`, matrix `doctor --load-all`,
+   vm-test `degraded`.
+4. **No-BTF kernels — done (existing).** `--btf` plus degrade-with-WARN;
+   vm-test `fault-missing-btf`.
+5. **Page size — done.** `limits::validate_ringbuf_size` uses the runtime page
+   size (4/16/64 KiB); `doctor` prints `page_size`; the ring buffer is 2 MiB by
+   default. Test: `limits::tests` (4 KiB and 64 KiB), `perf.sh` on the 64K target.
+6. **Tagged user pointers — done.** `helpers::read_user_str` clears the top byte
+   before `bpf_probe_read_user_str_bytes` (TBI/MTE). Test: unit-reviewed; the
+   syscall-string scenarios cover the helper path; tagged execution itself needs
+   arm64 MTE hardware.
+7. **Emulated binaries — done.** `linux_binprm.interp` is resolved from BTF and
+   copied into `ExecEvent.interp` by every bprm hook; `exec.interp` is emitted
+   only when it differs from `exec.filename` (the original binary).
+   `matchBinaries`, drift baselines and the G6 parent check already use the
+   original filename. Test: `btf::tests::resolves_all_offsets`,
+   `decode`/golden round-trip.
+8. **Other architectures — refused.** Big-endian aarch64 and every non-x86_64/
+   aarch64 target are unsupported; `main` prints "unsupported architecture" and
+   exits non-zero before clap. There is no big-endian object, no 32-bit build
+   and no compat execution path to test.
+9. **Multi-arch delivery — done.** CI builds static musl on native amd64 and
+   arm64 runners; the Helm chart pins no architecture (`deploy_manifests`).
+10. **Verification gap (reverse) — narrowed.** The `e2e (x86_64)` job covers
+    the real x86_64 kernel, including the `32-bit syscall guard` step. Apple
+    Silicon still cannot run a QEMU x86 VM.
+11. **Performance** — measured in the VM; real ARM server and big.LITTLE timing
+    remains an operator exercise (the numbers in §11 are from the 4-vCPU dev VM).
 
 ## 24. Footprint budget, cgroup enforcement and deployment profiles
 
@@ -1405,6 +1434,32 @@ design below; rejected ones are recorded with the reason.
   256 MiB fails `testbed/perf.sh`; over 64 MiB warns.
 
 ### 24.2 Baseline comparison with Tetragon (keeps us honest)
+
+**Implemented (M12):** `testbed/compare-tetragon.sh` is opt-in (`OXMOAT_TETRAGON=1`), downloads
+Tetragon `v1.4.0` for the host arch into a mktemp directory, verifies the pinned sha256, runs
+it in the foreground with `policies/tetragon/*.yaml`, measures open/close and exec overhead on
+the same C benchmark as `testbed/perf.sh`, user-space RSS, BPF `memlock`, and the number of
+`process_exec`/`process_kprobe` records; it stops it with SIGINT and removes everything. It
+never installs packages and never touches Kubernetes.
+
+Measured once on the 6.8 aarch64 dev VM (4 vCPU, 4 KiB pages), same workload
+(200k open/close, 200 fork+exec) and the same valid corpus policy
+(`ptrace-sigkill.yaml`; the full corpus has conflicting rules for one syscall):
+
+| | Tetragon v1.4.0 | Oxmoat (M12) |
+|---|---|---|
+| user-space RSS | 123.0 MiB | **45.5 MiB** |
+| BPF map memory (`memlock`) | 64.1 MiB | **3.0 MiB** |
+| open/close overhead | +61 % | **+24 %** |
+| fork+exec overhead | +37 % | **+5 %** |
+| event records for the run | 457 | 218 |
+
+Where Tetragon wins: it carries the Kubernetes-aware process cache and policy
+engine (CRD controller, `tetra` CLI, metrics) that Oxmoat deliberately does not
+have in v0; its exec overhead on this workload was also the noisier number
+between runs. Where Oxmoat wins: footprint (≈1/7 of Tetragon's map memory) and
+per-hook cost on the open path. Both numbers are single runs; re-run
+`testbed/compare-tetragon.sh` several times for a range.
 The review's first recommendation — "profile and tune Tetragon before building" — is right for a team
 choosing a tool. For Oxmoat it becomes a **benchmark**: `testbed/compare-tetragon.sh` (VM, opt-in)
 runs Tetragon with equivalent TracingPolicies (the §15 corpus is valid Tetragon input) and tuned
@@ -1428,9 +1483,13 @@ container cgroup / pod label resolved from the cgroup path; Tetragon has no equi
 ### 24.4 Deployment profile: GPU / high-core-count nodes on vendor hosts
 - Minimal policy set (egress, devices, sensitive dirs, exec session audit), `mode: audit` rollout.
 - Pre-flight without installing anything: `testbed/preflight.sh` (POSIX sh, read-only): kernel
-  release + arch, `/sys/kernel/security/lsm`, BTF presence, `CONFIG_BPF_LSM`, cgroup v2, trampoline
-  expectation by arch/version, error-injection list presence, page size, CPU count → prints which
-  §16 rungs will be available. `oxmoat doctor` remains the authoritative check.
+  release + arch, endianness, `/sys/kernel/security/lsm`, BTF presence, `CONFIG_BPF_LSM`, cgroup v2,
+  trampoline expectation by arch/version, error-injection list presence, page size, CPU count →
+  prints which §16 rungs will be available. `oxmoat doctor` remains the authoritative check.
+  **Implemented (M12):** `testbed/matrix/run.sh` runs it on every target and adds a `preflight`
+  column to `summary.tsv`; a target fails when an `expect feature=1` line has no matching
+  `[ok] feature` in `doctor`. Attach-based rungs are printed as `maybe` because Debian 6.1 lists
+  `bpf` in `lsm=` but refuses the attach; doctor decides.
 - arm64 GPU nodes (Grace-based) follow §23: BPF LSM / fentry / fmod_ret only on ≥ 6.0.
 
 ### 24.5 Points reviewed and not adopted

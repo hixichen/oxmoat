@@ -20,7 +20,7 @@ use crate::event::Severity;
 use crate::syscalls;
 
 pub use compile::{
-    CompiledContainerPathRule, CompiledFileRule, CompiledPolicy, CompiledSsh,
+    CompiledCompatGuard, CompiledContainerPathRule, CompiledFileRule, CompiledPolicy, CompiledSsh,
     CompiledSyscallEnforcement, CompiledSyscallRule, SyscallFilterEntry,
 };
 
@@ -130,6 +130,18 @@ impl fmt::Display for MinEnforcement {
             Self::Override => "override",
             Self::Kill => "kill",
         })
+    }
+}
+
+/// Marker for the removed `compat:` policy option. It accepts any value so
+/// validation can return the specific error instead of a serde message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CompatUnsupported;
+
+impl<'de> serde::Deserialize<'de> for CompatUnsupported {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self)
     }
 }
 
@@ -520,6 +532,10 @@ pub struct Policy {
     pub mode: Mode,
     #[serde(default)]
     pub scope: Scope,
+    /// Removed option: Oxmoat supports 64-bit workloads only. Any presence is
+    /// rejected by [`Policy::validate`] (DESIGN §23).
+    #[serde(default, rename = "compat", skip_serializing)]
+    pub compat: Option<CompatUnsupported>,
     #[serde(default = "default_output")]
     pub output: Vec<Output>,
     #[serde(default)]
@@ -575,6 +591,7 @@ impl Default for Policy {
             kind: KIND.to_owned(),
             mode: Mode::Audit,
             scope: Scope::All,
+            compat: None,
             output: default_output(),
             syscalls: Syscalls::default(),
             files: Vec::new(),
@@ -629,6 +646,9 @@ impl Policy {
                 "unsupported kind {:?} (expected {KIND:?})",
                 self.kind
             )));
+        }
+        if self.compat.is_some() {
+            return Err(invalid("32-bit compat is not supported; see DESIGN §23"));
         }
         if self.output.is_empty() {
             return Err(invalid("output must list at least one sink"));
@@ -1305,6 +1325,10 @@ impl Policy {
         self.ssh.auth |= other.ssh.auth;
         self.ssh_policy_bits |= other.ssh_policy_bits;
         self.require_enforcement |= other.require_enforcement;
+        // Preserve the removed option so `validate` rejects the merged input.
+        if other.compat.is_some() {
+            self.compat = other.compat;
+        }
         // Strongest action wins; lists are unioned.
         if other.container_exec.action > self.container_exec.action {
             self.container_exec.action = other.container_exec.action;

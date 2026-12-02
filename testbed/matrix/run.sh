@@ -37,7 +37,7 @@ file "$bin" | grep -qE "statically linked|static-pie linked" || { echo "not a st
 
 vmsh() { "$LIMACTL" shell "$VM" -- bash -lc "$1"; }
 summary="$OUT/summary.tsv"
-printf 'kernel\tuname\tlsm_bpf\tbtf\tdoctor\tload_all\tsuite_pass\tsuite_skip\tsuite_fail\n' > "$summary"
+printf 'kernel\tuname\tlsm_bpf\tbtf\tdoctor\tload_all\tpreflight\tsuite_pass\tsuite_skip\tsuite_fail\n' > "$summary"
 
 for k in "${kernels[@]}"; do
   d="$OUT/$k"; mkdir -p "$d"
@@ -57,12 +57,34 @@ for k in "${kernels[@]}"; do
     printf '%s\t%s\t-\t-\tBOOT-FAIL\t-\t0\t0\t0\n' "$k" "$got" >> "$summary"; continue
   fi
   "$LIMACTL" copy "$bin" "$VM:/tmp/oxmoat-bin" >/dev/null
+  "$LIMACTL" copy "$here/../preflight.sh" "$VM:/tmp/oxmoat-preflight.sh" >/dev/null
   # limactl copy does not always preserve the executable bit.
   vmsh 'sudo chmod 0755 /tmp/oxmoat-bin' >/dev/null
   vmsh 'cat /sys/kernel/security/lsm; echo; ls /sys/kernel/btf/vmlinux; getconf PAGESIZE; nproc' > "$d/host.txt" 2>&1 || true
   lsm=$(grep -q bpf "$d/host.txt" && echo yes || echo no)
   btf=$(grep -q /sys/kernel/btf/vmlinux "$d/host.txt" && echo yes || echo no)
   vmsh 'sudo /tmp/oxmoat-bin doctor' > "$d/doctor.txt" 2>&1 && doc=ok || doc=FAIL
+  vmsh 'sh /tmp/oxmoat-preflight.sh' > "$d/preflight.txt" 2>&1 || true
+  preflight=ok
+  while IFS= read -r line; do
+    case "$line" in
+      "expect "*=1)
+        feature="${line#expect }"; feature="${feature%%=*}"
+        alt="$feature"; [ "$feature" = ring_buffer ] && alt=ring_buffer
+        if ! grep -qE "^\[ok\][[:space:]]+${alt}([[:space:]]|$)" "$d/doctor.txt"; then
+          echo "preflight promised $feature=1 but doctor says unavailable" >> "$d/preflight.txt"
+          preflight=FAIL
+        fi
+        ;;
+      "expect "*=0)
+        feature="${line#expect }"; feature="${feature%%=*}"
+        if grep -qE "^\[ok\][[:space:]]+${feature}([[:space:]]|$)" "$d/doctor.txt"; then
+          echo "preflight promised $feature=0 but doctor reports it available" >> "$d/preflight.txt"
+          preflight=FAIL
+        fi
+        ;;
+    esac
+  done < "$d/preflight.txt"
   if vmsh 'sudo /tmp/oxmoat-bin doctor --help' 2>/dev/null | grep -q -- --load-all; then
     vmsh 'sudo /tmp/oxmoat-bin doctor --load-all' > "$d/load-all.txt" 2>&1 && la=ok || la=FAIL
   else la=n/a; fi
@@ -72,8 +94,8 @@ for k in "${kernels[@]}"; do
   pass=$(grep -c '\] PASS' "$d/suite.log" || true)
   skip=$(grep -c '\] SKIP' "$d/suite.log" || true)
   fail=$(grep -cE '\] FAIL|^FAIL' "$d/suite.log" || true)
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "$got" "$lsm" "$btf" "$doc" "$la" "$pass" "$skip" "$fail" >> "$summary"
-  vmsh 'rm -f /tmp/oxmoat-bin; pgrep -xc oxmoat || true' > "$d/leftover-agents.txt" 2>&1 || true
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "$got" "$lsm" "$btf" "$doc" "$la" "$preflight" "$pass" "$skip" "$fail" >> "$summary"
+  vmsh 'rm -f /tmp/oxmoat-bin /tmp/oxmoat-preflight.sh; pgrep -xc oxmoat || true' > "$d/leftover-agents.txt" 2>&1 || true
 done
 
 echo "==> results: $OUT"

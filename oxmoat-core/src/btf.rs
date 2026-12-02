@@ -182,6 +182,14 @@ impl<'a> Resolver<'a> {
         self.offsets.task_mm = self.field("task_struct", "mm", "task_struct.mm");
         self.offsets.task_comm = self.field("task_struct", "comm", "task_struct.comm");
         self.offsets.task_flags = self.field("task_struct", "flags", "task_struct.flags");
+        self.offsets.task_thread_info_flags = self.nested(
+            "task_struct",
+            "thread_info",
+            "thread_info",
+            "flags",
+            "task_struct.thread_info.flags",
+        );
+        self.offsets.bprm_interp = self.field("linux_binprm", "interp", "linux_binprm.interp");
 
         self.offsets.nsproxy_mnt_ns = self.field("nsproxy", "mnt_ns", "nsproxy.mnt_ns");
         self.offsets.nsproxy_pid_ns_for_children = self.field(
@@ -582,6 +590,7 @@ mod tests {
                 ("mm", 104),
                 ("comm", 112),
                 ("flags", 120),
+                ("thread_info", 0),
             ],
         );
         builder.add_struct("nsproxy", 64, &[("mnt_ns", 0), ("pid_ns_for_children", 8)]);
@@ -606,6 +615,8 @@ mod tests {
         builder.add_struct("qstr", 16, &[("len", 4), ("name", 8)]);
         builder.add_struct("path", 16, &[("dentry", 8)]);
         builder.add_struct("iattr", 48, &[("ia_valid", 0)]);
+        builder.add_struct("thread_info", 32, &[("flags", 0)]);
+        builder.add_struct("linux_binprm", 128, &[("interp", 72)]);
         builder.finish()
     }
 
@@ -617,6 +628,8 @@ mod tests {
         assert_eq!(offsets.task_tgid, 64);
         assert_eq!(offsets.task_comm, 112);
         assert_eq!(offsets.task_flags, 120);
+        assert_eq!(offsets.task_thread_info_flags, 0);
+        assert_eq!(offsets.bprm_interp, 72);
         assert_eq!(offsets.nsproxy_mnt_ns, 0);
         assert_eq!(offsets.mnt_namespace_ns_inum, 8);
         assert_eq!(offsets.pid_level, 8);

@@ -109,6 +109,7 @@ pub fn inode_setattr_fmod_idmap(ctx: LsmContext) -> i32 {
 #[inline(always)]
 pub fn bprm_check_fmod(ctx: LsmContext) -> i32 {
     crate::helpers::verdict(crate::exec_core::emit_bprm_exec(
+        ctx.arg::<u64>(0) as *const u8,
         event_source::FMOD_RET,
         ctx.as_ptr(),
         true,
@@ -119,7 +120,8 @@ pub fn bprm_check_fmod(ctx: LsmContext) -> i32 {
 #[inline(always)]
 pub fn ptrace_access_check_fmod(ctx: LsmContext) -> i32 {
     if ctx.arg::<u64>(1) & 0x02 == 0 {
-        return 0;
+        // The 32-bit guard is about the ABI, not PTRACE_MODE_ATTACH.
+        return crate::enforce_core::compat_verdict();
     }
     crate::enforce_core::lsm_verdict(lsm_class::PTRACE)
 }

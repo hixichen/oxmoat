@@ -207,4 +207,14 @@ proptest! {
         }
     }
 
+    // Syscall tables: for any number, the name it resolves to maps back to the
+    // same number, on both supported native architectures.
+    #[test]
+    fn syscall_tables_round_trip(nr in any::<u16>(), which in 0usize..2) {
+        let arch = Arch::ALL[which];
+        if let Some(name) = arch.name(nr) {
+            prop_assert_eq!(arch.nr(name), Some(nr));
+        }
+    }
+
 }

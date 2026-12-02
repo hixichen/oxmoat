@@ -310,6 +310,8 @@ pub struct RunSettings {
     pub ports_allow: Vec<oxmoat_core::config::PortAllow>,
     pub escape: oxmoat_core::detect::container_escape::ContainerEscape,
     pub baseline: Option<BaselineSetting>,
+    /// Cgroup egress/device rules (DESIGN §24.3).
+    pub cgroup: oxmoat_core::cgroup::CompiledCgroup,
 }
 
 /// Baseline detect/learn configuration resolved from the CLI.
@@ -440,6 +442,11 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
         .map(Into::into)
         .or_else(|| config.as_ref().map(|config| config.event_format))
         .unwrap_or_default();
+    let cgroup = config
+        .as_ref()
+        .map(|config| oxmoat_core::cgroup::compile(&config.egress, &config.devices))
+        .transpose()?
+        .unwrap_or_default();
     let settings = RunSettings {
         event_format,
         listen: args
@@ -473,6 +480,7 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
             Some(spec) => Some(parse_baseline(spec, args.learn_for.as_deref())?),
             None => None,
         },
+        cgroup,
     };
     tracing::info!(
         event_format = %settings.event_format,

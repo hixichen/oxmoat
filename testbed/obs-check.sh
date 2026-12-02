@@ -36,6 +36,14 @@ if pgrep -x oxmoat >/dev/null 2>&1; then
 fi
 
 WORK="$(mktemp -d /tmp/oxmoat-obs.XXXXXX)"
+# Capabilities decide only the enforcement-outcome assertion. The logs, events,
+# metrics and readiness contract must hold on every kernel (Task 0).
+$SUDO "$BIN" doctor >"$WORK/doctor.txt" 2>&1 || true
+if grep -qE '^\[ok\][[:space:]]+(bpf_lsm|fmod_ret)([[:space:]]|$)' "$WORK/doctor.txt"; then
+  ENFORCE_CAPABLE=1
+else
+  ENFORCE_CAPABLE=0
+fi
 EVENTS="$WORK/events.jsonl"
 LOG="$WORK/agent.log"
 PIDFILE="$WORK/pid"
@@ -139,9 +147,9 @@ $SUDO cat "$WORK/secret-audit" >/dev/null 2>&1 || true
 # New-image attribution: env execs cat.
 $SUDO env cat /etc/hostname >/dev/null 2>&1 || true
 # Runtime switch (root-only socket).
-$SUDO "$BIN" mode get --socket "$WORK/mode.sock" >/dev/null
-$SUDO "$BIN" mode set audit --socket "$WORK/mode.sock" >/dev/null
-$SUDO "$BIN" mode set enforce --socket "$WORK/mode.sock" >/dev/null
+timeout 5 $SUDO "$BIN" mode get --socket "$WORK/mode.sock" >/dev/null
+timeout 5 $SUDO "$BIN" mode set audit --socket "$WORK/mode.sock" >/dev/null
+timeout 5 $SUDO "$BIN" mode set enforce --socket "$WORK/mode.sock" >/dev/null
 # Two break-glass signals: the second must say it is already engaged.
 $SUDO kill -USR1 "$AGENT_PID"
 sleep 0.5
@@ -149,8 +157,8 @@ $SUDO kill -USR1 "$AGENT_PID"
 sleep 0.5
 # Health endpoint: POST must be rejected and counted.
 curl -sS -o /dev/null -X POST "http://127.0.0.1:$PORT/metrics" || true
-curl -sS "http://127.0.0.1:$PORT/metrics" >"$WORK/metrics.txt"
-curl -sS "http://127.0.0.1:$PORT/readyz" >"$WORK/readyz.json"
+curl -sS --max-time 5 "http://127.0.0.1:$PORT/metrics" >"$WORK/metrics.txt"
+curl -sS --max-time 5 "http://127.0.0.1:$PORT/readyz" >"$WORK/readyz.json"
 sleep 1
 $SUDO kill -INT "$AGENT_PID"
 for _ in $(seq 1 50); do
@@ -158,7 +166,7 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 AGENT_PID=""
-wait "$BG_PID" 2>/dev/null || true
+timeout 10 tail --pid="$BG_PID" -f /dev/null 2>/dev/null || true; wait "$BG_PID" 2>/dev/null || true
 
 # --- logs -----------------------------------------------------------------
 need_log '"message":"policy loaded"'
@@ -167,6 +175,8 @@ need_log '"message":"attach plan"'
 need_log '"message":"feature attached"'
 need_log '"message":"break glass engaged'
 need_log '"message":"break glass already engaged'
+engaged="$(grep -c '"message":"break glass engaged;' "$LOG" || true)"
+[ "$engaged" -eq 1 ] || fail "one SIGUSR1 produced $engaged 'break glass engaged' WARN lines"
 need_log '"message":"shutdown summary"'
 need_log '"message":"health and metrics endpoint listening"'
 need_log '"message":"enforcement mode changed"'
@@ -183,9 +193,23 @@ fi
 need_event 'select(.kind == "agent" and .rule == "started")'
 need_event 'select(.kind == "agent" and .rule == "capabilities")'
 need_event 'select(.kind == "agent" and .rule == "mode_switch")'
-need_event 'select(.kind == "file" and .rule == "enforce-read" and .action == "blocked" and .mode == "enforce" and .policy == "enforce" and .enforce_method != null)'
+need_event 'select(.kind == "agent" and .rule == "stopped" and ((.message // "") | test("uptime_secs")))'
+need_event 'select(.kind == "agent" and .rule == "break_glass" and .mode == "audit" and .reason == "break_glass")'
 need_event 'select(.kind == "file" and .rule == "audit-read" and .would_block == true and .mode == "audit" and .policy == "audit")'
 need_event 'select(.kind == "exec" and .process.comm == "cat" and .previous_comm == "env")'
+if [ "$ENFORCE_CAPABLE" = 1 ]; then
+  need_event 'select(.kind == "file" and .rule == "enforce-read" and .action == "blocked" and .mode == "enforce" and .policy == "enforce" and .enforce_method != null)'
+else
+  # No BPF LSM and no fmod_ret: the file rule must be downgraded, the event
+  # must say would_block with the audit mode and the rung that explains why,
+  # and the operator must get the WARN + metric.
+  need_event 'select(.kind == "file" and .rule == "enforce-read" and .would_block == true and .mode == "audit" and (.enforce_method == "none" or .enforce_method == "audit"))'
+  need_log '"message":"rule downgraded to observe'
+  grep -qE '^oxmoat_enforce_method\{.*(method="none"|method="audit").*rule="enforce-read".*\} 1$' "$WORK/metrics.txt" \
+    || fail "missing oxmoat_enforce_method{rule="enforce-read",method="none"}"
+  awk '/^oxmoat_attach_method\{/ && /feature="files"/ && /degraded="true"/ {found=1} END {exit !found}' "$WORK/metrics.txt" \
+    || fail "missing degraded oxmoat_attach_method for files"
+fi
 if jq_e 'select(.kind == "exec")' "$EVENTS" >/dev/null 2>&1; then :; else
   fail "no exec event"
 fi
@@ -224,9 +248,9 @@ for pattern in \
   '^oxmoat_programs_attached{.*feature="files".*method="[a-z_]+"[^}]*} [0-9]' \
   '^oxmoat_feature_available{feature="files"} 1$' \
   '^oxmoat_mode{mode="audit",policy="audit",rule="audit-read"} 1' \
-  '^oxmoat_mode{mode="enforce",policy="enforce",rule="enforce-read"} 1' \
   '^oxmoat_mode_requested{mode="audit",policy="audit"} 1' \
-  '^oxmoat_verdicts_total{action="blocked",rule="enforce-read"} 1' \
+  '^oxmoat_mode_switches_total{scope="break_glass"} 1' \
+  '^oxmoat_mode_switches_total{scope="agent"} 2' \
   '^oxmoat_verdicts_total{action="would_block",rule="audit-read"} 1' \
   '^oxmoat_watched_inodes ' \
   '^oxmoat_http_requests_total{' \
@@ -234,18 +258,61 @@ for pattern in \
   '^oxmoat_memory_rss_bytes ' ; do
   grep -qE "$pattern" "$WORK/metrics.txt" || fail "missing metric: $pattern"
 done
+if [ "$ENFORCE_CAPABLE" = 1 ]; then
+  grep -qE '^oxmoat_mode\{mode="enforce",policy="enforce",rule="enforce-read"\} 1$' "$WORK/metrics.txt" \
+    || fail "missing enforced mode for enforce-read"
+  grep -qE '^oxmoat_verdicts_total\{action="blocked",rule="enforce-read"\} 1$' "$WORK/metrics.txt" \
+    || fail "missing blocked verdict for enforce-read"
+else
+  grep -qE '^oxmoat_mode\{mode="audit",policy="enforce",rule="enforce-read"\} 1$' "$WORK/metrics.txt" \
+    || fail "missing downgraded mode for enforce-read"
+fi
+grep -qE '^oxmoat_mode\{[^}]*policy="builtin"[^}]*rule="ssh-config"\} ' "$WORK/metrics.txt" \
+  || fail "ssh-config mode has no stable builtin policy label"
+# Agent events are not policy verdicts.
+for agent_rule in started capabilities break_glass mode_switch; do
+  if grep -qE "^oxmoat_verdicts_total\{.*rule=\"$agent_rule\".*\}" "$WORK/metrics.txt"; then
+    fail "agent event rule=$agent_rule counted as a policy verdict"
+  fi
+done
 grep -q '^oxmoat_attach_failures_total' "$WORK/metrics.txt" || true
 
 # --- readiness ------------------------------------------------------------
-jq -e '.mode == "enforce" and (.rule_modes["audit-read"] == "audit") and (.rule_modes["enforce-read"] == "enforce")' \
-  "$WORK/readyz.json" >/dev/null 2>&1 \
-  || fail "/readyz does not expose the effective modes"
+if [ "$ENFORCE_CAPABLE" = 1 ]; then
+  jq -e '.mode == "enforce" and (.rule_modes["audit-read"] == "audit") and (.rule_modes["enforce-read"] == "enforce")' \
+    "$WORK/readyz.json" >/dev/null 2>&1 \
+    || fail "/readyz does not expose the effective modes"
+else
+  jq -e '.mode == "enforce" and (.rule_modes["audit-read"] == "audit") and (.rule_modes["enforce-read"] == "audit")' \
+    "$WORK/readyz.json" >/dev/null 2>&1 \
+    || fail "/readyz does not expose the downgraded effective mode"
+fi
 if [ -e "$WORK/mode.sock" ]; then
   fail "the mode socket was left behind"
 fi
 if pgrep -x oxmoat >/dev/null 2>&1; then
   fail "an oxmoat agent is still running"
 fi
+
+# Both event formats carry the shutdown event.
+TETRA="$WORK/tetragon.jsonl"
+: >"$TETRA"
+chmod 666 "$TETRA"
+$SUDO sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$WORK/tpid" \
+  "$BIN" run --policy "$WORK/p/audit.yaml" --mode audit --listen off \
+  --event-format tetragon --log-format json >"$TETRA" 2>"$WORK/tetragon.log" &
+TETRA_BG=$!
+TPID=""
+for _ in $(seq 1 100); do
+  [ -s "$WORK/tpid" ] && TPID="$(cat "$WORK/tpid")"
+  grep -q "oxmoat started" "$WORK/tetragon.log" 2>/dev/null && break
+  sleep 0.1
+done
+$SUDO kill -INT "$TPID" 2>/dev/null || true
+timeout 10 tail --pid="$TETRA_BG" -f /dev/null 2>/dev/null || true
+wait "$TETRA_BG" 2>/dev/null || true
+jq_e 'select(.oxmoat.rule == "stopped") | .process_kprobe.function_name == "oxmoat_agent"' "$TETRA" >/dev/null 2>&1 \
+  || fail "no agent stopped event in the Tetragon format"
 
 if [ "$FAILED" -ne 0 ]; then
   echo "obs-check diagnostics: $WORK (events: $EVENTS, log: $LOG)" >&2

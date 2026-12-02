@@ -4,6 +4,8 @@
 mod attach_probe;
 #[cfg(target_os = "linux")]
 mod baseline;
+#[cfg(target_os = "linux")]
+mod cgroup_attach;
 mod cli;
 #[cfg(target_os = "linux")]
 mod enrich;
@@ -40,6 +42,15 @@ use std::process::ExitCode;
 use clap::Parser;
 
 fn main() -> ExitCode {
+    if !(cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        && cfg!(target_endian = "little"))
+    {
+        eprintln!(
+            "oxmoat: unsupported architecture {}; x86_64 and aarch64, 64-bit little-endian only (DESIGN §23)",
+            std::env::consts::ARCH
+        );
+        return ExitCode::FAILURE;
+    }
     let cli = cli::Cli::parse();
     match cli::dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,

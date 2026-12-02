@@ -7,8 +7,8 @@
 use std::mem::size_of;
 
 use oxmoat_common::{
-    read_struct, EventHeader, EventKind, ExecEvent, ExitEvent, FileEvent, ForkEvent, SshAuthEvent,
-    SshSessionEvent, SyscallEvent,
+    read_struct, CompatSyscallEvent, EventHeader, EventKind, ExecEvent, ExitEvent, FileEvent,
+    ForkEvent, SshAuthEvent, SshSessionEvent, SyscallEvent,
 };
 use thiserror::Error;
 
@@ -20,12 +20,16 @@ use thiserror::Error;
 #[derive(Debug, Clone)]
 pub enum Decoded {
     Syscall(SyscallEvent),
+    /// A 32-bit compat syscall (raw number, no name; DESIGN §23.2).
+    CompatSyscall(CompatSyscallEvent),
     Exec(ExecEvent),
     File(FileEvent),
     SshAuth(SshAuthEvent),
     SshSession(SshSessionEvent),
     Fork(ForkEvent),
     Exit(ExitEvent),
+    Egress(oxmoat_common::EgressEvent),
+    Device(oxmoat_common::DeviceEvent),
     Agent(EventHeader),
 }
 
@@ -35,12 +39,15 @@ impl Decoded {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Syscall(_) => "syscall",
+            Self::CompatSyscall(_) => "compat_syscall",
             Self::Exec(_) => "exec",
             Self::File(_) => "file",
             Self::SshAuth(_) => "ssh_auth",
             Self::SshSession(_) => "ssh_session",
             Self::Fork(_) => "fork",
             Self::Exit(_) => "exit",
+            Self::Egress(_) => "egress",
+            Self::Device(_) => "device",
             Self::Agent(_) => "agent",
         }
     }
@@ -49,12 +56,15 @@ impl Decoded {
     pub fn header(&self) -> &EventHeader {
         match self {
             Self::Syscall(event) => &event.hdr,
+            Self::CompatSyscall(event) => &event.hdr,
             Self::Exec(event) => &event.hdr,
             Self::File(event) => &event.hdr,
             Self::SshAuth(event) => &event.hdr,
             Self::SshSession(event) => &event.hdr,
             Self::Fork(event) => &event.hdr,
             Self::Exit(event) => &event.hdr,
+            Self::Egress(event) => &event.hdr,
+            Self::Device(event) => &event.hdr,
             Self::Agent(header) => header,
         }
     }
@@ -77,12 +87,15 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, DecodeError> {
     let kind = EventKind::from_u16(header.kind).ok_or(DecodeError::UnknownKind(header.kind))?;
     match kind {
         EventKind::Syscall => Ok(Decoded::Syscall(read(bytes)?)),
+        EventKind::CompatSyscall => Ok(Decoded::CompatSyscall(read(bytes)?)),
         EventKind::Exec => Ok(Decoded::Exec(read(bytes)?)),
         EventKind::File => Ok(Decoded::File(read(bytes)?)),
         EventKind::SshAuth => Ok(Decoded::SshAuth(read(bytes)?)),
         EventKind::SshSession => Ok(Decoded::SshSession(read(bytes)?)),
         EventKind::Fork => Ok(Decoded::Fork(read(bytes)?)),
         EventKind::Exit => Ok(Decoded::Exit(read(bytes)?)),
+        EventKind::Egress => Ok(Decoded::Egress(read(bytes)?)),
+        EventKind::Device => Ok(Decoded::Device(read(bytes)?)),
         EventKind::Agent => Ok(Decoded::Agent(header)),
         EventKind::ContainerExec => Err(DecodeError::Unsupported(kind)),
     }
@@ -142,6 +155,21 @@ mod tests {
     }
 
     #[test]
+    fn decodes_compat_syscall_event() {
+        let event = CompatSyscallEvent {
+            hdr: header(EventKind::CompatSyscall),
+            nr: 26,
+            _pad: 0,
+        };
+        let decoded = decode(as_bytes(&event)).unwrap();
+        assert_eq!(decoded.kind(), "compat_syscall");
+        match decoded {
+            Decoded::CompatSyscall(decoded) => assert_eq!(decoded.nr, 26),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn decodes_exec_event() {
         let mut exec = ExecEvent {
             hdr: header(EventKind::Exec),
@@ -149,6 +177,7 @@ mod tests {
             vpid: 1,
             parent_comm: [0; consts::COMM_LEN],
             filename: [0; consts::FILENAME_BYTES],
+            interp: [0; consts::FILENAME_BYTES],
         };
         exec.parent_comm[..4].copy_from_slice(b"runc");
         exec.filename[..7].copy_from_slice(b"/bin/sh");
@@ -231,6 +260,7 @@ mod tests {
             vpid: 0,
             parent_comm: [0; consts::COMM_LEN],
             filename: [0; consts::FILENAME_BYTES],
+            interp: [0; consts::FILENAME_BYTES],
         };
         assert_eq!(decode(as_bytes(&exec)).unwrap().kind(), "exec");
 
@@ -321,5 +351,41 @@ mod tests {
         assert_eq!(Scope::All as u8, 0);
         assert_eq!(Scope::Containers as u8, 1);
         assert_eq!(Scope::Host as u8, 2);
+    }
+    #[test]
+    fn decodes_cgroup_events() {
+        let egress = oxmoat_common::EgressEvent {
+            hdr: header(EventKind::Egress),
+            family: 4,
+            proto: 6,
+            action: 1,
+            _pad: 0,
+            port: 443,
+            rule: 7,
+            addr: [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            _pad2: [0; 4],
+        };
+        match decode(as_bytes(&egress)).unwrap() {
+            Decoded::Egress(decoded) => {
+                assert_eq!(decoded.port, 443);
+                assert_eq!(decoded.rule, 7);
+                assert_eq!(decoded.addr[0], 10);
+                assert_eq!(decoded.action, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let device = oxmoat_common::DeviceEvent {
+            hdr: header(EventKind::Device),
+            access: 3,
+            major: 1,
+            minor: 3,
+            action: 1,
+            rule: 2,
+            _pad: 0,
+        };
+        assert!(matches!(
+            decode(as_bytes(&device)).unwrap(),
+            Decoded::Device(decoded) if decoded.major == 1 && decoded.minor == 3
+        ));
     }
 }

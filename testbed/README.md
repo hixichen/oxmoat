@@ -20,14 +20,16 @@ behind the eBPF claims.
 | CLI contract | any OS | `cargo test -p oxmoat --test cli` | Exit codes, `policy check/translate/compile`, `version`, Linux-only errors |
 | Manifest/chart invariants | any OS | `cargo test -p oxmoat --test deploy_manifests` | hostPID, privileged/capabilities, read-only host mounts, probes, resources, policy compiles for both arches, golden chart render |
 | Helm lint/render | VM (helm 3.16.3) | `helm lint deploy/helm/oxmoat` and the render-vs-golden diff in `verify.sh` | The chart renders what `deploy/k8s` contains |
-| Observability contract | VM, root | `testbed/obs-check.sh` | every required log message, event field and metric series; valid exposition; no non-JSON log lines ([OBSERVABILITY.md](../OBSERVABILITY.md)) |
+| Observability contract | VM, root, **every target** | `testbed/obs-check.sh` | every required log message, event field and metric series; valid exposition; no non-JSON log lines ([OBSERVABILITY.md](../OBSERVABILITY.md)); only the enforcement outcome is gated on `doctor` |
+| Preflight | any Linux | `testbed/preflight.sh` | the §16 rungs this kernel should provide, read-only, no root; `run.sh` fails a target when an `expect` line is unavailable in `doctor` |
+| Tetragon baseline | dev VM, opt-in | `OXMOAT_TETRAGON=1 testbed/compare-tetragon.sh` | pinned+sha256 release tarball, same policy corpus, RSS/map memory, open/exec overhead, event count (DESIGN §24.2) |
 | Verifier report | VM, root | `testbed/verifier-report.sh` | Every program variant (main object + fmod_ret) passes the verifier; records processed insns, jited/xlated size and stack use |
 | VM end-to-end | VM, root | `testbed/vm-test.sh` | Real eBPF attach, events, enforcement, packaging, health endpoint |
 | Static binary | VM | `testbed/vm-test.sh` with `OXMOAT_BIN=target/<target>/release/oxmoat` | The musl/static artifact has the same behavior |
 | Kernel matrix | `oxmoat-matrix` Lima VM (repo read-only) | `testbed/matrix/run.sh` (see below) | every program loads (or is skipped by the probe) and every scenario PASSes or SKIPs with a reason on 5.15, 6.3, 6.5, 6.7, 7.0 (+ 6.8 dev VM) |
 | Distro definitions | CI/VM definitions | `limactl validate testbed/lima/kernels/*.yaml` | Ubuntu 22.04, Debian 12, Rocky 9, LSM-disabled variants |
 | Distro kernels | `oxmoat-debian12`, `oxmoat-rocky9` | `MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current` | the same suite on Debian 12 (6.1) and Rocky 9 (5.14) |
-| x86_64 | GitHub Actions ubuntu-24.04 | CI `e2e-x86_64` | static build, `doctor`, `doctor --load-all`, vm-test with capability-aware SKIPs, ia32 compat helper (expected-fail documents DESIGN §23.2) |
+| x86_64 | GitHub Actions ubuntu-24.04 | CI `e2e (x86_64)` | static build, `doctor`, `doctor --load-all`, vm-test with capability-aware SKIPs, `32-bit syscall guard`: blocked in enforce / alerted in audit when the kernel has compat + an LSM/fmod_ret hook, SKIP otherwise (DESIGN §23.2) |
 | Coverage | VM | `cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85` | `oxmoat-core` line coverage gate in `verify.sh`/CI |
 
 Exactly one command runs everything in order and prints a PASS/FAIL table:
@@ -93,20 +95,19 @@ SUITE=0 testbed/matrix/run-targets.sh  # boot + doctor + verifier report only
 in the VM, and writes per-kernel `host.txt`, `doctor.txt`, `load-all.txt`, `suite.log` plus
 `summary.tsv` to `$OUT`. `summary.tsv` counts PASS, SKIP and FAIL separately.
 
-M11 results (static binary, `testbed/matrix/run-targets.sh`; `doctor --load-all` count includes the
-11 fmod_ret programs):
+M12 results (static binary, `testbed/matrix/run-targets.sh`; `doctor --load-all` count includes the
+five cgroup programs and 11 fmod_ret programs where they attach):
 
 | Target | kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
 |---|---|---|---|---|
-| ubuntu22-5.15 | 5.15.0 | 16 / 21 / 0 | not exposed before 5.16 | 29 / 23 / 0 |
-| debian12-6.1 | 6.1.0 | 16 / 21 / 0 | 315,894 (31.6 %) | 29 / 23 / 0 |
-| ubuntu24-6.8 | 6.8.0 | 47 / 0 / 0 | 258,563 (25.9 %) | 52 / 0 / 0 |
-| ubuntu24-6.8-nolsm | 6.8.0 | 36 / 11 / 0 | 258,553 (25.9 %) | 38 / 14 / 0 |
-| rocky10-6.12 | 6.12.0 | 46 / 1 / 0 | 354,264 (35.4 %) | 49 / 3 / 0 |
-| al2023-6.18 | 6.18.62 | 47 / 0 / 0 | 386,753 (38.7 %) | 50 / 2 / 0 |
-| ubuntu26-7.0 | 7.0.0 | 36 / 11 / 0 | 390,060 (39.0 %) | 38 / 14 / 0 |
-| 6.8 dev VM (release + static) | 6.8.0 | 47 / 0 / 0 | 258,563 (25.9 %) | 52 / 0 / 0 |
-| rocky9-5.14 (M10 extra, not rerun) | 5.14.0 | 16 / 21 / 0 | 176,129 (18 %) | 24 / 22 / 0 |
+| ubuntu22-5.15 | 5.15.0 | 21 / 21 / 0 | not exposed before 5.16 | 33 / 21 / 0 |
+| debian12-6.1 | 6.1.0 | 21 / 21 / 0 | 474,510 (47.5 %) | 33 / 21 / 0 |
+| ubuntu24-6.8 | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
+| ubuntu24-6.8-nolsm | 6.8.0 | 41 / 11 / 0 | 258,393 (25.8 %) | 43 / 11 / 0 |
+| rocky10-6.12 | 6.12.0 | 52 / 0 / 0 | 354,264 (35.4 %) | 51 / 3 / 0 |
+| al2023-6.18 | 6.18.62 | 52 / 0 / 0 | 386,753 (38.7 %) | 52 / 2 / 0 |
+| ubuntu26-7.0 | 7.0.0 | 41 / 11 / 0 | 390,060 (39.0 %) | 43 / 11 / 0 |
+| 6.8 dev VM (release + static) | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
 
 SKIPs are predicted by the probe (no BPF trampolines on 5.15/5.14 and Debian 6.1; no
 `override_return` on Debian/Rocky; no `lsm=bpf` on stock-nolsm/Ubuntu 26). The AL2023 VM in this
@@ -128,7 +129,7 @@ the static binary run every scenario.
 
 | Scenario | Proves |
 |---|---|
-| `default` | exec with kernel attribution (ppid/pid_ns/mnt_ns), LSM file read, `nsenter` container-exec, capabilities event, aya-log bridge, events never on stderr |
+| `default` | exec with kernel attribution (ppid/pid_ns/mnt_ns), a file read through the chosen rung (fentry when available, LSM/kprobe otherwise), `nsenter` container-exec, an exec-session id on the subtree, capabilities event, aya-log bridge, events never on stderr |
 | `kprobe` / `fentry` | the same file observation through `files=kprobe` and `files=fentry`, with the expected `source` |
 | `pki-default`, `pki-kprobe`, `pki-fentry` | k8s PKI read/write/rename/chmod/chown/unlink/create classification, `allow_exe` silence, agent self-noise silence, inode rescan after rotation |
 | `syscall-raw`, `syscall-tp` | raw tracepoint and tracepoint fallback; decoded `unshare`/`setns`/`mount`; per-tgid rate limiting and drop stats |
@@ -149,7 +150,10 @@ the static binary run every scenario.
 | `drift` | M11: `snapshot`, detect a new exe, learn mode writes the baseline without alerting |
 | `escape` | M11: a throwaway mount namespace re-enters `unshare`; `container_escape{signal=host_namespace}` |
 | `ports` | M11: loopback + wildcard listeners appear in `/ports`, emit `port_listen`, and are counted |
-| `obs-check` | M11: the full observability contract (logs, events, metrics, exposition validity, readiness), same script `verify.sh` runs |
+| `obs-check` | the full observability contract (logs, events, metrics, exposition validity, readiness) on **every** kernel; enforcement assertions follow `doctor` (blocked, or `would_block` + WARN/metric when the kernel cannot block) |
+| `mode-race` | a blocked read followed immediately by `mode set audit` still reports `mode=enforce` (20 iterations under CPU load; `header_flags::ENFORCED_RULE`) |
+| `cgroup-enforcement` | cgroup v2 egress deny (connect on a loopback port) and device deny (a temp `char 1:3` node) for a process moved into a temp cgroup; sampled `egress`/`device` events; detach after SIGINT; passes on LSM-less kernels; no cgroup/temp file left |
+| `preflight-compare` | (inside `testbed/matrix/run.sh`) every `expect feature=1` from `preflight.sh` has `[ok] feature` in `doctor`; summary.tsv has a `preflight` column |
 | `fault-*` | L8: SIGKILL mid-enforce, one-page ring-buffer overflow (drops counted), simulated missing LSM/BTF/ring buffer, unreadable policy, occupied port, sink write error → fail open (or refuse cleanly), WARN/metric, no leaked program |
 
 ## Reading a failure
@@ -195,6 +199,14 @@ The suite is designed for a throwaway VM and must never damage a real node.
 - The only podman image/container are `localhost/oxmoat:vmtest` and
   `oxmoat-vmtest`; both are removed in a trap.
 - Agents are stopped with `pgrep -x oxmoat` + `sudo kill -INT`, never
-  `pkill -f`.
+  `pkill -f`; `stop_agent` gives SIGINT 10 s and then SIGKILL, so a wedged
+  agent cannot hang the suite.
+- Every scenario has a 300 s deadline (`OXMOAT_SCENARIO_TIMEOUT`) and the whole
+  suite a 3600 s global watchdog (`OXMOAT_VMTEST_WATCHDOG`); a timeout names the
+  scenario in the FAIL line.
+- The cgroup scenario creates exactly one cgroup,
+  `/sys/fs/cgroup/oxmoat-vmtest-<pid>`: it is emptied with `cgroup.kill` and
+  removed with `rmdir` in the scenario and again in the trap. No other cgroup is
+  touched.
 - Temporary users, ssh drop-ins, pods, images, units, files and the
   health/metrics ports are removed or closed before the suite exits.

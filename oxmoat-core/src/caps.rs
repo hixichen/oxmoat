@@ -141,6 +141,27 @@ pub fn detect_syscall_prefix(text: &str) -> Option<SyscallPrefix> {
     None
 }
 
+/// Whether the kernel can dispatch 32-bit compat syscalls at all
+/// (DESIGN §23.2). Oxmoat does not model them; this only feeds the `doctor`
+/// note and the compat guard's coverage report. Checked against kallsyms
+/// because the wrappers are what the syscall dispatch actually reaches.
+#[must_use]
+pub fn detect_compat_syscalls(text: &str) -> bool {
+    [
+        "__ia32_sys_",
+        "__ia32_compat_sys_",
+        "__arm64_compat_sys_",
+        "compat_sys_",
+    ]
+    .iter()
+    .any(|prefix| {
+        text.split_whitespace().any(|word| {
+            word.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        })
+    })
+}
+
 /// Whether `/sys/kernel/debug/error_injection/list` contains `symbol`.
 ///
 /// Each line is `<symbol>\t<type>` (e.g. `__arm64_sys_ptrace\tERRNO`), so the
@@ -207,6 +228,16 @@ pub struct Capabilities {
     /// trampolines; proven by try-load+attach in the loader, predicted here).
     pub fmod_ret: bool,
     pub syscall_prefix: Option<SyscallPrefix>,
+    /// The kernel accepts 32-bit compat syscalls (DESIGN §23.2). Oxmoat alerts
+    /// and, where a hook is attached, denies them; it does not model them.
+    #[serde(default)]
+    pub compat_syscalls: bool,
+    /// Runtime page size (4/16/64 KiB), for the sizing report (DESIGN §23.5).
+    #[serde(default)]
+    pub page_size: u32,
+    /// Unified cgroup v2 hierarchy is mounted (DESIGN §24.3).
+    #[serde(default)]
+    pub cgroup_v2: bool,
     pub ring_buffer: bool,
     pub d_path: bool,
     pub current_task_btf: bool,
@@ -243,6 +274,23 @@ impl Capabilities {
             .map_or_else(|| "unknown".to_owned(), |version| version.to_string());
         let lines = [
             ("kernel", true, version),
+            (
+                "byte_order",
+                cfg!(all(
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )),
+                if cfg!(all(
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )) {
+                    "64-bit little-endian x86_64/aarch64".into()
+                } else {
+                    "unsupported architecture; Oxmoat supports 64-bit little-endian x86_64/aarch64 only"
+                        .to_owned()
+                },
+            ),
+            ("page_size", true, format!("{} bytes", self.page_size)),
             ("btf", self.btf, "CO-RE, BTF tracepoints".into()),
             (
                 "bpf_lsm",
@@ -297,7 +345,22 @@ impl Capabilities {
                 self.syscall_prefix
                     .map_or_else(|| "unknown".to_owned(), |prefix| prefix.to_string()),
             ),
+            (
+                "compat_syscalls",
+                false,
+                if self.compat_syscalls {
+                    "present; kernel accepts 32-bit syscalls; Oxmoat blocks/alerts them, does not model them"
+                        .to_owned()
+                } else {
+                    "absent".to_owned()
+                },
+            ),
             ("ring_buffer", self.ring_buffer, "BPF ring buffer".into()),
+            (
+                "cgroup_v2",
+                self.cgroup_v2,
+                "unified cgroup hierarchy; cgroup egress/device programs".into(),
+            ),
             ("d_path", self.d_path, "bpf_d_path file strings".into()),
             (
                 "current_task_btf",
@@ -648,7 +711,6 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
             .iter()
             .any(|rule| blocks(rule.action));
     let exec_need_block = blocks(policy.container_exec.action);
-    let syscalls_need_block = policy.syscall_rules.iter().any(|rule| blocks(rule.action));
     let files_enforcement = file_enforcement(caps);
     let exec_enforcement = exec_enforcement(caps);
     let mut syscalls_enforcement = syscall_enforcement(caps);
@@ -667,6 +729,15 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         // No blocking method: still observe with the best rung and report why.
         let method = first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]);
         FeaturePlan::degraded(method, "no enforcement-capable file hook (needs BPF LSM)")
+    } else if !files_need_block && policy.container_path_rules.is_empty() {
+        // Observe-only plan: fentry on `security_file_open` is measurably
+        // cheaper than the LSM hook (M12 perf) and has identical matching
+        // semantics. In-container path rules remain an LSM feature (DESIGN
+        // §5.5), so those policies keep the LSM hook.
+        FeaturePlan::new(first_available(
+            caps,
+            &[Method::Fentry, Method::Lsm, Method::Kprobe],
+        ))
     } else {
         match first_available(caps, &[Method::Lsm, Method::Fentry, Method::Kprobe]) {
             Method::Fentry => {
@@ -770,7 +841,9 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         },
         files_fmod: files_need_block && files_enforcement == Enforcement::FmodRet,
         exec_fmod: exec_need_block && exec_enforcement == Enforcement::FmodRet,
-        syscalls_fmod: syscalls_need_block && syscalls_enforcement == Enforcement::FmodRet,
+        // The built-in 32-bit guard always needs the syscall LSM/fmod shells,
+        // even when the policy has no syscall block rule (DESIGN §23.2).
+        syscalls_fmod: syscalls_enforcement == Enforcement::FmodRet,
         enforce_methods: rule_methods(
             policy,
             caps,
@@ -1241,6 +1314,11 @@ ffffffff81000200 T security_file_open
         let arm = "ffffc0000100 t __arm64_sys_openat\n";
         assert_eq!(detect_syscall_prefix(arm), Some(SyscallPrefix::Arm64));
         assert_eq!(detect_syscall_prefix("nope\n"), None);
+        assert!(detect_compat_syscalls("ffffffff8100 T __ia32_sys_ptrace\n"));
+        assert!(detect_compat_syscalls(
+            "ffffc000 t __arm64_compat_sys_openat\n"
+        ));
+        assert!(!detect_compat_syscalls(kallsyms));
 
         // The real debugfs file is `<symbol>\tERRNO`; accept both that and a
         // bare symbol list.
@@ -1324,12 +1402,13 @@ requireEnforcement: true
 "#;
 
     #[test]
-    fn ubuntu_default_prefers_fentry_and_reports_degradation() {
+    fn ubuntu_default_prefers_fentry_for_observe() {
         let caps = caps_ubuntu_2404();
         let attach = plan(&caps, &policy(SMOKE));
         assert_eq!(attach.exec.method, Method::Tracepoint);
         assert_eq!(attach.files.method, Method::Fentry);
-        assert!(attach.files.degraded);
+        // Observe-only: fentry is the cheap rung, not a degradation.
+        assert!(!attach.files.degraded);
         assert_eq!(attach.syscalls.method, Method::RawTracepoint);
         assert_eq!(attach.transport, Transport::RingBuf);
         assert_eq!(attach.path_source, PathSource::DPath);
@@ -1425,11 +1504,15 @@ requireEnforcement: true
         assert_eq!(attach.files.method, Method::Fentry);
         assert_eq!(attach.task_source, TaskSource::CurrentTaskBtf);
 
-        // 6.8 with lsm=...,bpf.
+        // 6.8 with lsm=...,bpf: an observe-only plan still prefers fentry,
+        // which measured cheaper than the LSM hook (M12).
         caps.bpf_lsm_active = true;
         let attach = plan(&caps, &policy(SMOKE));
-        assert_eq!(attach.files.method, Method::Lsm);
+        assert_eq!(attach.files.method, Method::Fentry);
         assert!(!attach.files.degraded);
+        // A block rule requires LSM.
+        let attach = plan(&caps, &policy(BLOCKING));
+        assert_eq!(attach.files.method, Method::Lsm);
     }
 
     #[test]
@@ -1636,5 +1719,25 @@ containerExec:
         let attach = plan(&caps, &compiled);
         assert!(attach.downgraded_rules.contains(&"bin-drift".to_owned()));
         assert!(attach.downgraded_rules.contains(&"token-read".to_owned()));
+    }
+    #[test]
+    fn container_path_observe_keeps_the_lsm_hook() {
+        let mut caps = caps_ubuntu_2404();
+        caps.bpf_lsm_active = true;
+        let policy = policy(
+            r#"
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+containerPaths:
+  - name: bin-drift
+    prefixes: [/usr/bin]
+    ops: [write]
+    action: observe
+"#,
+        );
+        let attach = plan(&caps, &policy);
+        assert_eq!(attach.files.method, Method::Lsm);
+        assert!(!attach.files.degraded);
     }
 }

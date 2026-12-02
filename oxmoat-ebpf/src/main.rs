@@ -12,6 +12,8 @@
 #![cfg_attr(target_arch = "bpf", no_builtins)]
 
 #[cfg(target_arch = "bpf")]
+mod cgroup;
+#[cfg(target_arch = "bpf")]
 mod enforce;
 #[cfg(target_arch = "bpf")]
 mod enforce_core;
@@ -40,7 +42,8 @@ use oxmoat_common::{
         ARG_MATCH_LEN, CONTAINER_PATH_RULES_MAX, ENFORCE_LEN, EVENTS_BUFFER_BYTES, LSM_ENFORCE_LEN,
         STATS_LEN, SYSCALL_FILTER_LEN,
     },
-    ArgMatch, Config, InodeKey, PathRule, PathScratch, TokenBucket, TpOffsets, WatchRule,
+    ArgMatch, Config, DeviceRule, EgressRule, InodeKey, PathRule, PathScratch, TokenBucket,
+    TpOffsets, WatchRule,
 };
 
 /// Loader-provided configuration and BTF-resolved field offsets.
@@ -85,6 +88,12 @@ pub(crate) static ENFORCE: Array<u64> = Array::with_max_entries(ENFORCE_LEN, 0);
 #[cfg(target_arch = "bpf")]
 #[map]
 pub(crate) static LSM_ENFORCE: Array<u64> = Array::with_max_entries(LSM_ENFORCE_LEN, 0);
+
+/// Packed decision for the built-in `builtin-no-32bit` rule (DESIGN §23.2).
+/// One entry: there is no per-number compat table.
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static COMPAT_ENFORCE: Array<u64> = Array::with_max_entries(1, 0);
 
 /// Runtime enforce mask: one bit per policy document (DESIGN §16.1).
 #[cfg(target_arch = "bpf")]
@@ -136,6 +145,19 @@ pub(crate) static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STATS_
 #[cfg(target_arch = "bpf")]
 #[map]
 pub(crate) static EVENTS: RingBuf = RingBuf::with_byte_size(EVENTS_BUFFER_BYTES, 0);
+
+/// Cgroup egress rules (DESIGN §24.3). Indexed by rule number; zeroed entries
+/// never match because `action == 0`.
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static EGRESS_RULES: Array<EgressRule> =
+    Array::with_max_entries(oxmoat_common::consts::EGRESS_RULES_MAX, 0);
+
+/// Cgroup device rules (DESIGN §24.3).
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static DEVICE_RULES: Array<DeviceRule> =
+    Array::with_max_entries(oxmoat_common::consts::DEVICE_RULES_MAX, 0);
 
 /// PerfEventArray fallback transport (DESIGN §14.3). `max_entries` is set to
 /// the online CPU count by the loader at load time.

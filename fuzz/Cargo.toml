@@ -47,6 +47,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "agentconfig"
+path = "fuzz_targets/agentconfig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "btf"
 path = "fuzz_targets/btf.rs"
 test = false

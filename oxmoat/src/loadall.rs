@@ -231,6 +231,22 @@ fn load_one(
             let _ = program.unload();
             result
         }
+        Program::CgroupSockAddr(program) => {
+            program
+                .load()
+                .with_context(|| format!("loading cgroup/sock_addr {name}"))?;
+            let result = collect(program.info(), &mut info);
+            let _ = program.unload();
+            result
+        }
+        Program::CgroupDevice(program) => {
+            program
+                .load()
+                .with_context(|| format!("loading cgroup/dev {name}"))?;
+            let result = collect(program.info(), &mut info);
+            let _ = program.unload();
+            result
+        }
         other => Err(anyhow!(
             "{name}: program type {kind} is not one this report loads (found {other:?})"
         )),
@@ -258,6 +274,8 @@ fn unload(program: &mut Program) {
         Program::TracePoint(program) => drop(program.unload()),
         Program::RawTracePoint(program) => drop(program.unload()),
         Program::UProbe(program) => drop(program.unload()),
+        Program::CgroupSockAddr(program) => drop(program.unload()),
+        Program::CgroupDevice(program) => drop(program.unload()),
         _ => {}
     }
 }
@@ -270,6 +288,7 @@ enum Requirement {
     Tracepoint,
     RawTracepoint,
     Uprobe,
+    Cgroup,
 }
 
 fn requirement(kind: &str) -> Option<Requirement> {
@@ -280,6 +299,7 @@ fn requirement(kind: &str) -> Option<Requirement> {
         "tracepoint" => Some(Requirement::Tracepoint),
         "raw_tp" => Some(Requirement::RawTracepoint),
         "uprobe" => Some(Requirement::Uprobe),
+        "cgroup_sock_addr" | "cgroup_dev" => Some(Requirement::Cgroup),
         _ => None,
     }
 }
@@ -304,6 +324,7 @@ fn unsupported(
             Some("raw_tp/sys_enter is not available")
         }
         Requirement::Uprobe if !capabilities.uprobes => Some("uprobes are not available"),
+        Requirement::Cgroup if !capabilities.cgroup_v2 => Some("cgroup v2 is not mounted"),
         _ => None,
     }
 }
@@ -316,6 +337,8 @@ fn program_kind(ebpf: &Ebpf, name: &str) -> &'static str {
         Some(Program::TracePoint(_)) => "tracepoint",
         Some(Program::RawTracePoint(_)) => "raw_tp",
         Some(Program::UProbe(_)) => "uprobe",
+        Some(Program::CgroupSockAddr(_)) => "cgroup_sock_addr",
+        Some(Program::CgroupDevice(_)) => "cgroup_dev",
         _ => "other",
     }
 }
@@ -326,6 +349,11 @@ fn attach_target(name: &str) -> Option<String> {
         "on_exec" => "sched/sched_process_exec",
         "on_fork" => "sched/sched_process_fork",
         "on_exit" => "sched/sched_process_exit",
+        "egress_connect4" => "cgroup/connect4",
+        "egress_connect6" => "cgroup/connect6",
+        "egress_sendmsg4" => "cgroup/sendmsg4",
+        "egress_sendmsg6" => "cgroup/sendmsg6",
+        "device_filter" => "cgroup/dev",
         "sys_enter_raw" => "sys_enter",
         "sys_enter_tp" => "raw_syscalls/sys_enter",
         "syscall_block_kprobe" => "sys_<name> (chosen by policy)",

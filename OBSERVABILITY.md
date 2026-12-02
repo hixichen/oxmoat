@@ -18,10 +18,10 @@ valid JSON.
 | `rule downgraded to observe …` | WARN | `rule` | capability or `min-enforcement` downgrade |
 | `enforcement was requested but no rule resolves to enforce` | WARN | – | startup |
 | `policy-level audit downgraded enforcement …` | WARN | `policy`, `rules` | an enforce request meets an audit policy |
-| `break glass engaged` | WARN | `signal`, `state` | first `SIGUSR1` |
+| `break glass engaged` | WARN | `signal`, `state` | first `SIGUSR1` (exactly one line per signal) |
 | `break glass already engaged; enforcement stays off until restart` | WARN | `signal` | every later `SIGUSR1` |
 | `enforcement mode changed` | INFO | `scope`, `policy`, `old`, `new`, `mask`, `peer_pid`, `peer_uid` | every `oxmoat mode set` |
-| `shutdown summary` | INFO | `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` | `SIGINT`/pump stop |
+| `shutdown summary` | INFO | `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` | `SIGINT`/pump stop; the same data is the `agent` `stopped` event |
 | `health and metrics endpoint listening` | INFO | `address` | after bind |
 | `oxmoat started` | INFO | `mode`, rule/program counts | once |
 
@@ -31,7 +31,11 @@ violation. Events never appear on stderr.
 ## Events
 
 Every event carries `mode` (the effective §16.1 mode at emission). Blocked and
-`would_block` events also carry `rule`, `policy`, and `enforce_method`.
+`would_block` events also carry `rule`, `policy`, and `enforce_method`. The
+kernel sets `header_flags::ENFORCED_RULE` when the rule resolved to enforce at
+decision time, so a blocked record read after `mode set audit` still says
+`mode: "enforce"`; `reason` explains a verdict that did not enforce
+(`break_glass`, `downgraded`).
 Exec events report the **new** image: `process.comm` is the basename of the
 executed file, and the pre-exec comm is `previous_comm`.
 
@@ -40,15 +44,19 @@ executed file, and the pre-exec comm is `previous_comm`.
 | `exec` | `exec.filename`, `exec.vpid`, `exec.flags`, `process.comm` = new image |
 | `file` | `op`, `path`, `rule`, `mode`, `policy`, `enforce_method` |
 | `syscall` | `syscall`, `args`, `rule` (when a policy covers it) |
+| `compat_syscall` | `syscall_nr` (raw 32-bit number), `arch`, `rule: "builtin-no-32bit"`, `mode`; no name and no argument decode (DESIGN §23.2) |
 | `container_exec` | `via`, `parent`, `exec_session_id` |
 | `ssh_auth` / `ssh_session` | `result`, `user`, `rhost`, `pam_func`, `pam_retval` |
 | `agent` `started` | `message.policies[]` with `name`, `mode`, `sha256`, `source` |
 | `agent` `capabilities` | `message.capabilities`, `message.plan` |
 | `agent` `mode_switch` | `message` with `scope`, `policy`, `old`, `new`, `mask`, peers |
-| `agent` `break_glass` | `message` |
+| `agent` `break_glass` | `message`, `reason=break_glass`, `mode: "audit"` |
+| `agent` `stopped` | `message` JSON with `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` |
 | `process_drift` | `drift.reason` (`new_exe`, `new_parent`, `new_user`, `exe_replaced`), `drift.scope`, `drift.exe` |
 | `container_escape` | `signal` (`host_namespace`, `container_mount`, `host_control_write`, …), `detail` |
 | `port_listen` / `port_close` | `port.{proto,family,addr,port,exposure,netns,allowed}` |
+| `egress` | `net.{family,proto,addr,port}`, `rule: "egress"`, `action`; one record per 64 decisions per CPU |
+| `device` | `device.{kind,major,minor,access}`, `rule: "device"`; sampled |
 
 Both formats (`--event-format oxmoat|tetragon`) carry the same information; the
 Tetragon subset puts Oxmoat-only fields under `"oxmoat"`.
@@ -62,10 +70,11 @@ TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
 |---|---|---|
 | `build_info` | `version, commit, target, static` | build facts |
 | `start_time_seconds`, `kernel_info` | – / `release,arch` | identity |
-| `events_total` | `kind,action,source,severity` | events emitted |
+| `events_total` | `kind,action,source,severity` | events emitted; `kind="compat_syscall"` counts 32-bit syscalls |
 | `events_dropped_total` | `reason=ringbuf\|rate_limit\|sink` | losses |
 | `kernel_events_total`, `kernel_matches_total` | – | kernel counters |
-| `verdicts_total` | `rule,action=blocked\|killed\|would_block\|observed` | per-rule verdicts |
+| `kernel_blocked_total`, `kernel_killed_total` | – | kernel-side denials/kills (all rules) |
+| `verdicts_total` | `rule,action=blocked\|killed\|would_block\|observed` | **policy-rule** outcomes only; agent/drift/escape/port/cgroup events are not counted. Before the first verdict one zero sample `{rule="none",action="observed"}` keeps the family visible (`none` is a sentinel, never an event rule) |
 | `attach_method` | `feature,method,degraded` | chosen rung |
 | `programs_attached` | `feature,method` | attached programs (labeled) |
 | `programs_attached_total` | – | sum |
@@ -76,10 +85,10 @@ TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
 | `policies_loaded` | – | documents |
 | `policy_load_errors_total` | `reason` | load failures |
 | `policy_rules` | `action` | compiled rules |
-| `mode` | `policy,rule,mode` | effective mode |
+| `mode` | `policy,rule,mode` | effective mode; a built-in rule uses `policy="builtin"` |
 | `mode_requested` | `policy,mode` | policy-level request |
 | `agent_mode` | `mode` | agent-level mode |
-| `mode_switches_total` | `scope` | runtime switches |
+| `mode_switches_total` | `scope=agent\|break_glass\|<policy>` | runtime switches; break-glass is a mode switch |
 | `break_glass` | – | 0/1 |
 | `watched_inodes` | – | inode watch size |
 | `process_cache_entries` | – | /proc cache |

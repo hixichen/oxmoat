@@ -60,6 +60,19 @@ impl Arch {
             .map(|(_, nr)| *nr)
     }
 
+    /// Runtime `TIF_32BIT`/`TIF_IA32` bit in `task_struct.thread_info.flags`
+    /// used to detect compat tasks (DESIGN §23.2). The guard is blunt: there
+    /// is no per-number compat model.
+    #[must_use]
+    pub const fn compat_tif_flag(self) -> u32 {
+        match self {
+            // include/linux/thread_info.h: TIF_IA32 = 17 on x86, TIF_32BIT = 22
+            // on arm64.
+            Self::X86_64 => 1 << 17,
+            Self::Aarch64 => 1 << 22,
+        }
+    }
+
     /// Name for `nr`. Aliased numbers (e.g. aarch64 `sync_file_range` and
     /// `sync_file_range2`) return the first name in the table.
     #[must_use]
@@ -424,6 +437,12 @@ mod tests {
         assert_eq!(flag_names(0, CLONE_FLAGS), "0");
         assert_eq!(flag_names(1 << 50, CLONE_FLAGS), "0x4000000000000");
         assert_eq!(ptrace_request(0x999), "0x999");
+    }
+
+    #[test]
+    fn compat_tif_flag_is_per_arch() {
+        assert_eq!(Arch::X86_64.compat_tif_flag(), 1 << 17);
+        assert_eq!(Arch::Aarch64.compat_tif_flag(), 1 << 22);
     }
 
     #[test]

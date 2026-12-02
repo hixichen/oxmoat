@@ -22,56 +22,67 @@ security-relevant kernel activity and can block it using BPF LSM.
 | Container-escape signals (host namespace, mounts, host knobs, runtime sockets, `/proc` escape) | ✅ | ✅ via the same rules |
 | Listening-port inventory, wildcard flagging, `/ports` | ✅ | — |
 | Per-rule audit/enforce modes, root-only runtime switch, promotion report | ✅ | ✅ |
+| Per-container egress deny by CIDR/port and device deny, without BPF LSM (`AgentConfig egress:`/`devices:`) | ✅ sampled events + counters | ✅ (`cgroup/connect*`, `sendmsg*`, `cgroup/dev`) |
+| 32-bit compat syscall guard (built-in `builtin-no-32bit`: one `compat_syscall` event; no 32-bit model) | ✅ | ✅ where a syscall LSM/fmod_ret hook exists |
 
 Enforcement defaults to **audit mode** (`would_block: true` in events). It is switched on per rule or globally.
 
 ## Requirements
 
-- Linux with BTF (`/sys/kernel/btf/vmlinux`), aarch64 or x86_64 — see *Tested kernels* below for what
-  actually works today
-- For enforcement: `CONFIG_BPF_LSM=y` and `bpf` in the `lsm=` boot parameter
+- Linux with BTF (`/sys/kernel/btf/vmlinux`), **x86_64 or aarch64, 64-bit only** (little-endian);
+  see *Tested kernels* below for what actually works today. Other architectures are refused at
+  startup
+- For enforcement: `CONFIG_BPF_LSM=y` and `bpf` in the `lsm=` boot parameter. On
+  vendor kernels where that cannot be set, file/exec enforcement falls back to
+  `fmod_ret/security_*` (kernel ≥ 5.7 x86_64 / ≥ 6.0 arm64) and egress/device
+  rules use cgroup v2 programs, which need no LSM. `testbed/preflight.sh`
+  prints which rungs a node provides before anything is installed.
 - Root, or capabilities `CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE`
 
 Run `oxmoat doctor` to check a node.
 
 ## Tested kernels and resource use
 
+Supported: **x86_64 and aarch64, 64-bit only** (little-endian). Other
+architectures are refused at startup.
+
 Kernel matrix (`testbed/matrix/run-targets.sh`, aarch64, real distro/cloud kernels):
 
 | Target | Status |
 |---|---|
-| Ubuntu 24.04 (6.8, `lsm=bpf`) | full end-to-end suite 52/52 with both binaries; 47/47 programs verify (max 258,563) |
-| Ubuntu 24.04 (6.8, no `lsm=bpf`) | 38 PASS / 14 predicted SKIP (`enforce-fmod-ret` PASS); 36/11/0 programs |
-| Debian 12 (6.1) | LSM/fentry/fmod_ret load but cannot attach (ENOTSUPP); the try-attach probe selects kprobe file hooks, `attach-coverage` proves file/exec/syscall events, blocking rules are downgraded. max 315,894 (31.6 %) |
-| Ubuntu 22.04 (5.15) | no BPF trampolines: kprobe/tracepoint paths, 29 PASS / 23 SKIP / 0 FAIL |
-| Rocky 10 (6.12) | 49 PASS / 3 SKIP / 0 FAIL (no `override_return`, no sshpass); 46/1/0 programs verify |
-| Amazon Linux 2023 (6.18) | 50 PASS / 2 SKIP / 0 FAIL (image has no podman/sshpass); 47/0/0 programs verify |
-| Ubuntu 26.04 (7.0) | 38 PASS / 14 SKIP / 0 FAIL (no `lsm=bpf`); 36/11/0 programs verify |
-| x86_64 | CI `e2e-x86_64` job (real x86_64 runner): static build, `doctor`, `doctor --load-all` and capability-aware vm-test; the ia32 compat test reports its DESIGN §23.2 gap explicitly |
+| Ubuntu 24.04 (6.8, `lsm=bpf`) | full end-to-end suite **54/0/0** with both binaries; 52/52 programs verify (max 258,401, 25.8 %) |
+| Ubuntu 24.04 (6.8, no `lsm=bpf`) | **43 PASS / 11 SKIP / 0 FAIL** (`enforce-fmod-ret` and `cgroup-enforcement` PASS); 41/11/0 programs |
+| Debian 12 (6.1) | LSM/fentry/fmod_ret load but cannot attach (ENOTSUPP); the try-attach probe selects kprobe file hooks, `attach-coverage` proves file/exec/syscall events, blocking rules are downgraded. **33 / 21 / 0**, max 474,510 (47.5 %) |
+| Ubuntu 22.04 (5.15) | no BPF trampolines: kprobe/tracepoint paths, **33 PASS / 21 SKIP / 0 FAIL**; 21/21/0 programs |
+| Rocky 10 (6.12) | **51 PASS / 3 SKIP / 0 FAIL** (no `override_return`, no sshpass) |
+| Amazon Linux 2023 (6.18) | **52 PASS / 2 SKIP / 0 FAIL** (image has no podman/sshpass); cgroup egress enforced, device link not invoked (SKIP with reason) |
+| Ubuntu 26.04 (7.0) | no `lsm=bpf`: **43 PASS / 11 SKIP / 0 FAIL**, observe via fentry/kprobe, cgroup egress PASS |
+| x86_64 | CI `e2e (x86_64)` job (real x86_64 runner): static build, `doctor`, `doctor --load-all`, capability-aware vm-test and the `32-bit syscall guard` step (blocked in enforce, alerted in audit; SKIP when the kernel or hook is absent) |
 
 The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
 reports the degraded feature, so these are coverage limits, not stability risks (see
 [SAFETY.md](SAFETY.md)).
 
-Memory (6.8, 4 CPUs, measured, flat under load): **11.4 MiB user RSS + 3.0 MiB kernel BPF maps =
-14.3 MiB** for the static binary, and **48.4 + 3.0 = 51.3 MiB** for the glibc build (glibc retains
+Memory (6.8, 4 CPUs, measured, flat under load): **13.1 MiB user RSS + 3.0 MiB kernel BPF maps =
+16.1 MiB** for the static binary, and **45.2 + 3.0 = 48.2 MiB** for the glibc build (glibc retains
 freed BTF arena pages; both are below the 64 MiB goal). Budget: **hard limit 256 MiB per node**
 including kernel memory (charged to the pod's cgroup on ≥ 5.11; the Helm chart and systemd unit set
 that limit). Details: [MEMORY.md](MEMORY.md).
 
 ## Roadmap
 
-Designed in [DESIGN.md](DESIGN.md), not implemented yet:
+Designed in [DESIGN.md](DESIGN.md); milestones through M12 are implemented:
 - **M9 (done)** Tetragon `TracingPolicy`-compatible policies and translation report (§15), Tetragon
   event format, `AgentConfig`, policy directories, and the per-rule enforcement ladder with
   `fmod_ret` so file blocking works without `lsm=bpf` (§16).
 - **M10 (done)** comprehensive tests: property, fuzz, golden, fault injection, false-positive,
-  performance, soak, kernel matrix, coverage, ia32 compat helper (§12.1).
+  performance, soak, kernel matrix, coverage, 32-bit syscall guard (§12.1).
 - **M11 (done)** process snapshot & drift (§20), container-escape detection (§21), listening-port
   monitoring (§22), and per-rule audit ↔ enforce switching over `/run/oxmoat.sock` with a
   promotion report (§16.1). Observability contract: [OBSERVABILITY.md](OBSERVABILITY.md).
-- **M12** ARM64/multi-arch hardening incl. 32-bit compat syscall bypass (§23), footprint budget,
-  cgroup egress/device enforcement for hosts without BPF LSM, preflight, Tetragon comparison (§24).
+- **M12 (done)** 64-bit-only targets (x86_64/aarch64) with one blunt 32-bit syscall guard instead of compat tables (§23), footprint
+  budget and hot-path cuts, cgroup egress/device enforcement for hosts without BPF LSM,
+  `testbed/preflight.sh`, and the opt-in Tetragon comparison (§24).
 
 ## Build
 
@@ -316,7 +327,7 @@ Events are never written to the log stream. A periodic `stats` INFO line
  "kernel_drops":0,"watch_matches":0,"syscall_rate_limited":0,"blocked":0,
  "killed":0,"process_cache_entries":2},"target":"oxmoat::loader"}
 {"level":"INFO","fields":{"message":"attach plan",
- "plan":"exec=tracepoint files=lsm ssh=uprobe syscalls=raw_tp ..."}}
+ "plan":"exec=tracepoint files=fentry ssh=uprobe syscalls=raw_tp ..."}}
 ```
 
 Each attached feature logs one INFO line with its method; every downgrade logs
@@ -324,6 +335,27 @@ WARN with the rule name. **Break-glass:** `SIGUSR1` sets the kernel flag checked
 on every verdict, so everything becomes observe immediately; a WARN and an
 `agent` event are emitted. Either stop the agent or send `SIGINT` to end
 enforcement; nothing is pinned, so the programs disappear with the process.
+Cgroup egress and device rules live in an `AgentConfig` (`--config`) and are scoped
+to one explicit cgroup v2 directory:
+
+```yaml
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: enforce
+egress:
+  cgroup: /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod123.slice
+  rules:
+    - {cidr: 169.254.169.254/32, ports: [80, 443], action: block}   # metadata service
+devices:
+  cgroup: /sys/fs/cgroup/system.slice
+  rules:
+    - {kind: char, major: "195", minor: "*", access: rw, action: block}  # no NVIDIA nodes
+```
+
+`oxmoat doctor` reports `cgroup_v2`, `compat_syscalls` (a warning-level note: the
+kernel accepts 32-bit syscalls; Oxmoat blocks/alerts them but does not model them),
+`page_size` and `byte_order`; `testbed/preflight.sh` gives the same picture read-only.
+
 See [SAFETY.md](SAFETY.md) and the [testbed](testbed/README.md) for the full
 safety argument and the verification commands.
 

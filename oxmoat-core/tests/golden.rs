@@ -253,6 +253,7 @@ fn exec_event() -> Event {
         argv: vec!["id".to_owned()],
         vpid: 777,
         flags: 0,
+        interp: None,
     });
     event
 }
@@ -320,6 +321,38 @@ fn port_event() -> Event {
     event
 }
 
+fn egress_event() -> Event {
+    let mut event = file_event();
+    event.kind = EventKind::Egress;
+    event.rule = Some("egress".to_owned());
+    event.op = None;
+    event.path = None;
+    event.source = Some("cgroup".to_owned());
+    event.net = Some(oxmoat_core::event::NetInfo {
+        family: "ipv4".to_owned(),
+        proto: "tcp".to_owned(),
+        addr: "169.254.169.254".to_owned(),
+        port: 80,
+    });
+    event
+}
+
+fn device_event() -> Event {
+    let mut event = file_event();
+    event.kind = EventKind::Device;
+    event.rule = Some("device".to_owned());
+    event.op = None;
+    event.path = None;
+    event.source = Some("cgroup".to_owned());
+    event.device = Some(oxmoat_core::event::DeviceInfo {
+        kind: "node".to_owned(),
+        major: 195,
+        minor: 0,
+        access: "read,write".to_owned(),
+    });
+    event
+}
+
 #[test]
 fn both_event_formats_are_stable() {
     let file = file_event();
@@ -327,6 +360,8 @@ fn both_event_formats_are_stable() {
     let drift = mode_drift_event();
     let escape = escape_event();
     let port = port_event();
+    let egress = egress_event();
+    let device = device_event();
     let actual = serde_json::to_string_pretty(&json!({
         "oxmoat": {
             "file": file,
@@ -334,6 +369,8 @@ fn both_event_formats_are_stable() {
             "drift": drift,
             "escape": escape,
             "port": port,
+            "egress": egress,
+            "device": device,
         },
         "tetragon": {
             "file": tetragon::render(&file, "golden-node"),
@@ -341,6 +378,8 @@ fn both_event_formats_are_stable() {
             "drift": tetragon::render(&drift, "golden-node"),
             "escape": tetragon::render(&escape, "golden-node"),
             "port": tetragon::render(&port, "golden-node"),
+            "egress": tetragon::render(&egress, "golden-node"),
+            "device": tetragon::render(&device, "golden-node"),
         },
     }))
     .expect("serializing events");

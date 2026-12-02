@@ -22,6 +22,8 @@ pub const SCHEMA_VERSION: u8 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     Syscall,
+    /// A 32-bit compat syscall (raw number; DESIGN §23.2).
+    CompatSyscall,
     File,
     Exec,
     ContainerExec,
@@ -37,6 +39,10 @@ pub enum EventKind {
     PortListen,
     /// M11: a listening socket disappeared (DESIGN §22).
     PortClose,
+    /// M12: sampled cgroup egress decision (DESIGN §24.3).
+    Egress,
+    /// M12: sampled cgroup device-access decision (DESIGN §24.3).
+    Device,
 }
 
 /// Whether the kernel observed or denied the operation.
@@ -168,6 +174,10 @@ pub struct ExecInfo {
     pub vpid: u32,
     /// `oxmoat_common::exec_flags` bits.
     pub flags: u32,
+    /// `bprm->interp` when it differs from `filename` (binfmt_misc / qemu-user,
+    /// DESIGN §23.7). Absent for native binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interp: Option<String>,
 }
 
 /// Process identity that differed from the captured baseline (DESIGN §20).
@@ -182,6 +192,25 @@ pub struct DriftInfo {
     pub user: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+}
+
+/// Destination of a sampled cgroup egress decision (DESIGN §24.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetInfo {
+    pub family: String,
+    pub proto: String,
+    pub addr: String,
+    pub port: u16,
+}
+
+/// One cgroup device-access decision (DESIGN §24.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// `char`, `block` or `any`.
+    pub kind: String,
+    pub major: u32,
+    pub minor: u32,
+    pub access: String,
 }
 
 /// Listening-socket detail (DESIGN §22).
@@ -234,6 +263,12 @@ pub struct Event {
     pub break_glass: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syscall: Option<String>,
+    /// Raw syscall number, set for `compat_syscall` (there is no name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall_nr: Option<u32>,
+    /// Target architecture, set for `compat_syscall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<[u64; 6]>,
     /// Human-readable syscall arguments for the syscalls oxmoat knows how to
@@ -288,6 +323,15 @@ pub struct Event {
     pub drift: Option<DriftInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<PortInfo>,
+    /// Why a verdict was not enforced (`break_glass`, `audit`, `downgraded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Destination of a sampled cgroup egress decision (DESIGN §24.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<NetInfo>,
+    /// Target of a sampled cgroup device decision (DESIGN §24.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceInfo>,
 }
 
 impl Event {
@@ -310,6 +354,8 @@ impl Event {
             would_block: false,
             break_glass: false,
             syscall: None,
+            syscall_nr: None,
+            arch: None,
             args: None,
             syscall_args: None,
             exec: None,
@@ -331,6 +377,9 @@ impl Event {
             detail: None,
             drift: None,
             port: None,
+            reason: None,
+            net: None,
+            device: None,
         }
     }
 }

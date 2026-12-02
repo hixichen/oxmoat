@@ -116,11 +116,11 @@ jobs:
           path: target/${{ matrix.target }}/release/oxmoat
           if-no-files-found: error
 
-  # x86_64 runtime coverage (DESIGN §23): no arm64 compat execution exists on
-  # Apple Silicon, so the real x86_64 kernel path runs here. Capability-aware
-  # vm-test scenarios SKIP what the runner's kernel cannot do (no BPF LSM).
+  # x86_64 runtime coverage (DESIGN §23): the real x86_64 kernel path runs
+  # here; there is no x86_64 VM on Apple Silicon. Capability-aware vm-test
+  # scenarios SKIP what the runner's kernel cannot do (no BPF LSM).
   e2e-x86_64:
-    name: e2e + ia32 compat (x86_64)
+    name: e2e (x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -177,12 +177,12 @@ jobs:
             exit "$rc"
           fi
 
-      - name: ia32 compat bypass (expected-fail documents DESIGN §23.2 if open)
+      - name: 32-bit syscall guard
         run: |
           set -euo pipefail
           bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
           sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" ./testbed/x86_64-compat.sh | tee /tmp/compat.txt
-          grep -qE 'PASS|EXPECTED-FAIL|SKIP' /tmp/compat.txt
+          grep -qE 'PASS|SKIP' /tmp/compat.txt
 
   coverage:
     name: coverage (oxmoat-core >= 85 % lines)

@@ -21,10 +21,11 @@ pub mod consts {
     /// `--ringbuf-size`; 2 MiB is the §24.1 default.
     pub const EVENTS_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
 
-    /// `SYSCALL_FILTER: Array<u8>[512]`, indexed by per-arch syscall nr.
+    /// `SYSCALL_FILTER: Array<u8>[512]`, indexed by the native syscall nr.
+    /// 32-bit ABI numbers are never indexed: the compat guard is not a table.
     pub const SYSCALL_FILTER_LEN: u32 = 512;
 
-    /// `ENFORCE: Array<u32>[512]`, packed action/scope per syscall nr.
+    /// `ENFORCE: Array<u64>[512]`, packed action/scope per native syscall nr.
     pub const ENFORCE_LEN: u32 = 512;
 
     /// `LSM_ENFORCE: Array<u32>[4]`, packed action/scope per `lsm_class`.
@@ -73,6 +74,15 @@ pub mod consts {
     /// Maximum number of file rules (each gets a bit in `EXE_ALLOW`).
     pub const MAX_FILE_RULES: usize = 32;
     pub const MAP_TP_OFFSETS: &str = "TP_OFFSETS";
+    /// `EGRESS_RULES: Array<EgressRule>[64]` (DESIGN §24.3).
+    pub const EGRESS_RULES_MAX: u32 = 64;
+    pub const MAP_EGRESS_RULES: &str = "EGRESS_RULES";
+    /// `DEVICE_RULES: Array<DeviceRule>[32]` (DESIGN §24.3).
+    pub const DEVICE_RULES_MAX: u32 = 32;
+    pub const MAP_DEVICE_RULES: &str = "DEVICE_RULES";
+    /// Packed `(action, scope, policy bits)` for the built-in 32-bit guard
+    /// (`Array<u64>[1]`, DESIGN §23.2).
+    pub const MAP_COMPAT_ENFORCE: &str = "COMPAT_ENFORCE";
 
     /// `STATS` counters (`PerCpuArray<u64>[16]`).
     pub const STATS_LEN: u32 = 16;
@@ -101,6 +111,12 @@ pub mod stats {
     pub const BLOCKED: u32 = 6;
     /// One task killed by a `kill` syscall rule.
     pub const KILLED: u32 = 7;
+    /// One cgroup egress connect/sendmsg decision.
+    pub const CGROUP_EGRESS: u32 = 8;
+    /// One cgroup device-access decision.
+    pub const CGROUP_DEVICE: u32 = 9;
+    /// One cgroup decision that denied the operation.
+    pub const CGROUP_DENIED: u32 = 10;
 }
 
 /// `SYSCALL_FILTER` values: ignore / observe / enforce-candidate.
@@ -318,6 +334,8 @@ pub mod event_source {
     pub const UPROBE: u8 = 6;
     /// `BPF_MODIFY_RETURN` (fmod_ret) program.
     pub const FMOD_RET: u8 = 7;
+    /// `cgroup/connect*`, `cgroup/sendmsg*` or `cgroup/dev` program.
+    pub const CGROUP: u8 = 8;
 }
 
 /// `SshAuthEvent.func` values: which libpam function returned.
@@ -331,6 +349,10 @@ pub mod header_flags {
     /// Enforcement was disabled by break-glass (SIGUSR1) when this record was
     /// emitted, so a `block` rule was observed instead of denied.
     pub const BREAK_GLASS: u32 = 1;
+    /// The rule resolved to `enforce` at decision time (DESIGN §16.1). User
+    /// space uses this bit instead of the *current* mode, which a runtime
+    /// switch can change between the kernel verdict and the ring-buffer read.
+    pub const ENFORCED_RULE: u32 = 2;
 }
 
 /// Stable JSON name for an [`event_source`] value.
@@ -344,6 +366,7 @@ pub const fn source_name(source: u8) -> Option<&'static str> {
         event_source::RAW_TP => Some("raw_tp"),
         event_source::UPROBE => Some("uprobe"),
         event_source::FMOD_RET => Some("fmod_ret"),
+        event_source::CGROUP => Some("cgroup"),
         _ => None,
     }
 }
@@ -388,6 +411,13 @@ pub enum EventKind {
     Fork = 8,
     /// `sched_process_exit`: process/thread exit, used for cache eviction.
     Exit = 9,
+    /// Cgroup egress decision (DESIGN §24.3); sampled, not one per connection.
+    Egress = 10,
+    /// Cgroup device-access decision (DESIGN §24.3); sampled.
+    Device = 11,
+    /// A task issued a 32-bit compat syscall (DESIGN §23.2). One record per
+    /// rate-limited compat syscall; the number is raw and unnamed.
+    CompatSyscall = 12,
 }
 
 impl EventKind {
@@ -405,6 +435,9 @@ impl EventKind {
             7 => Some(Self::Agent),
             8 => Some(Self::Fork),
             9 => Some(Self::Exit),
+            10 => Some(Self::Egress),
+            11 => Some(Self::Device),
+            12 => Some(Self::CompatSyscall),
             _ => None,
         }
     }
@@ -478,6 +511,17 @@ pub struct SyscallEvent {
     pub strs: [[u8; consts::SYSCALL_STR_BYTES]; consts::SYSCALL_STR_SLOTS],
 }
 
+/// A 32-bit compat syscall (DESIGN §23.2). Oxmoat supports 64-bit workloads
+/// only; the record carries the raw 32-bit number and never a name.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CompatSyscallEvent {
+    pub hdr: EventHeader,
+    /// Raw syscall number as issued through the compat ABI.
+    pub nr: u32,
+    pub _pad: u32,
+}
+
 /// G6: `sched_process_exec` payload. `flags` carries `exec_flags::FROM_OUTSIDE`;
 /// `vpid` is the pid inside the (possibly container) pid namespace.
 #[repr(C)]
@@ -488,6 +532,9 @@ pub struct ExecEvent {
     pub vpid: u32,
     pub parent_comm: [u8; consts::COMM_LEN],
     pub filename: [u8; consts::FILENAME_BYTES],
+    /// `bprm->interp` (binfmt_misc/qemu-user interpreter), empty when it equals
+    /// `filename` or the hook has no `linux_binprm` (DESIGN §23.7).
+    pub interp: [u8; consts::FILENAME_BYTES],
 }
 
 /// G3/G4: file operation observation.
@@ -535,6 +582,84 @@ pub struct ForkEvent {
 #[derive(Clone, Copy, Debug)]
 pub struct ExitEvent {
     pub hdr: EventHeader,
+}
+
+/// One cgroup egress rule (DESIGN §24.3). `addr`/`prefix` form a CIDR; `port`
+/// is an inclusive range and `proto` is 0 (any), 6 (tcp) or 17 (udp).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EgressRule {
+    pub addr: [u8; 16],
+    pub port_min: u16,
+    pub port_max: u16,
+    pub prefix: u8,
+    /// 4 or 6.
+    pub family: u8,
+    /// 0 observe (counter + sampled event only), 1 deny, 2 kill? (reserved).
+    pub action: u8,
+    pub proto: u8,
+    pub _pad: [u8; 8],
+}
+
+/// One cgroup device rule (DESIGN §24.3).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRule {
+    /// 0 = any, 1 = char, 2 = block.
+    pub kind: u8,
+    /// 0 observe, 1 deny.
+    pub action: u8,
+    pub _pad: u16,
+    pub major: u32,
+    /// `u32::MAX` matches any minor.
+    pub minor: u32,
+    /// Mask of `bpf_cgroup_dev_ctx.access_type` bits to match
+    /// (`BPF_DEVCG_ACC_READ|WRITE|MKNOD`); 0 matches any access.
+    pub access: u32,
+    pub _pad2: [u8; 4],
+}
+
+/// Sampled cgroup egress decision (DESIGN §24.3).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct EgressEvent {
+    pub hdr: EventHeader,
+    pub family: u8,
+    pub proto: u8,
+    pub action: u8,
+    pub _pad: u8,
+    pub port: u16,
+    /// Matching rule index (`u16::MAX` for the default action).
+    pub rule: u16,
+    pub addr: [u8; 16],
+    pub _pad2: [u8; 4],
+}
+
+/// Sampled cgroup device decision (DESIGN §24.3).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceEvent {
+    pub hdr: EventHeader,
+    pub access: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub action: u8,
+    pub rule: u8,
+    pub _pad: u16,
+}
+
+/// `DeviceRule.kind` values.
+pub mod device_kind {
+    pub const ANY: u8 = 0;
+    pub const CHAR: u8 = 1;
+    pub const BLOCK: u8 = 2;
+}
+
+/// `EgressRule.proto` values.
+pub mod egress_proto {
+    pub const ANY: u8 = 0;
+    pub const TCP: u8 = 6;
+    pub const UDP: u8 = 17;
 }
 
 /// Read a `#[repr(C)]` shared struct from the start of `bytes`.
@@ -600,6 +725,16 @@ pub struct Config {
     /// How syscall `block` rules are enforced: 0 none, 1 LSM, 2 kprobe
     /// override. Written by the loader after the programs are attached.
     pub syscall_enforce_method: u8,
+    /// `1` when a syscall enforcement hook (LSM/fmod_ret) is attached and can
+    /// deny a compat task; `0` makes the compat event an alert only.
+    pub compat_enforce_path: u8,
+    /// The policy has at least one in-container path rule. `0` skips the
+    /// per-open path walk in the container hooks (DESIGN §11 hot path).
+    pub has_container_rules: u8,
+    /// `TIF_32BIT`/`TIF_IA32` bit in `task_struct.thread_info.flags` for this
+    /// arch; `0` disables compat detection (DESIGN §23.2). Set whenever the
+    /// BTF offset is resolved, independent of the policy.
+    pub compat_flag: u32,
     /// Byte offset of `struct pt_regs.syscallno` (aarch64 kprobe context).
     /// `0` when unresolved; the kernel helper then uses the ABI constant.
     pub syscall_nr_offset: u32,
@@ -624,6 +759,10 @@ pub struct KernelOffsets {
     pub task_mm: u32,
     pub task_comm: u32,
     pub task_flags: u32,
+    /// `task_struct.thread_info.flags` (compat-task detection, DESIGN §23.2).
+    pub task_thread_info_flags: u32,
+    /// `linux_binprm.interp` (binfmt_misc interpreter path, DESIGN §23.7).
+    pub bprm_interp: u32,
     // nsproxy
     pub nsproxy_mnt_ns: u32,
     pub nsproxy_pid_ns_for_children: u32,
@@ -673,6 +812,8 @@ impl KernelOffsets {
             task_mm: Self::MISSING,
             task_comm: Self::MISSING,
             task_flags: Self::MISSING,
+            task_thread_info_flags: Self::MISSING,
+            bprm_interp: Self::MISSING,
             nsproxy_mnt_ns: Self::MISSING,
             nsproxy_pid_ns_for_children: Self::MISSING,
             mnt_namespace_ns_inum: Self::MISSING,
@@ -904,6 +1045,9 @@ unsafe impl aya::Pod for Scope {}
 unsafe impl aya::Pod for SyscallEvent {}
 
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for CompatSyscallEvent {}
+
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for ExecEvent {}
 
 #[cfg(feature = "user")]
@@ -939,6 +1083,18 @@ unsafe impl aya::Pod for WatchRule {}
 unsafe impl aya::Pod for ArgMatch {}
 
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for EgressRule {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for DeviceRule {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for EgressEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for DeviceEvent {}
+
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for PathRule {}
 
 #[cfg(feature = "user")]
@@ -954,18 +1110,23 @@ unsafe impl aya::Pod for TokenBucket {}
 const _: () = {
     assert!(size_of::<EventHeader>() == 72);
     assert!(size_of::<SyscallEvent>() == 512);
-    assert!(size_of::<ExecEvent>() == 352);
+    assert!(size_of::<CompatSyscallEvent>() == 80);
+    assert!(size_of::<ExecEvent>() == 608);
     assert!(size_of::<FileEvent>() == 352);
     assert!(size_of::<SshAuthEvent>() == 80);
     assert!(size_of::<SshSessionEvent>() == 72);
     assert!(size_of::<ForkEvent>() == 96);
     assert!(size_of::<ExitEvent>() == 72);
-    assert!(size_of::<Config>() == 168);
-    assert!(size_of::<KernelOffsets>() == 128);
+    assert!(size_of::<Config>() == 184);
+    assert!(size_of::<KernelOffsets>() == 136);
     assert!(size_of::<TpOffsets>() == 32);
     assert!(size_of::<InodeKey>() == 16);
     assert!(size_of::<WatchRule>() == 24);
     assert!(size_of::<ArgMatch>() == 16);
+    assert!(size_of::<EgressRule>() == 32);
+    assert!(size_of::<DeviceRule>() == 20);
+    assert!(size_of::<EgressEvent>() == 104);
+    assert!(size_of::<DeviceEvent>() == 88);
     assert!(size_of::<PathRule>() == 160);
     assert!(size_of::<PathScratch>() == 2624 + consts::SCRATCH_PATH_BYTES);
     assert!(size_of::<TokenBucket>() == 32);
@@ -1018,7 +1179,7 @@ mod tests {
 
     #[test]
     fn config_layout_is_stable() {
-        assert_eq!(size_of::<Config>(), 168);
+        assert_eq!(size_of::<Config>(), 184);
         assert_eq!(size_of::<EventHeader>(), 72);
     }
 

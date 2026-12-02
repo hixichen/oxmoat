@@ -1,5 +1,42 @@
 {
   "oxmoat": {
+    "device": {
+      "action": "blocked",
+      "container": {
+        "id": "0123456789ab",
+        "runtime": "containerd"
+      },
+      "device": {
+        "access": "read,write",
+        "kind": "node",
+        "major": 195,
+        "minor": 0
+      },
+      "host": "golden-host",
+      "kind": "device",
+      "parent": {
+        "comm": "systemd",
+        "exe": "/usr/lib/systemd/systemd",
+        "pid": 1
+      },
+      "process": {
+        "cgroup_id": 99,
+        "cmdline": "cat /etc/kubernetes/pki/ca.key",
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "mnt_ns": 4026531841,
+        "pid": 4242,
+        "pid_ns": 4026531836,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "device",
+      "severity": "critical",
+      "source": "cgroup",
+      "ts": "2026-01-01T00:00:00.000Z",
+      "v": 1
+    },
     "drift": {
       "action": "observed",
       "container": null,
@@ -24,6 +61,43 @@
       "rule": "baseline",
       "severity": "high",
       "ts": "2026-01-01T00:00:02.000Z",
+      "v": 1
+    },
+    "egress": {
+      "action": "blocked",
+      "container": {
+        "id": "0123456789ab",
+        "runtime": "containerd"
+      },
+      "host": "golden-host",
+      "kind": "egress",
+      "net": {
+        "addr": "169.254.169.254",
+        "family": "ipv4",
+        "port": 80,
+        "proto": "tcp"
+      },
+      "parent": {
+        "comm": "systemd",
+        "exe": "/usr/lib/systemd/systemd",
+        "pid": 1
+      },
+      "process": {
+        "cgroup_id": 99,
+        "cmdline": "cat /etc/kubernetes/pki/ca.key",
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "mnt_ns": 4026531841,
+        "pid": 4242,
+        "pid_ns": 4026531836,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "egress",
+      "severity": "critical",
+      "source": "cgroup",
+      "ts": "2026-01-01T00:00:00.000Z",
       "v": 1
     },
     "escape": {
@@ -138,11 +212,65 @@
     }
   },
   "tetragon": {
+    "device": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": null,
+        "device": {
+          "access": "read,write",
+          "kind": "node",
+          "major": 195,
+          "minor": 0
+        },
+        "drift": null,
+        "enforce_method": null,
+        "kind": "device",
+        "mode": null,
+        "net": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": null,
+        "rule": "device",
+        "runbook": null,
+        "severity": "critical",
+        "signal": null,
+        "source": "cgroup",
+        "syscall_nr": null,
+        "would_block": false
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_OVERRIDE",
+        "args": [],
+        "function_name": "oxmoat_cgroup_device",
+        "parent": {
+          "arguments": "systemd",
+          "binary": "/usr/lib/systemd/systemd",
+          "pid": 1,
+          "uid": 0
+        },
+        "policy_name": "device",
+        "process": {
+          "arguments": "cat /etc/kubernetes/pki/ca.key",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 4242,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.000Z"
+    },
     "drift": {
       "node_name": "golden-node",
       "oxmoat": {
+        "arch": null,
         "break_glass": false,
         "detail": "process identity outside the baseline",
+        "device": null,
         "drift": {
           "exe": "/bin/bash",
           "reason": "new_exe",
@@ -152,15 +280,18 @@
         "enforce_method": null,
         "kind": "processdrift",
         "mode": "audit",
+        "net": null,
         "owner": null,
         "policy": null,
         "port": null,
         "previous_comm": null,
+        "reason": null,
         "rule": "baseline",
         "runbook": null,
         "severity": "high",
         "signal": null,
         "source": null,
+        "syscall_nr": null,
         "would_block": false
       },
       "process_kprobe": {
@@ -179,24 +310,81 @@
       },
       "time": "2026-01-01T00:00:02.000Z"
     },
-    "escape": {
+    "egress": {
       "node_name": "golden-node",
       "oxmoat": {
+        "arch": null,
         "break_glass": false,
-        "detail": "setns from a container",
+        "detail": null,
+        "device": null,
         "drift": null,
         "enforce_method": null,
-        "kind": "containerescape",
-        "mode": "audit",
+        "kind": "egress",
+        "mode": null,
+        "net": {
+          "addr": "169.254.169.254",
+          "family": "ipv4",
+          "port": 80,
+          "proto": "tcp"
+        },
         "owner": null,
         "policy": null,
         "port": null,
         "previous_comm": null,
+        "reason": null,
+        "rule": "egress",
+        "runbook": null,
+        "severity": "critical",
+        "signal": null,
+        "source": "cgroup",
+        "syscall_nr": null,
+        "would_block": false
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_OVERRIDE",
+        "args": [],
+        "function_name": "oxmoat_cgroup_egress",
+        "parent": {
+          "arguments": "systemd",
+          "binary": "/usr/lib/systemd/systemd",
+          "pid": 1,
+          "uid": 0
+        },
+        "policy_name": "egress",
+        "process": {
+          "arguments": "cat /etc/kubernetes/pki/ca.key",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 4242,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.000Z"
+    },
+    "escape": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": "setns from a container",
+        "device": null,
+        "drift": null,
+        "enforce_method": null,
+        "kind": "containerescape",
+        "mode": "audit",
+        "net": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": null,
         "rule": "container-escape",
         "runbook": null,
         "severity": "high",
         "signal": "host_namespace",
         "source": null,
+        "syscall_nr": null,
         "would_block": false
       },
       "process_kprobe": {
@@ -218,21 +406,26 @@
     "exec": {
       "node_name": "golden-node",
       "oxmoat": {
+        "arch": null,
         "break_glass": false,
         "detail": null,
+        "device": null,
         "drift": null,
         "enforce_method": null,
         "kind": "exec",
         "mode": null,
+        "net": null,
         "owner": null,
         "policy": null,
         "port": null,
         "previous_comm": null,
+        "reason": null,
         "rule": null,
         "runbook": null,
         "severity": null,
         "signal": null,
         "source": "tracepoint",
+        "syscall_nr": null,
         "would_block": false
       },
       "process_exec": {
@@ -250,21 +443,26 @@
     "file": {
       "node_name": "golden-node",
       "oxmoat": {
+        "arch": null,
         "break_glass": false,
         "detail": null,
+        "device": null,
         "drift": null,
         "enforce_method": null,
         "kind": "file",
         "mode": null,
+        "net": null,
         "owner": null,
         "policy": null,
         "port": null,
         "previous_comm": null,
+        "reason": null,
         "rule": "sensitive-files",
         "runbook": null,
         "severity": "critical",
         "signal": null,
         "source": "lsm",
+        "syscall_nr": null,
         "would_block": false
       },
       "process_kprobe": {
@@ -299,12 +497,15 @@
     "port": {
       "node_name": "golden-node",
       "oxmoat": {
+        "arch": null,
         "break_glass": false,
         "detail": "process identity outside the baseline",
+        "device": null,
         "drift": null,
         "enforce_method": null,
         "kind": "portlisten",
         "mode": "audit",
+        "net": null,
         "owner": null,
         "policy": null,
         "port": {
@@ -317,11 +518,13 @@
           "proto": "tcp"
         },
         "previous_comm": null,
+        "reason": null,
         "rule": "ports",
         "runbook": null,
         "severity": "high",
         "signal": null,
         "source": null,
+        "syscall_nr": null,
         "would_block": false
       },
       "process_kprobe": {

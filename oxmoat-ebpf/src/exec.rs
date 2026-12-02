@@ -42,6 +42,7 @@ fn try_on_exec(ctx: &TracePointContext) -> Option<()> {
     event.vpid = 0;
     helpers::zero_bytes(&mut event.parent_comm);
     helpers::zero_bytes(&mut event.filename);
+    helpers::zero_bytes(&mut event.interp);
 
     if let Some(vpid) = helpers::task_vpid(task, offsets) {
         event.vpid = vpid;
@@ -140,19 +141,34 @@ use crate::exec_core::emit_bprm_exec;
 #[lsm(hook = "bprm_check_security")]
 #[inline(always)]
 pub fn bprm_check_lsm(ctx: LsmContext) -> i32 {
-    helpers::verdict(emit_bprm_exec(event_source::LSM, ctx.as_ptr(), true))
+    helpers::verdict(emit_bprm_exec(
+        ctx.arg::<u64>(0) as *const u8,
+        event_source::LSM,
+        ctx.as_ptr(),
+        true,
+    ))
 }
 
 #[fentry(function = "security_bprm_check")]
 #[inline(always)]
 pub fn bprm_check_fentry(ctx: FEntryContext) -> i32 {
-    emit_bprm_exec(event_source::FENTRY, ctx.as_ptr(), false);
+    emit_bprm_exec(
+        ctx.arg::<u64>(0) as *const u8,
+        event_source::FENTRY,
+        ctx.as_ptr(),
+        false,
+    );
     0
 }
 
 #[kprobe(function = "security_bprm_check")]
 #[inline(always)]
 pub fn bprm_check_kprobe(ctx: ProbeContext) -> i32 {
-    emit_bprm_exec(event_source::KPROBE, ctx.as_ptr(), false);
+    emit_bprm_exec(
+        ctx.arg::<u64>(0).unwrap_or(0) as *const u8,
+        event_source::KPROBE,
+        ctx.as_ptr(),
+        false,
+    );
     0
 }

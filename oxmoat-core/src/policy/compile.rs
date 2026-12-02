@@ -36,6 +36,7 @@ pub struct SyscallFilterEntry {
 pub struct CompiledSyscallRule {
     pub rule: String,
     pub syscall: String,
+    /// Native syscall number.
     pub nr: u16,
     pub scope: Scope,
     pub action: RuleAction,
@@ -66,6 +67,20 @@ pub struct CompiledArgMatch {
     pub index: u8,
     pub operator: ArgOperator,
     pub value: u64,
+}
+
+/// Built-in rule for 32-bit compat syscalls (DESIGN §23.2). There is no
+/// per-number compat model: every compat syscall is one anomalous event and,
+/// when a syscall enforcement hook is attached, one denial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledCompatGuard {
+    pub rule: String,
+    pub action: RuleAction,
+    pub scope: Scope,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub policy_bits: u64,
+    #[serde(default)]
+    pub mode: Mode,
 }
 
 /// `ENFORCE` map entry for a syscall with a `block`/`kill` rule.
@@ -174,6 +189,8 @@ pub struct CompiledPolicy {
     pub api_version: String,
     /// Effective agent-level mode (most conservative input).
     pub mode: Mode,
+    /// The built-in 32-bit compat guard (DESIGN §23.2).
+    pub compat_guard: CompiledCompatGuard,
     /// Per-document level and identity (DESIGN §16.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<PolicyInfo>,
@@ -261,6 +278,7 @@ impl CompiledPolicy {
                 0
             },
         );
+        record("builtin-no-32bit", self.compat_guard.policy_bits);
         for rule in &mut self.file_rules {
             rule.mode = self
                 .rule_modes
@@ -282,6 +300,11 @@ impl CompiledPolicy {
                 .copied()
                 .unwrap_or(Mode::Audit);
         }
+        self.compat_guard.mode = self
+            .rule_modes
+            .get(&self.compat_guard.rule)
+            .copied()
+            .unwrap_or(Mode::Audit);
     }
 
     /// Agent-level switch (CLI, config, or `oxmoat mode set`).
@@ -375,6 +398,9 @@ impl CompiledPolicy {
         if rule == "container-exec" {
             return self.container_exec.policy_bits;
         }
+        if rule == self.compat_guard.rule {
+            return self.compat_guard.policy_bits;
+        }
         self.file_rules
             .iter()
             .find(|candidate| candidate.name == rule)
@@ -419,6 +445,9 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
     if synthetic {
         policy_modes.insert(synthetic_name.clone(), policy.mode);
     }
+    // Built-in rules are not owned by a policy document; the label is stable
+    // for metrics and `/readyz` (OBSERVABILITY.md).
+    rule_policies.insert("builtin-no-32bit".to_owned(), "builtin".to_owned());
     let owner = |name: &str| rule_policies.get(name).cloned().unwrap_or_default();
     let initial_mode = |bits: u64| {
         let mask = if synthetic {
@@ -470,6 +499,7 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
                 continue;
             };
             emitted += 1;
+            let bits = bits_for(rule.policy_bits, rule.selector_mode, rule.action);
             raise_level(&mut filter, nr, rule.action.syscall_level());
             syscall_rules.push(CompiledSyscallRule {
                 rule: rule.name.clone(),
@@ -479,14 +509,14 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
                 action: rule.action,
                 arg: rule.arg,
                 suppress: rule.suppress,
-                policy_bits: bits_for(rule.policy_bits, rule.selector_mode, rule.action),
+                policy_bits: bits,
                 min_enforcement: rule.min_enforcement,
                 policy: if synthetic {
                     synthetic_name.clone()
                 } else {
                     owner(&rule.name)
                 },
-                mode: initial_mode(bits_for(rule.policy_bits, rule.selector_mode, rule.action)),
+                mode: initial_mode(bits),
             });
         }
         if emitted == 0 {
@@ -515,7 +545,14 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
         let mut compiled = compile_file_rule(&builtin, next_id, true);
         compiled.policy_bits = builtin.policy_bits;
         compiled.mode = initial_mode(builtin.policy_bits);
-        compiled.policy = owner(&builtin.name);
+        // The ssh-config rule is built in, not owned by a policy document;
+        // give the metric a stable, non-empty label (OBSERVABILITY.md).
+        let policy = owner(&builtin.name);
+        compiled.policy = if policy.is_empty() {
+            "builtin".to_owned()
+        } else {
+            policy
+        };
         file_rules.push(compiled);
     }
 
@@ -544,14 +581,13 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
 
     let mut enforce = BTreeMap::<u16, (RuleAction, Scope, u64)>::new();
     for rule in &syscall_rules {
-        if !blocks(rule.action) {
+        let action = rule.action;
+        if !blocks(action) {
             continue;
         }
-        let entry = enforce
-            .entry(rule.nr)
-            .or_insert((rule.action, rule.scope, 0));
+        let entry = enforce.entry(rule.nr).or_insert((action, rule.scope, 0));
         entry.2 |= rule.policy_bits;
-        if rule.action == RuleAction::Kill {
+        if action == RuleAction::Kill {
             entry.0 = RuleAction::Kill;
         }
         if entry.1 != rule.scope {
@@ -583,6 +619,19 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
         arch,
         api_version: policy.api_version.clone(),
         mode: policy.mode,
+        compat_guard: CompiledCompatGuard {
+            rule: "builtin-no-32bit".to_owned(),
+            action: RuleAction::Block,
+            scope: Scope::All,
+            policy_bits: if synthetic {
+                1
+            } else {
+                policy.policies.iter().fold(0u64, |bits, info| {
+                    bits | (1u64 << (info.id.saturating_sub(1)))
+                })
+            },
+            mode: Mode::Audit,
+        },
         policies: if synthetic {
             vec![PolicyInfo {
                 id: 1,
@@ -819,7 +868,11 @@ syscalls:
   observe: [open]
 "#,
         );
-        assert!(policy.compile(Arch::X86_64).unwrap().syscall_filter.len() == 1);
+        // x86_64 has native open (2); aarch64 has no compat table any more.
+        assert_eq!(
+            policy.compile(Arch::X86_64).unwrap().syscall_filter.len(),
+            1
+        );
         assert!(policy
             .compile(Arch::Aarch64)
             .unwrap()
@@ -1024,5 +1077,38 @@ files:
         let mut compiled = policy.compile(Arch::X86_64).unwrap();
         assert!(compiled.apply_min_enforcement(&methods).is_empty());
         assert_eq!(compiled.rule_mode("needs-lsm"), Mode::Enforce);
+    }
+    #[test]
+    fn compat_option_is_rejected() {
+        let text = format!("{BASE}compat: auto\n");
+        let err = Policy::from_yaml_str(&text).unwrap_err();
+        assert!(
+            err.to_string().contains("32-bit compat is not supported"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn compat_guard_is_a_builtin_block_rule() {
+        let compiled = parse("mode: enforce\n").compile(Arch::X86_64).unwrap();
+        assert_eq!(compiled.compat_guard.rule, "builtin-no-32bit");
+        assert_eq!(compiled.compat_guard.action, RuleAction::Block);
+        assert_eq!(compiled.rule_mode("builtin-no-32bit"), Mode::Enforce);
+        assert_eq!(compiled.compat_guard.mode, Mode::Enforce);
+        // The default is audit: the guard alerts, it does not block.
+        let audit = parse("").compile(Arch::X86_64).unwrap();
+        assert_eq!(audit.rule_mode("builtin-no-32bit"), Mode::Audit);
+    }
+
+    #[test]
+    fn builtin_ssh_rule_has_a_stable_policy_label() {
+        let policy = parse("ssh:\n  config: true\n");
+        let compiled = policy.compile(Arch::X86_64).unwrap();
+        let rule = compiled
+            .file_rules
+            .iter()
+            .find(|rule| rule.name == "ssh-config")
+            .expect("ssh-config rule");
+        assert_eq!(rule.policy, "builtin");
     }
 }

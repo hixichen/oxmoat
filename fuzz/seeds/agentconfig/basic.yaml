@@ -1,0 +1,18 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: enforce
+egress:
+  cgroup: /sys/fs/cgroup/x
+  rules:
+    - cidr: 10.0.0.0/8
+      ports: [53, 853]
+      proto: udp
+      action: block
+devices:
+  cgroup: /sys/fs/cgroup/x
+  rules:
+    - kind: char
+      major: "195"
+      minor: "*"
+      access: rw
+      action: block

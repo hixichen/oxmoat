@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use oxmoat_core::btf;
 use oxmoat_core::caps::{
-    self, config_flag, detect_syscall_prefix, lsm_has_bpf, Capabilities, KernelVersion, PathSource,
-    TaskSource, Transport,
+    self, config_flag, detect_compat_syscalls, detect_syscall_prefix, lsm_has_bpf, Capabilities,
+    KernelVersion, PathSource, TaskSource, Transport,
 };
 use oxmoat_core::policy::{CompiledPolicy, Policy};
 use oxmoat_core::syscalls::Arch;
@@ -48,6 +48,11 @@ pub fn capabilities() -> Capabilities {
         && !(call_ops && !version.is_some_and(|value| value.at_least(6, 4)));
 
     let syscall_prefix = detect_syscall_prefix(&kallsyms);
+    // `compat_syscalls` is a doctor note, not a model: on a 64-bit kernel with
+    // CONFIG_COMPAT, 32-bit syscalls are anomalous (DESIGN §23.2).
+    let compat_syscalls = detect_compat_syscalls(&kallsyms)
+        || config_flag(&config, "CONFIG_COMPAT")
+        || config_flag(&config, "CONFIG_IA32_EMULATION");
     let mut result = Capabilities {
         version,
         btf,
@@ -72,6 +77,9 @@ pub fn capabilities() -> Capabilities {
             && Path::new(ERROR_INJECTION).exists()
             && trampolines,
         syscall_prefix,
+        compat_syscalls,
+        page_size: crate::loader::host_page_size(),
+        cgroup_v2: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
         ring_buffer: btf && has_version(5, 8),
         d_path: has_version(5, 10),
         current_task_btf: has_version(5, 11),

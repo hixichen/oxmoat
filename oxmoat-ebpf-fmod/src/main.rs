@@ -57,6 +57,9 @@ pub(crate) static LSM_ENFORCE: Array<u64> = Array::with_max_entries(LSM_ENFORCE_
 pub(crate) static POLICY_MASK: Array<u64> = Array::with_max_entries(1, 0);
 #[cfg(target_arch = "bpf")]
 #[map]
+pub(crate) static COMPAT_ENFORCE: Array<u64> = Array::with_max_entries(1, 0);
+#[cfg(target_arch = "bpf")]
+#[map]
 pub(crate) static SYSCALL_ARG_MATCH: Array<ArgMatch> = Array::with_max_entries(ARG_MATCH_LEN, 0);
 #[cfg(target_arch = "bpf")]
 #[map]

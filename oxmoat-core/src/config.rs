@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::cgroup::{Devices, Egress};
 use crate::detect::container_escape::ContainerEscape;
 use crate::policy::{ContainerExec, Mode, Output, Ssh};
 
@@ -123,6 +124,12 @@ pub struct AgentConfig {
     pub detectors: Detectors,
     #[serde(default)]
     pub ports: Ports,
+    /// Per-cgroup egress rules (DESIGN §24.3).
+    #[serde(default)]
+    pub egress: Egress,
+    /// Per-cgroup device rules (DESIGN §24.3).
+    #[serde(default)]
+    pub devices: Devices,
 }
 
 impl AgentConfig {
@@ -208,6 +215,10 @@ impl AgentConfig {
                 )));
             }
         }
+        // Compile validates CIDRs, ports, device specs and requires an
+        // explicit absolute cgroup directory for any non-empty rule set.
+        crate::cgroup::compile(&self.egress, &self.devices)
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         if let Some(dir) = &self.policies_dir {
             if dir.as_os_str().is_empty() || !dir.to_string_lossy().starts_with('/') {
                 return Err(invalid(format!(
@@ -314,5 +325,53 @@ ports:
             .unwrap_err()
             .to_string()
             .contains("unknown field"));
+    }
+    #[test]
+    fn cgroup_sections_parse_and_validate() {
+        let config = parse(
+            r#"
+egress:
+  cgroup: /sys/fs/cgroup/oxmoat-test.slice
+  rules:
+    - cidr: 10.0.0.0/8
+      port: 53
+      proto: udp
+      action: block
+devices:
+  cgroup: /sys/fs/cgroup/oxmoat-test.slice
+  rules:
+    - kind: char
+      major: "1"
+      minor: "*"
+      access: rw
+      action: block
+"#,
+        );
+        let compiled = crate::cgroup::compile(&config.egress, &config.devices).unwrap();
+        assert_eq!(compiled.egress.len(), 1);
+        assert_eq!(compiled.devices.len(), 1);
+        assert_eq!(compiled.egress[0].port_min, 53);
+        assert_eq!(compiled.devices[0].kind, oxmoat_common::device_kind::CHAR);
+    }
+
+    #[test]
+    fn cgroup_rules_require_an_absolute_cgroup() {
+        let missing =
+            format!("{BASE}egress:\n  rules:\n    - cidr: 10.0.0.0/8\n      action: block\n");
+        assert!(AgentConfig::from_yaml_str(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("egress.cgroup"));
+        let relative =
+            format!("{BASE}egress:\n  cgroup: relative\n  rules:\n    - cidr: 10.0.0.0/8\n");
+        assert!(AgentConfig::from_yaml_str(&relative)
+            .unwrap_err()
+            .to_string()
+            .contains("absolute"));
+        let bad_cidr =
+            format!("{BASE}egress:\n  cgroup: /sys/fs/cgroup/x\n  rules:\n    - cidr: nope\n");
+        assert!(AgentConfig::from_yaml_str(&bad_cidr).is_err());
+        let unknown = format!("{BASE}egress:\n  bogus: 1\n");
+        assert!(AgentConfig::from_yaml_str(&unknown).is_err());
     }
 }

@@ -1,0 +1,23 @@
+# Test-bed target: Ubuntu 24.04 with nested virtualization (real /dev/kvm) for the Firecracker scenarios (M15).
+# Stock distro kernel and stock boot parameters. Repository mounted READ-ONLY.
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/ubuntu-24.04
+vmType: vz
+nestedVirtualization: true
+cpus: 2
+memory: 4GiB
+disk: 15GiB
+mounts:
+- location: "__REPO__"
+  mountPoint: /oxmoat
+  writable: false
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y jq curl sshpass podman python3 util-linux linux-tools-generic busybox-static

@@ -4,6 +4,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -153,6 +160,7 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-config": "audit",
         "no-ptrace-in-containers": "audit",
@@ -161,6 +169,7 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-no-32bit": "builtin",
         "container-runtime-config": "native-0",
         "no-ptrace-in-containers": "native-0",
         "serviceaccount-token-read": "native-0",
@@ -234,6 +243,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -383,6 +399,7 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-config": "audit",
         "no-ptrace-in-containers": "audit",
@@ -391,6 +408,7 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-no-32bit": "builtin",
         "container-runtime-config": "native-0",
         "no-ptrace-in-containers": "native-0",
         "serviceaccount-token-read": "native-0",
@@ -464,6 +482,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -665,6 +690,7 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "etcd-data": "audit",
         "k8s-pki": "audit",
@@ -675,6 +701,7 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-no-32bit": "builtin",
         "etcd-data": "native-0",
         "k8s-pki": "native-0",
         "kubelet-pki": "native-0",
@@ -750,6 +777,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -951,6 +985,7 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "etcd-data": "audit",
         "k8s-pki": "audit",
@@ -961,6 +996,7 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-no-32bit": "builtin",
         "etcd-data": "native-0",
         "k8s-pki": "native-0",
         "kubelet-pki": "native-0",
@@ -1036,6 +1072,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1129,12 +1172,14 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token-read": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-no-32bit": "builtin",
         "serviceaccount-token-read": "native-0"
       },
       "scope": "all",
@@ -1153,6 +1198,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1246,12 +1298,14 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token-read": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-no-32bit": "builtin",
         "serviceaccount-token-read": "native-0"
       },
       "scope": "all",
@@ -1270,6 +1324,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "enforce",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "block",
         "ignore_parent_comm": []
@@ -1325,12 +1386,14 @@
       "require_enforcement": false,
       "rule_modes": {
         "block-secret-read": "enforce",
+        "builtin-no-32bit": "enforce",
         "container-exec": "enforce",
         "no-ptrace": "enforce",
         "ssh-config": "audit"
       },
       "rule_policies": {
         "block-secret-read": "native-0",
+        "builtin-no-32bit": "builtin",
         "container-exec": "native-0",
         "no-ptrace": "native-0"
       },
@@ -1374,6 +1437,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "enforce",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "block",
         "ignore_parent_comm": []
@@ -1429,12 +1499,14 @@
       "require_enforcement": false,
       "rule_modes": {
         "block-secret-read": "enforce",
+        "builtin-no-32bit": "enforce",
         "container-exec": "enforce",
         "no-ptrace": "enforce",
         "ssh-config": "audit"
       },
       "rule_policies": {
         "block-secret-read": "native-0",
+        "builtin-no-32bit": "builtin",
         "container-exec": "native-0",
         "no-ptrace": "native-0"
       },
@@ -1478,6 +1550,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "enforce",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1510,11 +1589,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "enforce",
         "container-exec": "audit",
         "no-bpf-syscall": "enforce",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-no-32bit": "builtin",
         "no-bpf-syscall": "native-0"
       },
       "scope": "all",
@@ -1557,6 +1638,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "enforce",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1589,11 +1677,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "enforce",
         "container-exec": "audit",
         "no-bpf-syscall": "enforce",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-no-32bit": "builtin",
         "no-bpf-syscall": "native-0"
       },
       "scope": "all",
@@ -1636,6 +1726,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1689,11 +1786,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "smoke-dir": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-no-32bit": "builtin",
         "smoke-dir": "native-0"
       },
       "scope": "all",
@@ -1712,6 +1811,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1765,11 +1871,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "smoke-dir": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-no-32bit": "builtin",
         "smoke-dir": "native-0"
       },
       "scope": "all",
@@ -1788,6 +1896,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1817,10 +1932,13 @@
       "require_enforcement": false,
       "rule_modes": {
         "bpf-override/0": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -1861,6 +1979,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1890,10 +2015,13 @@
       "require_enforcement": false,
       "rule_modes": {
         "bpf-override/0": "audit",
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -1934,6 +2062,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -1995,6 +2130,7 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-escape/0": "audit",
         "container-escape/1": "audit",
         "container-escape/10": "audit",
@@ -2009,7 +2145,9 @@
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2158,6 +2296,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2219,6 +2364,7 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-escape/0": "audit",
         "container-escape/1": "audit",
         "container-escape/10": "audit",
@@ -2233,7 +2379,9 @@
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2382,6 +2530,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2431,11 +2586,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-paths/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2452,6 +2610,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2501,11 +2666,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-paths/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2522,6 +2690,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2572,11 +2747,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-sockets/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2593,6 +2771,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2643,11 +2828,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-sockets/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2664,6 +2852,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2711,11 +2906,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-kubeconfig/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2732,6 +2930,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2779,11 +2984,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-kubeconfig/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2800,6 +3008,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2847,11 +3062,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-pki/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2868,6 +3086,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2915,11 +3140,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-pki/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -2936,6 +3164,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -2964,11 +3199,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "kernel-module/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3009,6 +3247,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3037,11 +3282,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "kernel-module/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3082,6 +3330,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "block",
         "binaries": [
@@ -3114,10 +3369,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3134,6 +3392,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "block",
         "binaries": [
@@ -3166,10 +3431,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3186,6 +3454,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3214,11 +3489,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-detect/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3250,6 +3528,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3278,11 +3563,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-detect/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3314,6 +3602,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3345,11 +3640,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-override/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3390,6 +3688,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3421,11 +3726,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-override/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3466,6 +3774,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3502,11 +3817,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ptrace-sigkill/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3560,6 +3878,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3596,11 +3921,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ptrace-sigkill/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3654,6 +3982,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3701,11 +4036,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "read-only-kubelet/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3722,6 +4060,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3769,11 +4114,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "read-only-kubelet/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3790,6 +4138,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3838,11 +4193,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "sensitive-files/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3859,6 +4217,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3907,11 +4272,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "sensitive-files/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3928,6 +4296,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -3967,11 +4342,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -3988,6 +4366,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4027,11 +4412,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token/0": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -4048,6 +4436,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4076,10 +4471,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": true,
@@ -4096,6 +4494,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4124,10 +4529,13 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": true,
@@ -4144,6 +4552,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4207,12 +4622,15 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
         "sshd-config/0": "audit",
         "sshd-config/1": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -4229,6 +4647,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4292,12 +4717,15 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
         "sshd-config/0": "audit",
         "sshd-config/1": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -4314,6 +4742,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4342,11 +4777,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
         "unshare-syscall/0": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,
@@ -4378,6 +4816,13 @@
     "compiled": {
       "apiVersion": "oxmoat.dev/v1alpha1",
       "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
       "container_exec": {
         "action": "observe",
         "ignore_parent_comm": []
@@ -4406,11 +4851,14 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
         "unshare-syscall/0": "audit"
       },
-      "rule_policies": {},
+      "rule_policies": {
+        "builtin-no-32bit": "builtin"
+      },
       "scope": "all",
       "ssh": {
         "auth": false,

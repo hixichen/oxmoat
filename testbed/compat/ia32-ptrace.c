@@ -2,9 +2,10 @@
  * 32-bit (ia32/compat) syscall helper for DESIGN §23.2.
  *
  * Built with `gcc -m32 -static`. It forks a child and PTRACE_ATTACHes it via
- * the i386 `int 0x80` ABI (__NR_ptrace = 26). On a 64-bit kernel this enters
- * through the compat path (`__ia32_sys_ptrace`), which number-based x86_64
- * syscall rules and `__x64_sys_*` kprobe overrides do not cover.
+ * the i386 `int 0x80` ABI (__NR_ptrace = 26). Oxmoat supports 64-bit
+ * workloads only: the guard treats this task as anomalous and, in enforce
+ * mode, denies the syscall at the syscall LSM/fmod_ret hook. There is no
+ * per-number compat table.
  *
  * Exit status: 0 = the attach succeeded (not blocked), 3 = EPERM (blocked),
  * 4 = any other error.

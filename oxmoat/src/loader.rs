@@ -290,6 +290,7 @@ pub fn run(
     // ENFORCE / LSM_ENFORCE map handles must stay alive until the programs
     // that reference them are loaded (map fd relocations).
     let mut enforcement_maps = write_enforcement(&mut ebpf, &compiled)?;
+    let _compat_guard = write_compat_guard(&mut ebpf, &compiled)?;
     let initial_mask = if settings.enforce_grace.is_some() && compiled.mode == Mode::Enforce {
         0
     } else {
@@ -332,6 +333,26 @@ pub fn run(
             compile_downgrade(&mut compiled, "syscall enforcement hooks failed to attach");
         }
     }
+    // The 32-bit guard is denied only by the LSM/fmod_ret syscall shells (the
+    // per-rule override rung attaches to `__x64_sys_*`/`__arm64_sys_*`, which
+    // a compat task never enters). No hook attached -> alert-only.
+    config.compat_enforce_path = u8::from(attached.syscall_enforce_method == 1);
+    let guard_method = match (config.compat_enforce_path, plan.syscalls_enforcement) {
+        (1, Enforcement::FmodRet) => "fmod_ret",
+        (1, _) => "lsm",
+        _ => "audit",
+    };
+    let guard_rule = compiled.compat_guard.rule.clone();
+    compiled
+        .enforce_methods
+        .insert(guard_rule.clone(), guard_method.to_owned());
+    if config.compat_enforce_path == 0 {
+        tracing::warn!(
+            rule = %guard_rule,
+            "no syscall enforcement hook is attached; 32-bit compat syscalls are alerted, not blocked"
+        );
+        append_downgraded(&mut compiled, &[guard_rule]);
+    }
     if !attached.syscall_downgraded.is_empty() {
         append_downgraded(&mut compiled, &attached.syscall_downgraded);
     }
@@ -371,9 +392,19 @@ pub fn run(
         )?;
         append_downgraded(&mut compiled, &attached.container_downgraded);
     }
-    if attached.path_chmod || attached.syscall_enforce_method != plan_method(&plan) {
+    if attached.path_chmod
+        || attached.syscall_enforce_method != plan_method(&plan)
+        || config.compat_enforce_path != 0
+    {
         config_map.set(0, &config, 0).context("updating CONFIG")?;
     }
+    let (cgroup_egress, cgroup_devices) =
+        crate::cgroup_attach::attach(&mut ebpf, &settings.cgroup)?;
+    tracing::info!(
+        egress_programs = cgroup_egress,
+        device_programs = cgroup_devices,
+        "cgroup enforcement attached"
+    );
     tracing::info!(
         tracepoints = attached.tracepoints,
         exec = attached.exec,
@@ -391,6 +422,9 @@ pub fn run(
         ("ssh_auth", &plan.ssh_auth, attached.ssh),
     ] {
         if feature == "ssh_auth" && !compiled.ssh.auth {
+            continue;
+        }
+        if feature == "syscalls" && compiled.syscall_filter.is_empty() {
             continue;
         }
         if count == 0 {
@@ -445,7 +479,15 @@ pub fn run(
                 .rule_policies
                 .get(rule)
                 .cloned()
-                .unwrap_or_default(),
+                .unwrap_or_else(|| {
+                    // Built-in rules are not owned by a policy document; give the
+                    // metric a stable non-empty label (OBSERVABILITY.md).
+                    if rule == "ssh-config" || rule == "container-exec" {
+                        "builtin".to_owned()
+                    } else {
+                        String::new()
+                    }
+                }),
             bits: compiled.rule_bits(rule),
         })
         .collect();
@@ -603,6 +645,9 @@ pub fn run(
         );
         let break_glass_flag = Arc::new(AtomicBool::new(false));
         let pump_break_glass = Arc::clone(&break_glass_flag);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let pump_shutdown = Arc::clone(&shutdown_flag);
+        let pump_started = Instant::now();
         let pump_telemetry = Arc::clone(&telemetry);
         let mut pump = tokio::task::spawn_blocking(move || {
             run_pump(
@@ -614,6 +659,8 @@ pub fn run(
                 compiled,
                 PumpOptions {
                     break_glass: pump_break_glass,
+                    shutdown: pump_shutdown,
+                    started: pump_started,
                     telemetry: pump_telemetry,
                     stats_interval,
                 },
@@ -666,6 +713,10 @@ pub fn run(
                     // Instant break-glass before the programs detach.
                     config.break_glass = 1;
                     let _ = config_map.set(0, &config, 0);
+                    // Let the pump emit the final `stopped` event; bounded so a
+                    // wedged stream cannot hold shutdown open.
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut pump).await;
                     let (events, drops, would_block) = telemetry.summary();
                     tracing::info!(
                         uptime_secs = started.elapsed().as_secs(),
@@ -699,6 +750,7 @@ pub fn run(
                             "break glass engaged; enforcement disabled until restart"
                         );
                         break_glass_seen = true;
+                        telemetry.record_mode_switch("break_glass");
                     }
                     break_glass_flag.store(true, Ordering::SeqCst);
                     telemetry.set_break_glass(true);
@@ -802,7 +854,7 @@ fn handle_mode_request(
                 "enforcement mode changed"
             );
             telemetry.set_modes(&state);
-            telemetry.record_mode_switch();
+            telemetry.record_mode_switch("agent");
             let process = Process {
                 pid: std::process::id(),
                 ppid: 0,
@@ -838,6 +890,10 @@ fn handle_mode_request(
                 .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_owned())
         }
     }
+}
+
+pub(crate) fn host_page_size() -> u32 {
+    page_size()
 }
 
 fn page_size() -> u32 {
@@ -1117,6 +1173,10 @@ fn open_event_stream(ebpf: &mut Ebpf, plan: &AttachPlan) -> Result<EventStream> 
 
 struct PumpOptions {
     break_glass: Arc<AtomicBool>,
+    /// Set by the SIGINT path; the pump emits the final `stopped` event and
+    /// returns instead of blocking on the stream forever.
+    shutdown: Arc<AtomicBool>,
+    started: Instant,
     telemetry: Arc<Telemetry>,
     stats_interval: Duration,
 }
@@ -1141,10 +1201,23 @@ fn run_pump(
     let mut break_glass_announced = false;
     let PumpOptions {
         break_glass,
+        shutdown,
+        started,
         telemetry,
         stats_interval,
     } = options;
     loop {
+        if shutdown.load(Ordering::SeqCst) {
+            let (events, drops, would_block) = telemetry.summary();
+            handler.stopped(
+                started.elapsed().as_secs(),
+                "SIGINT",
+                events,
+                drops,
+                would_block,
+            )?;
+            return Ok(());
+        }
         telemetry.tick();
         // SIGUSR1 flips the flag; report exactly one WARN + agent event. The
         // per-record `break_glass` marker comes from the kernel header flag.
@@ -1243,6 +1316,9 @@ fn read_stats(map: &PerCpuArray<MapData, u64>) -> KernelStats {
         syscall_rate_limited: counter(map, stats::SYSCALL_RATE_LIMITED),
         blocked: counter(map, stats::BLOCKED),
         killed: counter(map, stats::KILLED),
+        cgroup_egress: counter(map, stats::CGROUP_EGRESS),
+        cgroup_device: counter(map, stats::CGROUP_DEVICE),
+        cgroup_denied: counter(map, stats::CGROUP_DENIED),
     }
 }
 
@@ -1577,7 +1653,7 @@ fn attach_planned(
         attached.files = crate::fmod::count(&attached.fmod, "files");
         attached.path_chmod = true;
     }
-    attached.syscalls = attach_syscall(ebpf, plan);
+    attached.syscalls = attach_syscall(ebpf, plan, compiled);
     attached.ssh = attach_ssh_auth(ebpf, plan, compiled);
     let (method, downgraded) =
         attach_syscall_enforcement(ebpf, plan, capabilities, compiled, btf.as_ref(), maps);
@@ -1696,9 +1772,8 @@ fn attach_syscall_enforcement(
     btf: Option<&Btf>,
     maps: &mut EnforcementMaps,
 ) -> (u8, Vec<String>) {
-    if compiled.syscall_enforcement.is_empty() {
-        return (0, Vec::new());
-    }
+    // Even with no user syscall block rules, the LSM/fmod shells are attached
+    // because the built-in `builtin-no-32bit` guard is enforced through them.
     let mut downgraded = Vec::new();
     match plan.syscalls_enforcement {
         Enforcement::Strong => {
@@ -1773,9 +1848,6 @@ fn attach_syscall_enforcement(
             }
             let allowed = std::fs::read_to_string("/sys/kernel/debug/error_injection/list")
                 .unwrap_or_default();
-            let Some(prefix) = capabilities.syscall_prefix else {
-                return (0, Vec::new());
-            };
             let program: Result<&mut KProbe> = ebpf
                 .program_mut("syscall_block_kprobe")
                 .ok_or_else(|| anyhow!("eBPF program \"syscall_block_kprobe\" is missing"))
@@ -1800,7 +1872,17 @@ fn attach_syscall_enforcement(
                 let Some(name) = compiled.arch.name(entry.nr) else {
                     continue;
                 };
-                let symbol = format!("{prefix}{name}");
+                let Some(entry_prefix) = capabilities.syscall_prefix else {
+                    tracing::warn!(nr = entry.nr, "no syscall wrapper prefix; rule downgraded");
+                    let _ = maps.enforce.set(u32::from(entry.nr), &0u64, 0);
+                    for rule in &compiled.syscall_rules {
+                        if rule.nr == entry.nr && rule.action == RuleAction::Block {
+                            downgraded.push(rule.rule.clone());
+                        }
+                    }
+                    continue;
+                };
+                let symbol = format!("{entry_prefix}{name}");
                 let override_allowed = caps::error_injection_has(&allowed, &symbol);
                 let ok = if override_allowed {
                     match program.attach(&symbol, 0) {
@@ -1971,7 +2053,13 @@ fn attach_ssh_auth(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy
 
 /// Attach the planned syscall program: raw tracepoint first, tracepoint
 /// fallback (DESIGN §14.2). Failure degrades syscall monitoring with a warning.
-fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan) -> usize {
+fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy) -> usize {
+    // No syscall rule and no observe entry: attaching `sys_enter` would add a
+    // program invocation to every syscall for nothing. This was 36 ns/syscall
+    // in the M12 benchmark.
+    if compiled.syscall_filter.is_empty() {
+        return 0;
+    }
     let result = match plan.syscalls.method {
         Method::RawTracepoint => match attach_raw_sys_enter(ebpf) {
             Ok(()) => Ok(()),
@@ -2229,6 +2317,15 @@ fn build_config(compiled: &CompiledPolicy, ebpf_debug: bool, plan: &AttachPlan) 
             Enforcement::Weak => 2,
             Enforcement::None => 0,
         },
+        compat_enforce_path: 0,
+        has_container_rules: u8::from(!compiled.container_path_rules.is_empty()),
+        // The guard is built in: detect compat tasks whenever BTF gives us the
+        // flag. A missing offset disables detection and the doctor reports it.
+        compat_flag: if KernelOffsets::is_present(offsets.task_thread_info_flags) {
+            compiled.arch.compat_tif_flag()
+        } else {
+            0
+        },
         syscall_nr_offset: if syscall_nr_offset == KernelOffsets::MISSING {
             0
         } else {
@@ -2281,13 +2378,45 @@ fn plan_method(plan: &AttachPlan) -> u8 {
 /// Record syscall rules whose enforcement hooks failed to attach so their
 /// events carry `would_block: true` (DESIGN §14.2).
 fn append_downgraded(compiled: &mut CompiledPolicy, rules: &[String]) {
+    let mut zeroed = false;
     for rule in rules {
         if !compiled.downgraded_rules.contains(rule) {
             compiled.downgraded_rules.push(rule.clone());
         }
+        // A downgraded rule carries no enforce bits: its mode is audit in
+        // `/readyz`, and a later policy switch cannot promote it back.
+        for candidate in &mut compiled.file_rules {
+            if candidate.name == *rule {
+                candidate.policy_bits = 0;
+                zeroed = true;
+            }
+        }
+        for candidate in &mut compiled.container_path_rules {
+            if candidate.name == *rule {
+                candidate.policy_bits = 0;
+                zeroed = true;
+            }
+        }
+        for candidate in &mut compiled.syscall_rules {
+            if candidate.rule == *rule {
+                candidate.policy_bits = 0;
+                zeroed = true;
+            }
+        }
+        if *rule == "container-exec" {
+            compiled.container_exec.policy_bits = 0;
+            zeroed = true;
+        }
+        if *rule == compiled.compat_guard.rule {
+            compiled.compat_guard.policy_bits = 0;
+            zeroed = true;
+        }
     }
     compiled.downgraded_rules.sort();
     compiled.downgraded_rules.dedup();
+    if zeroed {
+        compiled.refresh_modes();
+    }
 }
 
 fn compile_downgrade(compiled: &mut CompiledPolicy, reason: &str) {
@@ -2311,6 +2440,25 @@ fn compile_downgrade(compiled: &mut CompiledPolicy, reason: &str) {
             "syscall rules downgraded to observe"
         );
     }
+}
+
+/// Write the single `COMPAT_ENFORCE` entry. The guard is one packed decision,
+/// not a per-number table; the loader leaves it in place and the kernel only
+/// consults it when `CONFIG.compat_enforce_path` says a hook can deny.
+#[tracing::instrument(skip_all, fields(map = consts::MAP_COMPAT_ENFORCE))]
+fn write_compat_guard(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Array<MapData, u64>> {
+    let map = ebpf
+        .take_map(consts::MAP_COMPAT_ENFORCE)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_COMPAT_ENFORCE))?;
+    let mut array: Array<MapData, u64> = map.try_into().context("opening COMPAT_ENFORCE")?;
+    let guard = &compiled.compat_guard;
+    let packed = oxmoat_common::pack_enforcement(
+        guard.action.to_common(),
+        guard.scope.to_common() as u8,
+        guard.policy_bits,
+    );
+    array.set(0, &packed, 0).context("writing COMPAT_ENFORCE")?;
+    Ok(array)
 }
 
 #[tracing::instrument(skip_all, fields(map = consts::MAP_ENFORCE))]

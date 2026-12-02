@@ -115,7 +115,9 @@ fn process_value(process: &Process) -> Value {
 
 fn action_name(event: &Event) -> &'static str {
     if event.action == Action::Blocked
-        || (event.kind == EventKind::Syscall && event.rule.is_some() && event.would_block)
+        || (matches!(event.kind, EventKind::Syscall | EventKind::CompatSyscall)
+            && event.rule.is_some()
+            && event.would_block)
     {
         "KPROBE_ACTION_OVERRIDE"
     } else {
@@ -140,6 +142,7 @@ fn function_name(event: &Event) -> String {
             .syscall
             .as_ref()
             .map_or_else(|| "sys_enter".to_owned(), |name| format!("sys_{name}")),
+        EventKind::CompatSyscall => "compat_syscall".to_owned(),
         EventKind::Agent => "oxmoat_agent".to_owned(),
         EventKind::Exit => "process_exit".to_owned(),
         EventKind::Exec | EventKind::ContainerExec => event.exec.as_ref().map_or_else(
@@ -151,6 +154,8 @@ fn function_name(event: &Event) -> String {
         EventKind::PortListen => "oxmoat_port_listen".to_owned(),
         EventKind::PortClose => "oxmoat_port_close".to_owned(),
         EventKind::SshAuth | EventKind::SshSession => "oxmoat_ssh".to_owned(),
+        EventKind::Egress => "oxmoat_cgroup_egress".to_owned(),
+        EventKind::Device => "oxmoat_cgroup_device".to_owned(),
     }
 }
 
@@ -172,6 +177,8 @@ fn oxmoat_value(event: &Event) -> Value {
     json!({
         "source": event.source,
         "rule": event.rule,
+        "syscall_nr": event.syscall_nr,
+        "arch": event.arch,
         "kind": format!("{:?}", event.kind).to_lowercase(),
         "severity": event.severity.map(|severity| severity.to_string()),
         "would_block": event.would_block,
@@ -186,6 +193,9 @@ fn oxmoat_value(event: &Event) -> Value {
         "detail": event.detail,
         "drift": event.drift,
         "port": event.port,
+        "reason": event.reason,
+        "net": event.net,
+        "device": event.device,
     })
 }
 
@@ -279,6 +289,7 @@ mod tests {
             argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "id".to_owned()],
             vpid: 12,
             flags: 0,
+            interp: None,
         });
         exec.parent = Some(Parent {
             pid: Some(4000),

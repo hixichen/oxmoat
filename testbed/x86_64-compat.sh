@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# x86_64 ia32/compat bypass test (DESIGN §23.2). Builds a 32-bit static helper
-# that issues ptrace through the i386 `int 0x80` ABI while the agent enforces a
-# `ptrace` block rule. If the helper gets EPERM the compat path is covered;
-# otherwise the run is reported as an expected failure with the DESIGN gap —
-# never a silent pass.
+# 32-bit syscall guard on x86_64 (DESIGN §23.2).
+#
+# Oxmoat supports 64-bit workloads only: a compat task's syscall is one
+# anomalous `compat_syscall` event and, when a syscall LSM/fmod_ret hook is
+# attached, one denial. This is not a per-number truth table.
+#
+# The helper forks and PTRACE_ATTACHes through the i386 `int 0x80` ABI. With a
+# policy that has no syscall rules of its own:
+#   * enforce mode -> the helper must get EPERM (status 3);
+#   * audit mode   -> the helper must succeed (status 0) and the agent must
+#                     emit a `compat_syscall` event for raw nr 26.
 #
 #   sudo testbed/x86_64-compat.sh        # on an x86_64 host with gcc-multilib
 
@@ -15,26 +21,82 @@ BIN="${OXMOAT_BIN:-$TARGET_DIR/release/oxmoat}"
 [ -x "$BIN" ] || { echo "missing agent binary: $BIN" >&2; exit 1; }
 if ! command -v gcc >/dev/null; then echo "SKIP: gcc missing"; exit 0; fi
 WORK="$(mktemp -d /tmp/oxmoat-compat.XXXXXX)"
-trap 'kill "${AGENT:-}" 2>/dev/null || true; rm -rf --one-file-system -- "$WORK"' EXIT
+cleanup() {
+  if [ -n "${AGENT:-}" ]; then kill -INT "$AGENT" 2>/dev/null || true; wait "$AGENT" 2>/dev/null || true; fi
+  rm -rf --one-file-system -- "$WORK"
+}
+trap cleanup EXIT
 if ! gcc -m32 -static -O2 -o "$WORK/ia32-ptrace" testbed/compat/ia32-ptrace.c 2>"$WORK/cc.log"; then
   echo "SKIP: gcc -m32 -static is unavailable (install gcc-multilib)"
   exit 0
 fi
 
-"$BIN" run --policy policies/test-enforce.yaml --mode enforce --log-format json \
-  >"$WORK/events.jsonl" 2>"$WORK/agent.log" &
-AGENT=$!
-sleep 2
-if ! kill -0 "$AGENT" 2>/dev/null; then
-  echo "agent did not start; log:" >&2; cat "$WORK/agent.log" >&2; exit 1
+# Built-in guard only: no user syscall rules, so an EPERM proves the guard.
+cat >"$WORK/policy.yaml" <<'EOF'
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+EOF
+
+caps="$WORK/doctor.txt"
+$BIN doctor >"$caps" 2>&1 || true
+if ! grep -qE 'compat_syscalls[[:space:]]+present' "$caps"; then
+  echo "SKIP: this kernel does not accept 32-bit compat syscalls (DESIGN §23.2)"
+  exit 0
 fi
+# The guard is denied by the syscall LSM/fmod_ret shells. The override rung
+# attaches to the native wrappers, which a compat task never enters.
+if ! grep -qE '^\[ok\][[:space:]]+(bpf_lsm|fmod_ret)([[:space:]]|$)' "$caps"; then
+  echo "SKIP: no syscall LSM/fmod_ret hook; the guard is alert-only on this kernel"
+  exit 0
+fi
+
+run_agent() { # run_agent <mode> <event-log>
+  "$BIN" run --policy "$WORK/policy.yaml" --mode "$1" --log-format json \
+    >"$2" 2>"$WORK/agent-$1.log" &
+  AGENT=$!
+  sleep 2
+  if ! kill -0 "$AGENT" 2>/dev/null; then
+    echo "agent did not start ($1); log:" >&2
+    cat "$WORK/agent-$1.log" >&2
+    exit 1
+  fi
+}
+
+stop_agent() {
+  kill -INT "$AGENT" 2>/dev/null || true
+  wait "$AGENT" 2>/dev/null || true
+  AGENT=""
+}
+
+# --- enforce: the compat ptrace must be denied -----------------------------
+run_agent enforce "$WORK/enforce.jsonl"
 status=0
 "$WORK/ia32-ptrace" || status=$?
-kill -INT "$AGENT" 2>/dev/null || true
-wait "$AGENT" 2>/dev/null || true
-AGENT=""
+stop_agent
 case "$status" in
-  3) echo "PASS: ia32 compat ptrace was blocked (DESIGN §23.2)"; exit 0 ;;
-  0) echo "EXPECTED-FAIL: ia32 compat ptrace bypassed the syscall rule (DESIGN §23.2: compat tables/thread-info compat detection are not implemented)"; exit 0 ;;
-  *) echo "EXPECTED-FAIL: ia32 helper could not decide (status $status); see DESIGN §23.2"; exit 0 ;;
+  3) : ;;
+  0) echo "FAIL: ia32 compat ptrace bypassed the guard in enforce mode" >&2
+     exit 1 ;;
+  *) echo "FAIL: ia32 helper could not decide (status $status); see $WORK/agent-enforce.log" >&2
+     exit 1 ;;
 esac
+
+# --- audit: same syscall is alerted, not blocked ---------------------------
+run_agent audit "$WORK/audit.jsonl"
+status=0
+"$WORK/ia32-ptrace" || status=$?
+stop_agent
+case "$status" in
+  0) : ;;
+  *) echo "FAIL: ia32 compat ptrace was blocked in audit mode (status $status)" >&2
+     exit 1 ;;
+esac
+if ! jq -e 'select(.kind == "compat_syscall" and .syscall_nr == 26
+      and .rule == "builtin-no-32bit" and .mode == "audit")' \
+    "$WORK/audit.jsonl" >/dev/null 2>&1; then
+  echo "FAIL: no compat_syscall alert for raw nr 26 in audit mode" >&2
+  exit 1
+fi
+
+echo "PASS: compat syscall blocked in enforce mode and alerted in audit mode (DESIGN §23.2)"

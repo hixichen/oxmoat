@@ -158,6 +158,9 @@ jobs:
 
       - name: vm-test (capability-aware SKIPs)
         run: |
+          # The runner's shell is `bash -eo pipefail`: turn -e off so a failing or
+          # timed-out vm-test still reaches the annotation code below.
+          set +e
           set -uo pipefail
           bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
           # A hang must surface as a failure with a readable reason: check-run

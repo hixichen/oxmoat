@@ -213,6 +213,65 @@ mod tests {
     }
 
     #[test]
+    fn decoded_kind_and_header_cover_every_variant() {
+        let syscall = SyscallEvent {
+            hdr: header(EventKind::Syscall),
+            nr: 1,
+            _pad: 0,
+            args: [0; 6],
+            strs: [[0; consts::SYSCALL_STR_BYTES]; consts::SYSCALL_STR_SLOTS],
+        };
+        let decoded = decode(as_bytes(&syscall)).unwrap();
+        assert_eq!(decoded.kind(), "syscall");
+        assert_eq!(decoded.header().pid, 100);
+
+        let exec = ExecEvent {
+            hdr: header(EventKind::Exec),
+            flags: 0,
+            vpid: 0,
+            parent_comm: [0; consts::COMM_LEN],
+            filename: [0; consts::FILENAME_BYTES],
+        };
+        assert_eq!(decode(as_bytes(&exec)).unwrap().kind(), "exec");
+
+        let file = FileEvent {
+            hdr: header(EventKind::File),
+            op: 0,
+            rule_id: 0,
+            dev: 0,
+            ino: 0,
+            path: [0; consts::PATH_BYTES],
+        };
+        assert_eq!(decode(as_bytes(&file)).unwrap().kind(), "file");
+
+        let fork = ForkEvent {
+            hdr: header(EventKind::Fork),
+            child_pid: 0,
+            _pad: 0,
+            child_comm: [0; consts::COMM_LEN],
+        };
+        assert_eq!(decode(as_bytes(&fork)).unwrap().kind(), "fork");
+
+        let exit = ExitEvent {
+            hdr: header(EventKind::Exit),
+        };
+        assert_eq!(decode(as_bytes(&exit)).unwrap().kind(), "exit");
+
+        let session = SshSessionEvent {
+            hdr: header(EventKind::SshSession),
+        };
+        let decoded = decode(as_bytes(&session)).unwrap();
+        assert_eq!(decoded.kind(), "ssh_session");
+        assert_eq!(decoded.header().kind, EventKind::SshSession as u16);
+
+        let mut agent = header(EventKind::Agent);
+        agent.pid = 7;
+        let decoded = decode(as_bytes(&agent)).unwrap();
+        assert_eq!(decoded.kind(), "agent");
+        assert_eq!(decoded.header().pid, 7);
+    }
+
+    #[test]
     fn rejects_short_records() {
         let event = SyscallEvent {
             hdr: header(EventKind::Syscall),

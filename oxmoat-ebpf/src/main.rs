@@ -136,7 +136,7 @@ pub(crate) static EVENTS: RingBuf = RingBuf::with_byte_size(EVENTS_BUFFER_BYTES,
 /// the online CPU count by the loader at load time.
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static PERF_EVENTS: PerfEventArray<u8> = PerfEventArray::new(0);
+pub(crate) static PERF_EVENTS: PerfEventArray<u32> = PerfEventArray::new(0);
 
 // The kernel requires a GPL-compatible license for the helpers used here
 // (probe reads, tracepoints, LSM). User space remains dual MIT/Apache-2.0.

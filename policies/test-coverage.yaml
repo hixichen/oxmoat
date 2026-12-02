@@ -1,0 +1,23 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+# vm-test `attach-coverage`: one enabled feature per attach family so the
+# scenario can assert that every feature the plan reports has >= 1 attached
+# program and actually produces its event (no "healthy but blind" state).
+files:
+  - name: coverage-files
+    paths:
+      - /tmp/oxmoat-smoke/**
+    ops: [read, write, create]
+    action: observe
+syscalls:
+  observe:
+    - unshare
+    - setns
+    - mount
+containerExec:
+  action: observe
+  ignore_parent_comm: []

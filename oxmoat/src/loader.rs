@@ -186,6 +186,16 @@ pub fn run(
     );
 
     validate_ringbuf(ringbuf_bytes)?;
+    if plan.transport == Transport::PerfEventArray {
+        // The ring buffer is the only transport this build delivers: the
+        // PerfEventArray reader exists, but `bpf_perf_event_output` fails on
+        // the kernels we support (no rb for the CPU) and the object is not
+        // rewritten for pre-5.8 kernels (DESIGN §14.3 deviation). Refuse
+        // rather than run blind.
+        bail!(
+            "the BPF ring buffer is unavailable; the PerfEventArray fallback is not supported by this build (DESIGN §14.3)"
+        );
+    }
     let mut ebpf = load_ebpf(&plan, ringbuf_bytes)?;
     // The parsed kernel BTF (6.8 MB on the test host) was dropped by
     // `load_ebpf`, but glibc keeps freed arena pages. Return them (DESIGN §24.1).
@@ -358,7 +368,24 @@ pub fn run(
     )?;
     handler.capabilities(&capabilities, &plan)?;
     let compiled = Arc::new(compiled);
-    telemetry.ready();
+    if plan.unavailable.is_empty() {
+        telemetry.ready();
+    } else {
+        // Never report ready while a feature the policy needs is blind
+        // (DESIGN §14.1; the Debian 12 arm64 bug this fixes).
+        let reason = format!(
+            "features with no attached programs: {}",
+            plan.unavailable.join(", ")
+        );
+        tracing::error!(reason, "agent is not ready");
+        telemetry.fail(reason);
+        if require_enforcement {
+            bail!(
+                "enforcement required, but these features are unavailable: {}",
+                plan.unavailable.join(", ")
+            );
+        }
+    }
 
     let listen_addr = parse_listen(listen)?;
     let result_telemetry = Arc::clone(&telemetry);
@@ -576,12 +603,24 @@ fn build_facts(
         arch: compiled.arch.to_string(),
         mode: compiled.mode.to_string(),
         policies_loaded: 1,
-        programs_attached: (attached.tracepoints
-            + attached.exec
-            + attached.files
-            + attached.syscalls
-            + attached.ssh
-            + attached.fmod.programs.len()) as u64,
+        programs_attached: {
+            // `on_exec` is counted in `tracepoints` when the tracepoint is the
+            // exec method; fmod shells are counted once through `fmod`.
+            let mut total = attached.tracepoints + attached.syscalls + attached.ssh;
+            if plan.exec.method != Method::Tracepoint {
+                total += attached.exec;
+            }
+            if !plan.files_fmod {
+                total += attached.files;
+            }
+            total += attached.fmod.programs.len();
+            total as u64
+        },
+        feature_programs: plan
+            .attached
+            .iter()
+            .map(|(feature, count)| (feature.clone(), *count))
+            .collect(),
         policy_rules: policy_rules.into_iter().collect(),
         attach_methods: vec![
             (
@@ -880,7 +919,12 @@ fn attach_planned(
                 continue;
             }
             match attach_tracepoint(ebpf, spec) {
-                Ok(()) => attached.tracepoints += 1,
+                Ok(()) => {
+                    attached.tracepoints += 1;
+                    if spec.name == "on_exec" {
+                        attached.exec += 1;
+                    }
+                }
                 Err(err) => tracing::warn!(
                     program = spec.name,
                     error = %format!("{err:#}"),
@@ -918,14 +962,48 @@ fn attach_planned(
             .container_path_rules
             .iter()
             .any(|rule| rule.action == RuleAction::Observe);
+    let files_need_block = compiled
+        .file_rules
+        .iter()
+        .any(|rule| rule.action != RuleAction::Observe)
+        || compiled
+            .container_path_rules
+            .iter()
+            .any(|rule| rule.action != RuleAction::Observe);
+    let exec_need_block = compiled.container_exec.action != RuleAction::Observe;
     let mut attached_hooks = Vec::new();
+    // The planned observe method is a prediction; a failed attach falls back
+    // down the ladder here (lsm → fentry → kprobe). This is the runtime half
+    // of DESIGN §14.1/§14.2: a load proves nothing.
+    let planned_files = plan.files.method;
+    let observe_method = if planned_files == Method::FmodRet {
+        caps::first_available(capabilities, &[Method::Kprobe, Method::Fentry])
+    } else {
+        planned_files
+    };
     if (!plan.files_fmod || files_need_observe)
-        && (btf.is_some() || plan.files.method == Method::Kprobe)
+        && (btf.is_some() || observe_method == Method::Kprobe)
     {
-        let (files, path_chmod, hooks) = attach_file_hooks(ebpf, plan, config, btf.as_ref());
+        let (files, path_chmod, hooks, method) =
+            attach_files_with_fallback(ebpf, observe_method, config, btf.as_ref(), capabilities);
         attached.files = files;
         attached.path_chmod = path_chmod;
         attached_hooks = hooks;
+        if method != planned_files && planned_files != Method::FmodRet {
+            tracing::warn!(
+                planned = planned_files.as_str(),
+                actual = method.as_str(),
+                "file hook fell back after attach failure"
+            );
+            plan.files = oxmoat_core::caps::FeaturePlan::degraded(
+                method,
+                format!(
+                    "planned {} hook failed to attach; fell back to {}",
+                    planned_files.as_str(),
+                    method.as_str()
+                ),
+            );
+        }
     }
     // A hook that failed to attach cannot veto its operations: downgrade the
     // rules it covered so their events carry `would_block` and the agent can
@@ -935,8 +1013,79 @@ fn attach_planned(
             "containerPaths rules are configured but no file hooks attached; container path monitoring disabled"
         );
     }
+    // Losing every LSM file hook also loses the file verdict rung: try
+    // fmod_ret before declaring blocking unavailable.
+    if files_need_block && plan.files_enforcement == Enforcement::Strong && attached.files == 0 {
+        if capabilities.fmod_ret {
+            tracing::warn!("LSM file hooks did not attach; file blocking falls back to fmod_ret");
+            plan.files_enforcement = Enforcement::FmodRet;
+            plan.files_fmod = true;
+        } else {
+            tracing::warn!("no file enforcement rung attached; file block rules are downgraded");
+            plan.files_enforcement = Enforcement::None;
+            plan.files_fmod = false;
+        }
+    }
+
+    // The exec tracepoint is the observe rung; if it failed to attach, use a
+    // BTF hook so exec lifecycle events keep flowing.
+    if plan.exec.method == Method::Tracepoint && attached.exec == 0 {
+        let observe =
+            caps::first_available(capabilities, &[Method::Lsm, Method::Fentry, Method::Kprobe]);
+        if observe.is_available() {
+            let (count, method) =
+                attach_exec_with_fallback(ebpf, observe, btf.as_ref(), capabilities);
+            if count > 0 {
+                attached.exec = count;
+                tracing::warn!(
+                    method = method.as_str(),
+                    "sched_process_exec tracepoint failed; using a security hook for exec"
+                );
+                plan.exec = oxmoat_core::caps::FeaturePlan::degraded(
+                    method,
+                    "sched_process_exec tracepoint failed to attach",
+                );
+            }
+        }
+    }
+
     if plan.exec.method != Method::Tracepoint {
-        attached.exec = attach_exec_hook(ebpf, plan, btf.as_ref());
+        let planned_exec = plan.exec.method;
+        let (count, method) =
+            attach_exec_with_fallback(ebpf, planned_exec, btf.as_ref(), capabilities);
+        attached.exec = count;
+        if method != planned_exec {
+            tracing::warn!(
+                planned = planned_exec.as_str(),
+                actual = method.as_str(),
+                "exec hook fell back after attach failure"
+            );
+            plan.exec = oxmoat_core::caps::FeaturePlan::degraded(
+                method,
+                format!(
+                    "planned {} hook failed to attach; fell back to {}",
+                    planned_exec.as_str(),
+                    method.as_str()
+                ),
+            );
+        }
+        if exec_need_block && plan.exec_enforcement == Enforcement::Strong && count == 0 {
+            if capabilities.fmod_ret {
+                tracing::warn!(
+                    "LSM exec hook did not attach; exec blocking falls back to fmod_ret"
+                );
+                plan.exec_enforcement = Enforcement::FmodRet;
+                plan.exec_fmod = true;
+            } else {
+                tracing::warn!("no exec enforcement rung attached; container-exec is downgraded");
+                plan.exec_enforcement = Enforcement::None;
+                plan.exec_fmod = false;
+            }
+        }
+    } else if exec_need_block && plan.exec_enforcement == Enforcement::Strong && attached.exec == 0
+    {
+        plan.exec_enforcement = Enforcement::None;
+        plan.exec_fmod = false;
     }
 
     // fmod_ret shells need BTF and the main object's maps, both ready here.
@@ -964,6 +1113,27 @@ fn attach_planned(
         tracing::warn!("fmod_ret file shells unavailable; file block rules downgraded");
         plan.files_enforcement = Enforcement::None;
         plan.files_fmod = false;
+        // Block-only policies skipped the observe hooks because the fmod
+        // shells were expected to emit the blocked event. With fmod gone,
+        // attach an observe hook so the downgraded rules still produce
+        // `would_block` records instead of nothing (fail-open + visible).
+        if attached_hooks.is_empty() {
+            let observe =
+                caps::first_available(capabilities, &[Method::Kprobe, Method::Fentry, Method::Lsm]);
+            if observe.is_available() {
+                let (files, path_chmod, hooks, method) =
+                    attach_files_with_fallback(ebpf, observe, config, btf.as_ref(), capabilities);
+                attached.files = files;
+                attached.path_chmod |= path_chmod;
+                attached_hooks = hooks;
+                plan.files = oxmoat_core::caps::FeaturePlan::degraded(
+                    method,
+                    "fmod_ret file shells failed; downgraded rules observe through this hook",
+                );
+            }
+        }
+    }
+    if plan.files_enforcement == Enforcement::None && files_need_block {
         attached.file_downgraded = all_file_block_rules(compiled);
         attached.container_downgraded = all_container_block_rules(compiled);
     } else if plan.files_enforcement == Enforcement::Strong {
@@ -975,9 +1145,15 @@ fn attach_planned(
         tracing::warn!("fmod_ret exec shell unavailable; container-exec downgraded");
         plan.exec_enforcement = Enforcement::None;
         plan.exec_fmod = false;
-        if compiled.container_exec.action != RuleAction::Observe {
-            attached.file_downgraded.push("container-exec".to_owned());
-        }
+    }
+    if exec_need_block
+        && plan.exec_enforcement == Enforcement::None
+        && !attached
+            .file_downgraded
+            .iter()
+            .any(|rule| rule == "container-exec")
+    {
+        attached.file_downgraded.push("container-exec".to_owned());
     }
     if plan.syscalls_fmod && !crate::fmod::active(&attached.fmod, "syscalls") {
         tracing::warn!(
@@ -994,7 +1170,7 @@ fn attach_planned(
     caps::refresh_methods(plan, compiled, capabilities);
 
     if plan.files_fmod && !files_need_observe {
-        attached.files = attached.fmod.attached.len();
+        attached.files = crate::fmod::count(&attached.fmod, "files");
         attached.path_chmod = true;
     }
     attached.syscalls = attach_syscall(ebpf, plan);
@@ -1003,7 +1179,48 @@ fn attach_planned(
         attach_syscall_enforcement(ebpf, plan, capabilities, compiled, btf.as_ref(), maps);
     attached.syscall_enforce_method = method;
     attached.syscall_downgraded = downgraded;
+
+    // Record what actually attached, per feature, and which required features
+    // ended up with no program at all. `/readyz`, `doctor` and the metrics
+    // expose this; nothing may report healthy while a needed feature is blind.
+    plan.attached
+        .insert("exec".to_owned(), attached.exec as u64);
+    plan.attached
+        .insert("files".to_owned(), attached.files as u64);
+    plan.attached
+        .insert("syscalls".to_owned(), attached.syscalls as u64);
+    plan.attached
+        .insert("ssh_auth".to_owned(), attached.ssh as u64);
+    let needs_files = !compiled.file_rules.is_empty() || !compiled.container_path_rules.is_empty();
+    let needs_syscalls = !compiled.syscall_rules.is_empty();
+    for (feature, needed, count) in [
+        ("exec", true, attached.exec),
+        ("files", needs_files, attached.files),
+        ("syscalls", needs_syscalls, attached.syscalls),
+    ] {
+        if needed && count == 0 {
+            tracing::error!(
+                feature,
+                method = attached_method(plan, feature),
+                "feature has no attached programs; it is unavailable"
+            );
+            plan.unavailable.push(feature.to_owned());
+        }
+    }
+    // ssh auth is monitoring-only and best-effort (DESIGN §5.6): a missing
+    // libpam in a scratch container disables it with a WARN, it does not make
+    // the enforcement features unavailable.
     attached
+}
+
+fn attached_method(plan: &AttachPlan, feature: &str) -> &'static str {
+    match feature {
+        "exec" => plan.exec.method.as_str(),
+        "files" => plan.files.method.as_str(),
+        "syscalls" => plan.syscalls.method.as_str(),
+        "ssh_auth" => plan.ssh_auth.method.as_str(),
+        _ => "none",
+    }
 }
 
 fn all_file_block_rules(compiled: &CompiledPolicy) -> Vec<String> {
@@ -1223,9 +1440,39 @@ fn attach_syscall_enforcement(
     }
 }
 
+/// Attach the file hooks with the first method whose hooks actually attach.
+///
+/// A planned method that loads but cannot attach (arm64 6.1, 6.3) falls down
+/// the ladder; the caller records the change in the plan.
+fn attach_files_with_fallback(
+    ebpf: &mut Ebpf,
+    first: Method,
+    config: &Config,
+    btf: Option<&Btf>,
+    capabilities: &Capabilities,
+) -> (usize, bool, Vec<&'static str>, Method) {
+    let ladder = [Method::Lsm, Method::Fentry, Method::Kprobe];
+    let start = ladder
+        .iter()
+        .position(|method| *method == first)
+        .unwrap_or(0);
+    let mut chosen = first;
+    for method in ladder.iter().copied().skip(start) {
+        if method != first && !caps::supports(capabilities, method) {
+            continue;
+        }
+        chosen = method;
+        let (attached, path_chmod, hooks) = attach_file_hooks(ebpf, method, config, btf);
+        if attached > 0 {
+            return (attached, path_chmod, hooks, method);
+        }
+    }
+    (0, false, Vec::new(), chosen)
+}
+
 fn attach_file_hooks(
     ebpf: &mut Ebpf,
-    plan: &AttachPlan,
+    method: Method,
     config: &Config,
     btf: Option<&Btf>,
 ) -> (usize, bool, Vec<&'static str>) {
@@ -1233,12 +1480,12 @@ fn attach_file_hooks(
     let mut path_chmod = false;
     let mut hooks = Vec::new();
     for hook in FILE_HOOKS {
-        let base = match plan.files.method {
+        let base = match method {
             Method::Lsm => config.setattr_lsm_base,
             _ => config.setattr_probe_base,
         };
-        let program = hook.variant(plan.files.method, base);
-        let result = match plan.files.method {
+        let program = hook.variant(method, base);
+        let result = match method {
             Method::Lsm => btf
                 .ok_or_else(|| anyhow!("BTF unavailable"))
                 .and_then(|btf| attach_lsm(ebpf, btf, program, hook.hook)),
@@ -1259,13 +1506,38 @@ fn attach_file_hooks(
             Err(err) => tracing::warn!(
                 program,
                 hook = hook.hook,
-                method = plan.files.method.as_str(),
+                method = method.as_str(),
                 error = %format!("{err:#}"),
                 "file hook unavailable; skipping"
             ),
         }
     }
     (attached, path_chmod, hooks)
+}
+
+/// Attach the exec bprm hook with the first method that attaches.
+fn attach_exec_with_fallback(
+    ebpf: &mut Ebpf,
+    first: Method,
+    btf: Option<&Btf>,
+    capabilities: &Capabilities,
+) -> (usize, Method) {
+    let ladder = [Method::Lsm, Method::Fentry, Method::Kprobe];
+    let start = ladder
+        .iter()
+        .position(|method| *method == first)
+        .unwrap_or(0);
+    let mut chosen = first;
+    for method in ladder.iter().copied().skip(start) {
+        if method != first && !caps::supports(capabilities, method) {
+            continue;
+        }
+        chosen = method;
+        if attach_exec_hook(ebpf, method, btf) > 0 {
+            return (1, method);
+        }
+    }
+    (0, chosen)
 }
 
 /// G5: attach libpam uprobes when the policy asks for ssh auth and the plan
@@ -1297,31 +1569,17 @@ fn attach_ssh_auth(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy
 /// fallback (DESIGN §14.2). Failure degrades syscall monitoring with a warning.
 fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan) -> usize {
     let result = match plan.syscalls.method {
-        Method::RawTracepoint => {
-            let program: Result<&mut RawTracePoint> = ebpf
-                .program_mut("sys_enter_raw")
-                .ok_or_else(|| anyhow!("eBPF program \"sys_enter_raw\" is missing"))
-                .and_then(|program| {
-                    program
-                        .try_into()
-                        .context("sys_enter_raw is not a raw tracepoint program")
-                });
-            program.and_then(|program| -> Result<()> {
-                program.load().context("loading sys_enter_raw")?;
-                program
-                    .attach("sys_enter")
-                    .context("attaching raw_tp/sys_enter")?;
-                Ok(())
-            })
-        }
-        Method::Tracepoint => {
-            let spec = ProgramSpec {
-                name: "sys_enter_tp",
-                category: "raw_syscalls",
-                event: "sys_enter",
-            };
-            attach_tracepoint(ebpf, &spec)
-        }
+        Method::RawTracepoint => match attach_raw_sys_enter(ebpf) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "raw_tp/sys_enter attach failed; falling back to the sys_enter tracepoint"
+                );
+                attach_tp_sys_enter(ebpf)
+            }
+        },
+        Method::Tracepoint => attach_tp_sys_enter(ebpf),
         _ => {
             tracing::warn!(
                 method = plan.syscalls.method.as_str(),
@@ -1341,6 +1599,30 @@ fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan) -> usize {
             0
         }
     }
+}
+
+fn attach_raw_sys_enter(ebpf: &mut Ebpf) -> Result<()> {
+    let program: &mut RawTracePoint = ebpf
+        .program_mut("sys_enter_raw")
+        .ok_or_else(|| anyhow!("eBPF program \"sys_enter_raw\" is missing"))?
+        .try_into()
+        .context("sys_enter_raw is not a raw tracepoint program")?;
+    program.load().context("loading sys_enter_raw")?;
+    program
+        .attach("sys_enter")
+        .context("attaching raw_tp/sys_enter")?;
+    Ok(())
+}
+
+fn attach_tp_sys_enter(ebpf: &mut Ebpf) -> Result<()> {
+    attach_tracepoint(
+        ebpf,
+        &ProgramSpec {
+            name: "sys_enter_tp",
+            category: "raw_syscalls",
+            event: "sys_enter",
+        },
+    )
 }
 
 impl FileHook {
@@ -1371,18 +1653,18 @@ impl FileHook {
     }
 }
 
-fn attach_exec_hook(ebpf: &mut Ebpf, plan: &AttachPlan, btf: Option<&Btf>) -> usize {
+fn attach_exec_hook(ebpf: &mut Ebpf, method: Method, btf: Option<&Btf>) -> usize {
     let Some((_, program)) = EXEC_BPRM_PROGRAMS
         .iter()
-        .find(|(method, _)| *method == plan.exec.method)
+        .find(|(planned, _)| *planned == method)
     else {
         tracing::warn!(
-            method = plan.exec.method.as_str(),
+            method = method.as_str(),
             "no exec program variant for the planned method"
         );
         return 0;
     };
-    let result = match plan.exec.method {
+    let result = match method {
         Method::Lsm => btf
             .ok_or_else(|| anyhow!("BTF unavailable"))
             .and_then(|btf| attach_lsm(ebpf, btf, program, "bprm_check_security")),
@@ -1390,13 +1672,13 @@ fn attach_exec_hook(ebpf: &mut Ebpf, plan: &AttachPlan, btf: Option<&Btf>) -> us
             .ok_or_else(|| anyhow!("BTF unavailable"))
             .and_then(|btf| attach_fentry(ebpf, btf, program, EXEC_BPRM_FUNCTION)),
         Method::Kprobe => attach_kprobe(ebpf, program, EXEC_BPRM_FUNCTION),
-        _ => Ok(()),
+        _ => Err(anyhow!("no exec variant for {}", method.as_str())),
     };
     match result {
         Ok(()) => 1,
         Err(err) => {
             tracing::warn!(
-                method = plan.exec.method.as_str(),
+                method = method.as_str(),
                 error = %format!("{err:#}"),
                 "exec hook unavailable"
             );

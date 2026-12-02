@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use oxmoat_core::btf;
 use oxmoat_core::caps::{
-    self, config_flag, detect_syscall_prefix, has_symbol, lsm_has_bpf, Capabilities, KernelVersion,
-    PathSource, TaskSource, Transport,
+    self, config_flag, detect_syscall_prefix, lsm_has_bpf, Capabilities, KernelVersion, PathSource,
+    TaskSource, Transport,
 };
 use oxmoat_core::policy::{CompiledPolicy, Policy};
 use oxmoat_core::syscalls::Arch;
@@ -36,11 +36,6 @@ pub fn capabilities() -> Capabilities {
     let config = config_text(release.as_deref());
     let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
     let kallsyms = fs::read_to_string("/proc/kallsyms").unwrap_or_default();
-    let available_functions = tracefs_events()
-        .and_then(|events| fs::read_to_string(events.join("available_filter_functions")).ok())
-        .unwrap_or_default();
-    let symbol = |name: &str| has_symbol(&kallsyms, name) || has_symbol(&available_functions, name);
-
     let btf = btf::resolve_file(Path::new("/sys/kernel/btf/vmlinux")).is_ok();
     let tracefs = tracefs_events().is_some();
     let has_version = |major, minor| version.is_some_and(|value| value.at_least(major, minor));
@@ -62,11 +57,13 @@ pub fn capabilities() -> Capabilities {
         bpf_lsm_active: lsm_has_bpf(&lsm) && trampolines,
         bpf_lsm_compiled: config_flag(&config, "CONFIG_BPF_LSM"),
         trampolines,
-        fentry: btf && trampolines && symbol("security_file_open"),
-        // Predicted here; the loader proves it with a real load+attach and
-        // degrades with a WARN when the verifier rejects the fmod_ret shell.
-        fmod_ret: btf && trampolines && symbol("security_file_open"),
-        kprobe: kprobe_events().is_some() && symbol("security_file_open"),
+        // The symbol table can be hidden from a sandboxed unit
+        // (`kernel.kptr_restrict`, systemd ProtectKernelTunables). The attach
+        // probe below is the authority for fentry/fmod_ret; kprobe attach
+        // failures are handled by the loader's runtime fallback.
+        fentry: btf && trampolines,
+        fmod_ret: btf && trampolines,
+        kprobe: kprobe_events().is_some(),
         // arm64 < 6.0 has no BPF trampolines and the kprobe override path on
         // its syscall wrappers deadlocks the VM in the 5.15 matrix (the agent
         // stops making progress at attach). Treat the rung as unavailable
@@ -86,11 +83,102 @@ pub fn capabilities() -> Capabilities {
             && tracepoint_id("raw_syscalls/sys_enter").is_some(),
         uprobes: Path::new("/sys/bus/event_source/devices/uprobe").exists(),
         tracefs,
+        ..Default::default()
     };
     // A ring buffer needs BTF in this build (all programs use BTF maps), but the
     // pair is otherwise independent; keep the flag honest.
     result.ring_buffer &= btf;
+
+    // Test-only capability simulator (`OXMOAT_FORCE_CAPS=btf=off,ringbuf=off`)
+    // used by the L8 fault-injection scenarios; it can only disable features.
+    apply_forced_caps(&mut result);
+
+    // A load proves nothing about attach: arm64 6.1/6.3 load LSM and fentry
+    // programs but fail `bpf_raw_tracepoint_open` with ENOTSUPP. Probe each
+    // trampoline rung with a real load+attach+detach and let the result, not
+    // the version table, decide (DESIGN §14.1).
+    if result.btf {
+        probe_trampolines(&mut result);
+    } else {
+        result.bpf_lsm_active = false;
+        result.fentry = false;
+        result.fmod_ret = false;
+    }
     result
+}
+
+/// Disable probed capabilities on request (fault injection; DESIGN §12.1 L8).
+fn apply_forced_caps(capabilities: &mut Capabilities) {
+    let Ok(spec) = std::env::var("OXMOAT_FORCE_CAPS") else {
+        return;
+    };
+    for entry in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let name = entry.strip_suffix("=off").unwrap_or(entry);
+        match name {
+            "btf" => {
+                capabilities.btf = false;
+                capabilities.ring_buffer = false;
+                capabilities.d_path = false;
+                capabilities.current_task_btf = false;
+                capabilities.bpf_lsm_active = false;
+                capabilities.fentry = false;
+                capabilities.fmod_ret = false;
+            }
+            "lsm" => capabilities.bpf_lsm_active = false,
+            "ringbuf" | "ring_buffer" => capabilities.ring_buffer = false,
+            "uprobes" => capabilities.uprobes = false,
+            other => tracing::warn!(capability = other, "unknown OXMOAT_FORCE_CAPS entry"),
+        }
+    }
+    tracing::warn!(forced = %spec, "capabilities were disabled by OXMOAT_FORCE_CAPS");
+}
+
+fn probe_trampolines(capabilities: &mut Capabilities) {
+    let btf = match aya::Btf::from_sys_fs() {
+        Ok(btf) => btf,
+        Err(err) => {
+            let detail = format!("kernel BTF unavailable: {err}");
+            capabilities.lsm_attach = Some(caps::AttachAttempt::failed(detail.clone()));
+            capabilities.fentry_attach = Some(caps::AttachAttempt::failed(detail.clone()));
+            capabilities.fmod_attach = Some(caps::AttachAttempt::failed(detail));
+            capabilities.bpf_lsm_active = false;
+            capabilities.fentry = false;
+            capabilities.fmod_ret = false;
+            return;
+        }
+    };
+    let probed = crate::attach_probe::probe(&btf);
+    let hint = if capabilities.trampolines {
+        ""
+    } else {
+        " (version gate: arm64 < 6.0 trampolines, or the 6.3 call-ops build)"
+    };
+    let explain = |attempt: caps::AttachAttempt| {
+        if attempt.ok {
+            attempt
+        } else {
+            caps::AttachAttempt::failed(format!("{}{hint}", attempt.detail))
+        }
+    };
+    let lsm = explain(probed.lsm);
+    let fentry = explain(probed.fentry);
+    let fmod = explain(probed.fmod);
+    if !lsm.ok {
+        capabilities.bpf_lsm_active = false;
+    }
+    if !fentry.ok {
+        capabilities.fentry = false;
+    }
+    if !fmod.ok {
+        capabilities.fmod_ret = false;
+    }
+    capabilities.lsm_attach = Some(lsm);
+    capabilities.fentry_attach = Some(fentry);
+    capabilities.fmod_attach = Some(fmod);
 }
 
 fn fentry_supported(version: Option<KernelVersion>) -> bool {

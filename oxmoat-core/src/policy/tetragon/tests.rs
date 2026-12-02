@@ -270,3 +270,212 @@ fn multi_document_policies_merge() {
     assert_eq!(loaded.document_modes, vec![Mode::Enforce, Mode::Enforce]);
     assert_eq!(loaded.reports.len(), 2);
 }
+
+#[test]
+fn every_tetragon_validation_error_is_reported() {
+    fn doc(metadata: &str, spec: &str) -> String {
+        format!(
+            "apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n{metadata}\nspec:\n{spec}"
+        )
+    }
+    let valid_meta = "  name: t\n";
+    let mut cases: Vec<(String, String, &str)> = vec![
+        (
+            "apiVersion".to_owned(),
+            "apiVersion: cilium.io/v1alpha2\nkind: TracingPolicy\nmetadata:\n  name: t\nspec:\n  kprobes:\n    - call: security_file_open\n".to_owned(),
+            "unsupported apiVersion",
+        ),
+        (
+            "kind".to_owned(),
+            "apiVersion: cilium.io/v1alpha1\nkind: Other\nmetadata:\n  name: t\nspec:\n  kprobes:\n    - call: security_file_open\n".to_owned(),
+            "unsupported kind",
+        ),
+        (
+            "empty name".to_owned(),
+            doc("  name: \"\"\n", "  kprobes:\n    - call: security_file_open\n"),
+            "must not be empty",
+        ),
+        (
+            "mode annotation".to_owned(),
+            doc(
+                "  name: t\n  annotations:\n    oxmoat.dev/mode: nope\n",
+                "  kprobes:\n    - call: security_file_open\n",
+            ),
+            "must be audit or enforce",
+        ),
+        (
+            "no hooks".to_owned(),
+            doc(valid_meta, "  {}\n"),
+            "no hooks defined",
+        ),
+        (
+            "kprobe call".to_owned(),
+            doc(valid_meta, "  kprobes:\n    - call: not_a_hook\n"),
+            "not in the supported subset",
+        ),
+        (
+            "tracepoint".to_owned(),
+            doc(
+                valid_meta,
+                "  tracepoints:\n    - subsystem: sched\n      event: sched_switch\n",
+            ),
+            "is not supported",
+        ),
+        (
+            "lsmhook".to_owned(),
+            doc(valid_meta, "  lsmhooks:\n    - hook: nope\n"),
+            "not in the supported subset",
+        ),
+        (
+            "uprobe symbols".to_owned(),
+            doc(valid_meta, "  uprobes:\n    - path: /lib/libpam.so.0\n"),
+            "at least one libpam symbol",
+        ),
+        (
+            "uprobe symbol".to_owned(),
+            doc(
+                valid_meta,
+                "  uprobes:\n    - path: /lib/libpam.so.0\n      symbols: [pam_chauthtok]\n",
+            ),
+            "is not supported",
+        ),
+        (
+            "arg type".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      args:\n        - index: 0\n          type: bogus\n",
+            ),
+            "argument type",
+        ),
+        (
+            "too many selectors".to_owned(),
+            doc(
+                valid_meta,
+                &format!(
+                    "  kprobes:\n    - call: security_file_open\n      selectors:\n{}",
+                    "        - {}\n".repeat(6)
+                ),
+            ),
+            "exceed the limit of 5",
+        ),
+        (
+            "too many match args".to_owned(),
+            doc(
+                valid_meta,
+                &format!(
+                    "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchArgs:\n{}",
+                    "            - index: 0\n              operator: Equal\n              values: [\"a\"]\n".repeat(6)
+                ),
+            ),
+            "matchArgs exceed the limit of 5",
+        ),
+        (
+            "operator".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchArgs:\n            - index: 0\n              operator: Greater\n              values: [\"1\"]\n",
+            ),
+            "operator",
+        ),
+        (
+            "too many values".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchArgs:\n            - index: 0\n              operator: Equal\n              values: [\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]\n",
+            ),
+            "limit of 8",
+        ),
+        (
+            "long value".to_owned(),
+            doc(
+                valid_meta,
+                &format!(
+                    "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchArgs:\n            - index: 0\n              operator: Equal\n              values: [\"{}\"]\n",
+                    "a".repeat(257)
+                ),
+            ),
+            "exceeds 256 bytes",
+        ),
+        (
+            "binary operator".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchBinaries:\n            - operator: Equal\n              values: [/bin/cat]\n",
+            ),
+            "binary operator",
+        ),
+        (
+            "relative binary".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchBinaries:\n            - operator: In\n              values: [cat]\n",
+            ),
+            "absolute path",
+        ),
+        (
+            "namespace".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchNamespaces:\n            - namespace: Net\n              operator: In\n              values: [\"1\"]\n",
+            ),
+            "namespace",
+        ),
+        (
+            "namespace operator".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchNamespaces:\n            - namespace: Mnt\n              operator: Equal\n              values: [\"1\"]\n",
+            ),
+            "namespace operator",
+        ),
+        (
+            "namespace values".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchNamespaces:\n            - namespace: Mnt\n              operator: In\n",
+            ),
+            "at least one namespace",
+        ),
+        (
+            "match action".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchActions:\n            - action: Explode\n",
+            ),
+            "action",
+        ),
+        (
+            "argUrl".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchActions:\n            - action: Sigkill\n              argUrl: /tmp/x\n",
+            ),
+            "argUrl is not supported",
+        ),
+        (
+            "argError".to_owned(),
+            doc(
+                valid_meta,
+                "  kprobes:\n    - call: security_file_open\n      selectors:\n        - matchActions:\n            - action: Override\n              argError: 1\n",
+            ),
+            "negative errno",
+        ),
+        (
+            "unknown field".to_owned(),
+            doc(valid_meta, "  kprobes:\n    - call: security_file_open\n      nope: true\n"),
+            "is not supported",
+        ),
+    ];
+    cases.push(("unused".to_owned(), String::new(), ""));
+    cases.pop();
+    for (name, yaml, expected) in cases {
+        let err = TracingPolicy::from_yaml_str(&yaml)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: expected an error"))
+            .to_string();
+        assert!(
+            err.contains(expected),
+            "{name}: error {err:?} does not contain {expected:?}"
+        );
+    }
+}

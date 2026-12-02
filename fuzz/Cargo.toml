@@ -1,0 +1,43 @@
+[package]
+name = "oxmoat-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxmoat-core = { path = "../oxmoat-core" }
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "btf"
+path = "fuzz_targets/btf.rs"
+test = false
+doc = false
+bench = false
+
+# Keep the fuzz crate out of the agent workspace.
+[workspace]

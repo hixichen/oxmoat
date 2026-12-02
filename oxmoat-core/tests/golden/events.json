@@ -1,0 +1,127 @@
+{
+  "oxmoat": {
+    "exec": {
+      "action": "observed",
+      "container": null,
+      "exec": {
+        "argv": [
+          "id"
+        ],
+        "filename": "/usr/bin/id",
+        "flags": 0,
+        "vpid": 777
+      },
+      "host": "golden-host",
+      "kind": "exec",
+      "process": {
+        "cgroup_id": 42,
+        "cmdline": "bash -lc id",
+        "comm": "bash",
+        "exe": "/usr/bin/bash",
+        "gid": 1000,
+        "pid": 777,
+        "ppid": 1,
+        "uid": 1000
+      },
+      "source": "tracepoint",
+      "ts": "2026-01-01T00:00:01.000Z",
+      "v": 1
+    },
+    "file": {
+      "action": "blocked",
+      "container": {
+        "id": "0123456789ab",
+        "runtime": "containerd"
+      },
+      "host": "golden-host",
+      "kind": "file",
+      "op": "read",
+      "parent": {
+        "comm": "systemd",
+        "exe": "/usr/lib/systemd/systemd",
+        "pid": 1
+      },
+      "path": "/etc/kubernetes/pki/ca.key",
+      "process": {
+        "cgroup_id": 99,
+        "cmdline": "cat /etc/kubernetes/pki/ca.key",
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "mnt_ns": 4026531841,
+        "pid": 4242,
+        "pid_ns": 4026531836,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "sensitive-files",
+      "severity": "critical",
+      "source": "lsm",
+      "ts": "2026-01-01T00:00:00.000Z",
+      "v": 1
+    }
+  },
+  "tetragon": {
+    "exec": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "break_glass": false,
+        "kind": "exec",
+        "rule": null,
+        "severity": null,
+        "source": "tracepoint",
+        "would_block": false
+      },
+      "process_exec": {
+        "process": {
+          "arguments": "bash -lc id",
+          "binary": "/usr/bin/bash",
+          "gid": 1000,
+          "pid": 777,
+          "start_time": "",
+          "uid": 1000
+        }
+      },
+      "time": "2026-01-01T00:00:01.000Z"
+    },
+    "file": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "break_glass": false,
+        "kind": "file",
+        "rule": "sensitive-files",
+        "severity": "critical",
+        "source": "lsm",
+        "would_block": false
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_OVERRIDE",
+        "args": [
+          {
+            "file_arg": {
+              "path": "/etc/kubernetes/pki/ca.key"
+            },
+            "index": 0
+          }
+        ],
+        "function_name": "security_file_open",
+        "parent": {
+          "arguments": "systemd",
+          "binary": "/usr/lib/systemd/systemd",
+          "pid": 1,
+          "uid": 0
+        },
+        "policy_name": "sensitive-files",
+        "process": {
+          "arguments": "cat /etc/kubernetes/pki/ca.key",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 4242,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}

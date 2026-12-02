@@ -1,0 +1,272 @@
+//! L4 golden tests (DESIGN §12.1): Tetragon translation reports, `policy
+//! compile` output and both event formats must be byte-identical.
+//!
+//! Regenerate with `UPDATE_GOLDEN=1 cargo test -p oxmoat-core --test golden`.
+//! Fixtures are embedded (`include_str!`) so the test does not read the
+//! workspace at runtime.
+
+use std::path::PathBuf;
+
+use oxmoat_core::event::tetragon;
+use oxmoat_core::event::{Action, Event, EventKind, Process};
+use oxmoat_core::policy::{parse_documents, PolicyDocument};
+use oxmoat_core::syscalls::Arch;
+use serde_json::json;
+
+const TETRAGON: &[(&str, &str)] = &[
+    (
+        "bpf-override.yaml",
+        include_str!("../../policies/tetragon/bpf-override.yaml"),
+    ),
+    (
+        "container-paths.yaml",
+        include_str!("../../policies/tetragon/container-paths.yaml"),
+    ),
+    (
+        "container-runtime-sockets.yaml",
+        include_str!("../../policies/tetragon/container-runtime-sockets.yaml"),
+    ),
+    (
+        "k8s-kubeconfig.yaml",
+        include_str!("../../policies/tetragon/k8s-kubeconfig.yaml"),
+    ),
+    (
+        "k8s-pki.yaml",
+        include_str!("../../policies/tetragon/k8s-pki.yaml"),
+    ),
+    (
+        "kernel-module.yaml",
+        include_str!("../../policies/tetragon/kernel-module.yaml"),
+    ),
+    (
+        "kubectl-exec.yaml",
+        include_str!("../../policies/tetragon/kubectl-exec.yaml"),
+    ),
+    (
+        "mount-detect.yaml",
+        include_str!("../../policies/tetragon/mount-detect.yaml"),
+    ),
+    (
+        "mount-override.yaml",
+        include_str!("../../policies/tetragon/mount-override.yaml"),
+    ),
+    (
+        "ptrace-sigkill.yaml",
+        include_str!("../../policies/tetragon/ptrace-sigkill.yaml"),
+    ),
+    (
+        "read-only-kubelet.yaml",
+        include_str!("../../policies/tetragon/read-only-kubelet.yaml"),
+    ),
+    (
+        "sensitive-files.yaml",
+        include_str!("../../policies/tetragon/sensitive-files.yaml"),
+    ),
+    (
+        "serviceaccount-token.yaml",
+        include_str!("../../policies/tetragon/serviceaccount-token.yaml"),
+    ),
+    (
+        "ssh-auth.yaml",
+        include_str!("../../policies/tetragon/ssh-auth.yaml"),
+    ),
+    (
+        "sshd-config.yaml",
+        include_str!("../../policies/tetragon/sshd-config.yaml"),
+    ),
+    (
+        "unshare-syscall.yaml",
+        include_str!("../../policies/tetragon/unshare-syscall.yaml"),
+    ),
+];
+
+const NATIVE: &[(&str, &str)] = &[
+    ("default.yaml", include_str!("../../policies/default.yaml")),
+    (
+        "k8s-control-plane.yaml",
+        include_str!("../../policies/k8s-control-plane.yaml"),
+    ),
+    (
+        "test-container-paths.yaml",
+        include_str!("../../policies/test-container-paths.yaml"),
+    ),
+    (
+        "test-enforce.yaml",
+        include_str!("../../policies/test-enforce.yaml"),
+    ),
+    (
+        "test-kill.yaml",
+        include_str!("../../policies/test-kill.yaml"),
+    ),
+    (
+        "test-smoke.yaml",
+        include_str!("../../policies/test-smoke.yaml"),
+    ),
+];
+
+/// Embedded so the test never reads the workspace at runtime (blaze sandbox).
+fn embedded(name: &str) -> &'static str {
+    match name {
+        "tetragon-reports.json" => include_str!("golden/tetragon-reports.json"),
+        "policy-compile.json" => include_str!("golden/policy-compile.json"),
+        "events.json" => include_str!("golden/events.json"),
+        other => panic!("unknown golden {other}"),
+    }
+}
+
+fn golden(name: &str, actual: &str) {
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("creating the golden directory");
+        }
+        std::fs::write(&path, actual).expect("writing the golden file");
+        return;
+    }
+    assert_eq!(embedded(name), actual, "golden mismatch: {name}");
+}
+
+#[test]
+fn tetragon_translation_reports_are_stable() {
+    let mut reports = Vec::new();
+    for (file, text) in TETRAGON {
+        let documents = parse_documents(text).unwrap_or_else(|err| panic!("{file}: {err}"));
+        for document in &documents {
+            if let PolicyDocument::Tetragon(translation) = document {
+                reports.push(json!({
+                    "file": file,
+                    "policy": translation.report.policy,
+                    "report": translation.report,
+                }));
+            }
+        }
+    }
+    reports.sort_by_key(|a| a.to_string());
+    let actual = serde_json::to_string_pretty(&reports).expect("serializing reports");
+    golden("tetragon-reports.json", &format!("{actual}\n"));
+}
+
+#[test]
+fn policy_compile_output_is_stable() {
+    let mut compiled = Vec::new();
+    for (file, text) in NATIVE {
+        let documents = parse_documents(text).unwrap_or_else(|err| panic!("{file}: {err}"));
+        let loaded = oxmoat_core::policy::merge_documents(&documents)
+            .unwrap_or_else(|err| panic!("{file}: {err}"));
+        for arch in Arch::ALL {
+            let output = loaded
+                .policy
+                .compile(arch)
+                .unwrap_or_else(|err| panic!("{file} {arch}: {err}"));
+            compiled.push(json!({ "file": file, "arch": arch.to_string(), "compiled": output }));
+        }
+    }
+    // Translated Tetragon policies use the same compiler.
+    for (file, text) in TETRAGON {
+        let documents = parse_documents(text).unwrap_or_else(|err| panic!("{file}: {err}"));
+        for document in &documents {
+            if let PolicyDocument::Tetragon(translation) = document {
+                for arch in Arch::ALL {
+                    let output = translation
+                        .policy
+                        .compile(arch)
+                        .expect("translated compile");
+                    compiled.push(json!({
+                        "file": file,
+                        "arch": arch.to_string(),
+                        "compiled": output,
+                    }));
+                }
+            }
+        }
+    }
+    let actual = serde_json::to_string_pretty(&compiled).expect("serializing compiled policies");
+    golden("policy-compile.json", &format!("{actual}\n"));
+}
+
+fn file_event() -> Event {
+    let mut event = Event::new(
+        EventKind::File,
+        "golden-host",
+        Process {
+            pid: 4242,
+            ppid: 1,
+            tid: None,
+            comm: "cat".to_owned(),
+            exe: Some("/usr/bin/cat".to_owned()),
+            uid: Some(0),
+            gid: Some(0),
+            cmdline: Some("cat /etc/kubernetes/pki/ca.key".to_owned()),
+            cgroup_id: Some(99),
+            pid_ns: Some(4026531836),
+            mnt_ns: Some(4026531841),
+        },
+    );
+    event.ts = "2026-01-01T00:00:00.000Z".to_owned();
+    event.action = Action::Blocked;
+    event.severity = Some(oxmoat_core::event::Severity::Critical);
+    event.rule = Some("sensitive-files".to_owned());
+    event.source = Some("lsm".to_owned());
+    event.op = Some("read".to_owned());
+    event.path = Some("/etc/kubernetes/pki/ca.key".to_owned());
+    event.parent = Some(oxmoat_core::event::Parent {
+        pid: Some(1),
+        comm: "systemd".to_owned(),
+        exe: Some("/usr/lib/systemd/systemd".to_owned()),
+    });
+    event.container = Some(oxmoat_core::event::Container {
+        id: "0123456789ab".to_owned(),
+        runtime: "containerd".to_owned(),
+    });
+    event
+}
+
+fn exec_event() -> Event {
+    let mut event = Event::new(
+        EventKind::Exec,
+        "golden-host",
+        Process {
+            pid: 777,
+            ppid: 1,
+            tid: None,
+            comm: "bash".to_owned(),
+            exe: Some("/usr/bin/bash".to_owned()),
+            uid: Some(1000),
+            gid: Some(1000),
+            cmdline: Some("bash -lc id".to_owned()),
+            cgroup_id: Some(42),
+            pid_ns: None,
+            mnt_ns: None,
+        },
+    );
+    event.ts = "2026-01-01T00:00:01.000Z".to_owned();
+    event.action = Action::Observed;
+    event.source = Some("tracepoint".to_owned());
+    event.exec = Some(oxmoat_core::event::ExecInfo {
+        filename: "/usr/bin/id".to_owned(),
+        argv: vec!["id".to_owned()],
+        vpid: 777,
+        flags: 0,
+    });
+    event
+}
+
+#[test]
+fn both_event_formats_are_stable() {
+    let file = file_event();
+    let exec = exec_event();
+    let actual = serde_json::to_string_pretty(&json!({
+        "oxmoat": {
+            "file": file,
+            "exec": exec,
+        },
+        "tetragon": {
+            "file": tetragon::render(&file, "golden-node"),
+            "exec": tetragon::render(&exec, "golden-node"),
+        },
+    }))
+    .expect("serializing events");
+    golden("events.json", &format!("{actual}\n"));
+}

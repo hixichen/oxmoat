@@ -1,0 +1,336 @@
+[
+  {
+    "file": "bpf-override.yaml",
+    "policy": "bpf-override",
+    "report": {
+      "mode": "enforce",
+      "policy": "bpf-override",
+      "selectors": [
+        {
+          "action": "block",
+          "hook": "bpf",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fmod_ret -> kprobe override -> kill-only -> audit (per rule)",
+          "rule": "bpf-override/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  },
+  {
+    "file": "container-paths.yaml",
+    "policy": "container-paths",
+    "report": {
+      "mode": "enforce",
+      "policy": "container-paths",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "file_open",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "container-paths/0",
+          "scope": "containers",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"file_open\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "container-runtime-sockets.yaml",
+    "policy": "container-runtime-sockets",
+    "report": {
+      "mode": "enforce",
+      "policy": "container-runtime-sockets",
+      "selectors": [
+        {
+          "action": "block",
+          "hook": "file_open",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fmod_ret -> kill-only -> audit (per rule)",
+          "rule": "container-runtime-sockets/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"file_open\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "k8s-kubeconfig.yaml",
+    "policy": "k8s-kubeconfig",
+    "report": {
+      "mode": "enforce",
+      "policy": "k8s-kubeconfig",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "file_open",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "k8s-kubeconfig/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"file_open\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "k8s-pki.yaml",
+    "policy": "k8s-pki",
+    "report": {
+      "mode": "enforce",
+      "policy": "k8s-pki",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "security_file_open",
+          "hook_kind": "kprobe",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "k8s-pki/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"security_file_open\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "kernel-module.yaml",
+    "policy": "kernel-module",
+    "report": {
+      "mode": "enforce",
+      "policy": "kernel-module",
+      "selectors": [
+        {
+          "action": "kill",
+          "hook": "sys_init_module",
+          "hook_kind": "kprobe",
+          "ladder": "lsm -> fmod_ret -> kprobe override -> kill-only -> audit (per rule)",
+          "rule": "kernel-module/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  },
+  {
+    "file": "kubectl-exec.yaml",
+    "policy": "kubectl-exec",
+    "report": {
+      "mode": "enforce",
+      "policy": "kubectl-exec",
+      "selectors": [
+        {
+          "action": "block",
+          "hook": "bprm_check_security",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fmod_ret -> kill-only -> audit (per rule)",
+          "notes": [
+            "followChildren is accepted: each process is matched by its own executable; descendants are separate processes",
+            "matchBinaries on exec is applied by the container-exec detector"
+          ],
+          "rule": "kubectl-exec/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "container-exec detector"
+        }
+      ]
+    }
+  },
+  {
+    "file": "mount-detect.yaml",
+    "policy": "mount-detect",
+    "report": {
+      "mode": "enforce",
+      "policy": "mount-detect",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "sb_mount",
+          "hook_kind": "lsmhook",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "mount-detect/0",
+          "scope": "host",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  },
+  {
+    "file": "mount-override.yaml",
+    "policy": "mount-override",
+    "report": {
+      "mode": "enforce",
+      "policy": "mount-override",
+      "selectors": [
+        {
+          "action": "block",
+          "hook": "sb_mount",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fmod_ret -> kprobe override -> kill-only -> audit (per rule)",
+          "rule": "mount-override/0",
+          "scope": "containers",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  },
+  {
+    "file": "ptrace-sigkill.yaml",
+    "policy": "ptrace-sigkill",
+    "report": {
+      "mode": "enforce",
+      "policy": "ptrace-sigkill",
+      "selectors": [
+        {
+          "action": "kill",
+          "hook": "sys_ptrace",
+          "hook_kind": "kprobe",
+          "ladder": "lsm -> fmod_ret -> kprobe override -> kill-only -> audit (per rule)",
+          "rule": "ptrace-sigkill/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  },
+  {
+    "file": "read-only-kubelet.yaml",
+    "policy": "read-only-kubelet",
+    "report": {
+      "mode": "enforce",
+      "policy": "read-only-kubelet",
+      "selectors": [
+        {
+          "action": "block",
+          "hook": "security_path_truncate",
+          "hook_kind": "kprobe",
+          "ladder": "lsm -> fmod_ret -> kill-only -> audit (per rule)",
+          "rule": "read-only-kubelet/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"truncate\"] on \"security_path_truncate\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "sensitive-files.yaml",
+    "policy": "sensitive-files",
+    "report": {
+      "mode": "enforce",
+      "policy": "sensitive-files",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "file_open",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "sensitive-files/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"file_open\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "serviceaccount-token.yaml",
+    "policy": "serviceaccount-token",
+    "report": {
+      "mode": "enforce",
+      "policy": "serviceaccount-token",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "file_open",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "serviceaccount-token/0",
+          "scope": "containers",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"file_open\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "ssh-auth.yaml",
+    "policy": "ssh-auth",
+    "report": {
+      "mode": "enforce",
+      "policy": "ssh-auth",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "/lib/aarch64-linux-gnu/libpam.so.0",
+          "hook_kind": "uprobe",
+          "ladder": "uprobe/uretprobe",
+          "rule": "ssh-auth/ssh-auth",
+          "scope": "all",
+          "selector": 0,
+          "target": "ssh auth detector"
+        }
+      ]
+    }
+  },
+  {
+    "file": "sshd-config.yaml",
+    "policy": "sshd-config",
+    "report": {
+      "mode": "enforce",
+      "policy": "sshd-config",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "security_path_chmod",
+          "hook_kind": "kprobe",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "sshd-config/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"chmod\"] on \"security_path_chmod\""
+        },
+        {
+          "action": "kill",
+          "hook": "security_inode_unlink",
+          "hook_kind": "kprobe",
+          "ladder": "lsm -> fmod_ret -> kill-only -> audit (per rule)",
+          "rule": "sshd-config/1",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"unlink\"] on \"security_inode_unlink\""
+        }
+      ]
+    }
+  },
+  {
+    "file": "unshare-syscall.yaml",
+    "policy": "unshare-syscall",
+    "report": {
+      "mode": "enforce",
+      "policy": "unshare-syscall",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "syscalls/sys_enter_unshare",
+          "hook_kind": "tracepoint",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "unshare-syscall/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  }
+]

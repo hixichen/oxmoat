@@ -28,6 +28,8 @@ pub struct Facts {
     pub policy_rules: Vec<(String, u64)>,
     /// `(feature, method, degraded)` per attach plan entry.
     pub attach_methods: Vec<(String, String, bool)>,
+    /// `(feature, attached programs)` after the runtime attach pass.
+    pub feature_programs: Vec<(String, u64)>,
     /// `(rule, method)` for every enforce-capable rule.
     pub enforce_methods: Vec<(String, String)>,
     pub plan_json: String,
@@ -351,6 +353,14 @@ impl Telemetry {
             &[],
             facts.programs_attached as f64,
         );
+        for (feature, count) in &facts.feature_programs {
+            registry.gauge(
+                "oxmoat_feature_programs",
+                "Programs attached for one feature (0 means the feature is unavailable).",
+                &[("feature", feature)],
+                *count as f64,
+            );
+        }
         registry.gauge(
             "oxmoat_policies_loaded",
             "Loaded policy documents.",
@@ -459,6 +469,7 @@ mod tests {
             mode: "audit".to_owned(),
             policies_loaded: 1,
             programs_attached: 7,
+            feature_programs: vec![("files".to_owned(), 6)],
             policy_rules: vec![("observe".to_owned(), 2)],
             attach_methods: vec![("files".to_owned(), "lsm".to_owned(), false)],
             enforce_methods: vec![("no-ptrace".to_owned(), "lsm".to_owned())],

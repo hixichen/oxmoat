@@ -68,6 +68,18 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
             reports.push(ProgramReport::skipped(&name, kind, target, reason));
             continue;
         }
+        // `bpf_override_return` is helper-level: on a kernel without
+        // CONFIG_BPF_KPROBE_OVERRIDE the verifier rejects the program even
+        // though kprobes themselves work (Debian 12 cloud kernel).
+        if name == "syscall_block_kprobe" && !capabilities.override_return {
+            reports.push(ProgramReport::skipped(
+                &name,
+                kind,
+                target,
+                "bpf_override_return is unavailable (no CONFIG_BPF_KPROBE_OVERRIDE or trampolines)",
+            ));
+            continue;
+        }
         match load_one(&mut ebpf, &name, kind, target.as_deref(), btf.as_ref()) {
             Ok(info) => {
                 reports.push(ProgramReport {

@@ -161,6 +161,33 @@ pub fn parse_tracepoint_id(text: &str) -> Option<u32> {
 // Capabilities
 // ---------------------------------------------------------------------------
 
+/// Outcome of a real try-load+try-attach probe of a trampoline-based rung.
+///
+/// Version tables only predict; an attach is the only authority (DESIGN §14.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachAttempt {
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl AttachAttempt {
+    #[must_use]
+    pub fn ok(detail: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn failed(detail: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            detail: detail.into(),
+        }
+    }
+}
+
 /// Result of the startup capability probes (DESIGN §14.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -189,6 +216,14 @@ pub struct Capabilities {
     pub raw_tracepoint: bool,
     pub uprobes: bool,
     pub tracefs: bool,
+    /// Result of the try-load+try-attach probe for each trampoline rung.
+    /// `None` when the probe was not run (non-Linux builds, no BTF, no root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsm_attach: Option<AttachAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fentry_attach: Option<AttachAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmod_attach: Option<AttachAttempt>,
 }
 
 /// One line of the `doctor` table.
@@ -213,7 +248,15 @@ impl Capabilities {
                 "bpf_lsm",
                 self.bpf_lsm_active,
                 if self.bpf_lsm_active {
-                    "active".into()
+                    "active (load+attach probe ok)".into()
+                } else if let Some(attempt) = &self.lsm_attach {
+                    if !attempt.ok {
+                        format!("attach probe failed: {}", attempt.detail)
+                    } else if self.bpf_lsm_compiled {
+                        "compiled but inactive; add 'bpf' to lsm=".into()
+                    } else {
+                        "not available".into()
+                    }
                 } else if self.bpf_lsm_compiled && !self.trampolines {
                     "compiled; this kernel cannot attach BPF trampolines (arm64 < 6.0 or 6.3 call-ops)".into()
                 } else if self.bpf_lsm_compiled {
@@ -222,11 +265,25 @@ impl Capabilities {
                     "not available".into()
                 },
             ),
-            ("fentry", self.fentry, "BTF trampolines".into()),
+            (
+                "fentry",
+                self.fentry,
+                match &self.fentry_attach {
+                    Some(attempt) if !attempt.ok => {
+                        format!("load+attach probe failed: {}", attempt.detail)
+                    }
+                    _ => "BTF trampolines".into(),
+                },
+            ),
             (
                 "fmod_ret",
                 self.fmod_ret,
-                "BPF_MODIFY_RETURN on security_* (needs trampolines)".into(),
+                match &self.fmod_attach {
+                    Some(attempt) if !attempt.ok => {
+                        format!("load+attach probe failed: {}", attempt.detail)
+                    }
+                    _ => "BPF_MODIFY_RETURN on security_* (needs trampolines)".into(),
+                },
             ),
             ("kprobe", self.kprobe, "kprobe_events".into()),
             (
@@ -261,6 +318,16 @@ impl Capabilities {
             ),
             ("uprobes", self.uprobes, "libpam uprobes".into()),
         ];
+        let mut lines: Vec<_> = lines.into_iter().collect();
+        for (name, attempt) in [
+            ("lsm_attach", &self.lsm_attach),
+            ("fentry_attach", &self.fentry_attach),
+            ("fmod_attach", &self.fmod_attach),
+        ] {
+            if let Some(attempt) = attempt {
+                lines.push((name, attempt.ok, attempt.detail.clone()));
+            }
+        }
         lines
             .into_iter()
             .map(|(name, supported, detail)| CapabilityLine {
@@ -409,7 +476,10 @@ impl FeaturePlan {
         }
     }
 
-    fn degraded(method: Method, reason: impl Into<String>) -> Self {
+    /// A plan entry with an explicit degradation reason (used by overrides
+    /// and by the runtime attach fallback).
+    #[must_use]
+    pub fn degraded(method: Method, reason: impl Into<String>) -> Self {
         Self {
             method,
             degraded: method.is_available(),
@@ -439,6 +509,14 @@ pub struct AttachPlan {
     pub enforce_methods: Vec<RuleEnforceMethod>,
     /// Rules whose `block`/`kill` action must be downgraded to `observe`.
     pub downgraded_rules: Vec<String>,
+    /// Programs actually attached per feature after the runtime attach pass.
+    /// Empty until the loader has attached (the plan is also the `/readyz` body).
+    #[serde(default)]
+    pub attached: BTreeMap<String, u64>,
+    /// Features the policy needs but for which no rung attached (no "healthy
+    /// but blind" state: `/readyz` reports these and readiness fails).
+    #[serde(default)]
+    pub unavailable: Vec<String>,
 }
 
 /// Operator-forced lower rungs (`--attach-override files=kprobe,exec=tp`).
@@ -485,7 +563,9 @@ pub fn parse_attach_override(text: &str) -> Result<AttachOverride, String> {
     Ok(overrides)
 }
 
-fn supports(caps: &Capabilities, method: Method) -> bool {
+/// Whether the kernel supports an attach method (after the real attach probe).
+#[must_use]
+pub fn supports(caps: &Capabilities, method: Method) -> bool {
     match method {
         Method::Lsm => caps.bpf_lsm_active,
         Method::FmodRet => caps.fmod_ret,
@@ -498,7 +578,9 @@ fn supports(caps: &Capabilities, method: Method) -> bool {
     }
 }
 
-fn first_available(caps: &Capabilities, ladder: &[Method]) -> Method {
+/// First supported method from a ladder, or [`Method::None`].
+#[must_use]
+pub fn first_available(caps: &Capabilities, ladder: &[Method]) -> Method {
     ladder
         .iter()
         .copied()
@@ -690,6 +772,8 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         exec_enforcement,
         syscalls_enforcement,
         downgraded_rules,
+        attached: BTreeMap::new(),
+        unavailable: Vec::new(),
     }
 }
 
@@ -1047,6 +1131,62 @@ mod tests {
     }
 
     #[test]
+    fn capability_lines_cover_every_attach_probe_branch() {
+        let mut caps = caps_ubuntu_2404();
+        // Predicted-but-unavailable with no probe result: the 6.3 call-ops text.
+        caps.trampolines = false;
+        let lines = caps.lines();
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "bpf_lsm" && !line.supported));
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "fentry" && line.supported));
+
+        // Failed load+attach probes explain themselves.
+        caps.trampolines = true;
+        caps.lsm_attach = Some(AttachAttempt::failed("ENOTSUPP"));
+        caps.fentry_attach = Some(AttachAttempt::failed("ENOTSUPP"));
+        caps.fmod_attach = Some(AttachAttempt::failed("ENOTSUPP"));
+        let lines = caps.lines();
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "lsm_attach" && line.detail.contains("ENOTSUPP")));
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "fentry_attach" && !line.supported));
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "fmod_attach" && !line.supported));
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "bpf_lsm" && line.detail.contains("ENOTSUPP")));
+
+        // A successful probe on an active LSM.
+        caps.bpf_lsm_active = true;
+        caps.lsm_attach = Some(AttachAttempt::ok("load+attach ok"));
+        caps.fentry_attach = Some(AttachAttempt::ok("load+attach ok"));
+        caps.fmod_attach = Some(AttachAttempt::ok("load+attach ok"));
+        let lines = caps.lines();
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "bpf_lsm" && line.supported));
+        assert!(lines
+            .iter()
+            .any(|line| line.name == "fmod_ret" && line.supported));
+
+        // No probe result and no compiled LSM: "not available".
+        let bare = Capabilities {
+            bpf_lsm_compiled: false,
+            ..Capabilities::default()
+        };
+        assert!(bare
+            .lines()
+            .iter()
+            .any(|line| line.name == "bpf_lsm" && line.detail == "not available"));
+    }
+
+    #[test]
     fn parses_release_strings() {
         assert_eq!(
             release("6.8.0-49-generic"),
@@ -1125,6 +1265,7 @@ ffffffff81000200 T security_file_open
             raw_tracepoint: true,
             uprobes: true,
             tracefs: true,
+            ..Default::default()
         }
     }
 

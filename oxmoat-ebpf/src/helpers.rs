@@ -970,17 +970,22 @@ pub(crate) fn commit_with_context<T: 'static>(entry: RingBufEntry<T>, ctx: *mut 
         return;
     }
     let size = core::mem::size_of::<T>();
-    unsafe {
+    let result = unsafe {
         aya_ebpf::helpers::bpf_perf_event_output(
             ctx,
             core::ptr::addr_of!(crate::PERF_EVENTS).cast_mut().cast(),
             aya_ebpf::bindings::BPF_F_CURRENT_CPU as u64,
             entry.as_ptr().cast_mut().cast(),
             size as u64,
-        );
-    }
+        )
+    };
     entry.discard(0);
-    bump(stats::EVENTS);
+    // A failed perf output must show up as a drop, never as a delivered event.
+    if result == 0 {
+        bump(stats::EVENTS);
+    } else {
+        dropped();
+    }
 }
 
 /// Count a record that could not be reserved.

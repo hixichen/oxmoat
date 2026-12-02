@@ -32,16 +32,18 @@ Run `oxmoat doctor` to check a node.
 
 ## Tested kernels and resource use
 
-Kernel matrix (`testbed/matrix/`, aarch64, Ubuntu mainline kernels, BPF LSM + BTF on every one):
+Kernel matrix (`testbed/matrix/run-targets.sh`, aarch64, real distro/cloud kernels):
 
-| Kernel | Status |
+| Target | Status |
 |---|---|
-| 6.8 | full end-to-end suite passes (20/20) with both binaries, with and without BPF LSM; all 36 programs verify (max 260,481 processed insns) |
-| 7.0 | full suite passes (20/20); all 36 programs verify (max 201,173) |
-| 6.5 / 6.7 | full suite passes (20/20); all 36 programs verify (max 199,251) |
-| 6.3 | kprobe file hooks and tracepoints work (9 scenarios PASS, 11 SKIP predictably). All 36 programs verify, but LSM/fentry cannot *attach* because Ubuntu mainline 6.3's `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` returns ENOTSUPP; `doctor`/the plan select the kprobe rung and the affected scenarios SKIP with that reason |
-| 5.15 | kprobe file hooks and tracepoints work (9 PASS, 11 SKIP). arm64 5.15 has no BPF trampolines, so LSM/fentry and the kprobe override rung are reported unavailable |
-| x86_64 | not run yet (planned: CI + QEMU VM) |
+| Ubuntu 24.04 (6.8, `lsm=bpf`) | full end-to-end suite 46/46 with both binaries; 47/47 programs verify (max 261,082) |
+| Ubuntu 24.04 (6.8, no `lsm=bpf`) | 34 PASS / 12 predicted SKIP (`enforce-fmod-ret` PASS); 36/11/0 programs |
+| Debian 12 (6.1) | LSM/fentry/fmod_ret load but cannot attach (ENOTSUPP); the try-attach probe selects kprobe file hooks, `attach-coverage` proves file/exec/syscall events, blocking rules are downgraded. 25 PASS / 21 SKIP / 0 FAIL |
+| Ubuntu 22.04 (5.15) | no BPF trampolines: kprobe/tracepoint paths, 25 PASS / 21 SKIP / 0 FAIL |
+| Rocky 10 (6.12) | 45 PASS / 6 SKIP / 0 FAIL (no `override_return`, no sshpass); 46/1/0 programs verify |
+| Amazon Linux 2023 (6.18) | 44 PASS / 2 SKIP / 0 FAIL (image has no podman/sshpass); 47/0/0 programs verify |
+| Ubuntu 26.04 (7.0) | 34 PASS / 12 SKIP / 0 FAIL (no `lsm=bpf`); 36/11/0 programs verify |
+| x86_64 | CI `e2e-x86_64` job (real x86_64 runner): static build, `doctor`, `doctor --load-all` and capability-aware vm-test; the ia32 compat test reports its DESIGN §23.2 gap explicitly |
 
 The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
 reports the degraded feature, so these are coverage limits, not stability risks (see
@@ -59,8 +61,8 @@ Designed in [DESIGN.md](DESIGN.md), not implemented yet:
 - **M9 (done)** Tetragon `TracingPolicy`-compatible policies and translation report (§15), Tetragon
   event format, `AgentConfig`, policy directories, and the per-rule enforcement ladder with
   `fmod_ret` so file blocking works without `lsm=bpf` (§16).
-- **M10** comprehensive tests: property, fuzz, golden, fault injection, false-positive, performance,
-  soak, kernel matrix, coverage (§12.1).
+- **M10 (done)** comprehensive tests: property, fuzz, golden, fault injection, false-positive,
+  performance, soak, kernel matrix, coverage, ia32 compat helper (§12.1).
 - **M11** process snapshot & drift alerts (§20), container-escape detection (§21), listening-port
   monitoring with "widely open" flagging (§22), and runtime audit ↔ enforce switching with a
   promotion report (§16.1).
@@ -93,6 +95,29 @@ On macOS (or any non-Linux machine), only the platform-independent crates build:
 cargo test -p oxmoat-core -p oxmoat-common
 cargo run -p oxmoat -- policy check policies/default.yaml
 ```
+
+## Testing
+
+`testbed/` has one script per layer; `testbed/verify.sh` runs the authoritative gate in the VM
+(fmt, clippy, workspace tests, release + static builds, Helm golden, verifier report, test-matrix
+completeness, coverage, then the full vm-test suite with both binaries).
+
+```bash
+cargo test --workspace                                   # L1
+cargo test -p oxmoat-core --test proptest_properties     # L2 (PROPTEST_CASES=10000 nightly)
+testbed/fuzz.sh 120                                      # L3, 120 s per target
+UPDATE_GOLDEN=1 cargo test -p oxmoat-core --test golden  # L4 regenerate
+sudo testbed/vm-test.sh                                  # L6/L8 (matrix + fault-*)
+sudo testbed/benign.sh                                   # L7
+sudo testbed/perf.sh                                     # L9 JSON
+sudo testbed/soak.sh 15                                  # L10
+testbed/matrix/run.sh                                    # L11 (7 kernels)
+MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current  # distro kernels
+testbed/check-matrix.sh                                  # feature ID coverage
+cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85
+```
+
+Feature → test mapping: [testbed/TEST-MATRIX.md](testbed/TEST-MATRIX.md).
 
 ## Install
 

@@ -68,6 +68,8 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | Claim | Check |
 |---|---|
 | file blocking works without `lsm=bpf` | vm-test `enforce-fmod-ret`: a `fmod_ret/security_file_open` shell returns EPERM with BPF LSM inactive; `doctor --load-all` verifies the 11 fmod_ret programs |
+| a capability is only reported when it can attach | `oxmoat/src/attach_probe.rs` try-loads **and try-attaches** a trivial program for LSM, fentry and fmod_ret (then detaches); vm-test `attach-coverage` asserts every feature the plan reports has ≥ 1 attached program and produces its event; on Debian 12 (6.1) the LSM/fentry rungs fail attach and files run through the kprobe fallback |
+| a blind feature never reports healthy | `AttachPlan.attached`/`.unavailable` in `/readyz`, `oxmoat_feature_programs{feature}` in `/metrics`; readiness fails when no rung attaches; vm-test `fault-missing-lsm`, `fault-missing-ringbuf`, `fault-missing-btf` |
 | every program passes the verifier on supported kernels | `oxmoat doctor --load-all` on each kernel via `testbed/matrix/run.sh` (5.15, 6.3, 6.5, 6.7, 7.0) and on the 6.8 dev VM: 0 failed everywhere; only probe-predicted skips on 5.15 (no arm64 trampolines) |
 | programs vanish when the agent stops or is killed | vm-test leak checks after every scenario (`kill`, `systemd`, `container-image`) |
 | audit mode never blocks | vm-test `enforce-audit` (same rules, operations succeed, `would_block: true`) |
@@ -83,21 +85,20 @@ unloaded without attaching):
 | Metric | Value | Limit |
 |---|---|---|
 | program variants loaded | 47 (0 skipped, 0 failed) | — |
-| max verifier-processed instructions | 260,446 (`inode_setattr_lsm_idmap`, 26 %) | 1,000,000 (target ≤ 500,000) |
+| max verifier-processed instructions | 261,082 (`inode_setattr_lsm_idmap`, 26 %) | 1,000,000 (target ≤ 500,000) |
 | max stack use (object instruction scan) | 200 B | 512 B |
 | max jited size | 15,480 B | — |
 | max translated (xlated) size | 20,152 B | — |
 
-Matrix (`testbed/matrix/run.sh`, static binary): 5.15 17 loaded / 20 skipped / 0 failed (9 PASS,
-12 SKIP, 0 FAIL); 6.3 17/20/0 with max 150,934 (9/12/0); 6.5 and 6.7 47/0/0 with max 263,845
-(21/0/0); 7.0 47/0/0 with max 386,790 (21/0/0); 6.8 47/0/0 with max 260,446 (21/0/0 with both
-binaries). Kernels before 5.16 do not expose `verified_insns`, so 5.15 reports no count. The
-extra skip on 5.15/6.3 is the fmod_ret object, predicted unavailable without BPF trampolines.
-The `stock` row (Ubuntu 6.8 with `bpf` in `lsm=`) is 47/0/0 with max 260,446 and 21/0/0;
-`stock-nolsm` (same kernel, `bpf` removed from `lsm=`) is 36 loaded / 11 skipped / 0 failed (the
-11 are the LSM variants) with max 260,444 and 14 PASS / 7 SKIP / 0 FAIL. Its `enforce-fmod-ret`
-scenario PASSes: a `fmod_ret/security_file_open` shell denies the read with EPERM with BPF LSM
-inactive.
+Matrix (`testbed/matrix/run-targets.sh`, static binary, M10): Ubuntu 22.04 5.15 16 loaded /
+21 skipped / 0 failed (25 PASS, 21 SKIP, 0 FAIL); Debian 12 6.1 16/21/0, max 313,526 (25/21/0);
+Ubuntu 24.04 6.8 47/0/0, max 261,082 (46/0/0); the same kernel without `lsm=bpf` 36/11/0, max
+261,080 (34/12/0, `enforce-fmod-ret` PASS); Rocky 10 6.12 46/1/0, max 363,641 (45/6/0); Amazon
+Linux 2023 6.18 47/0/0, max 385,181 (44/2/0, podman/sshpass absent in the image); Ubuntu 26.04
+7.0 36/11/0, max 386,672 (34/12/0). Kernels before 5.16 do not expose `verified_insns`, so 5.15
+reports no count. Rocky 9 5.14 (below the supported floor, run as an extra) is 16/21/0 with max
+176,129 and 24 PASS / 22 SKIP / 0 FAIL. Every SKIP names the missing capability; there are no
+unexpected load failures. The dev VM's 6.8 runs all 46 scenarios with both binaries (46/0/0).
 
 The instruction count comes from `bpf_prog_info.verified_insns` (kernel ≥5.16);
 `oxmoat-core::verifier` also parses the verifier log's `processed N insns
@@ -134,17 +135,26 @@ expose it; the kernel's 512 B limit remains the hard bound.
   matrix before `enforce` with kprobe override is used on them. This rung is only reached in
   `enforce` mode when BPF LSM is unavailable; the default `audit` mode never calls
   `bpf_override_return`.
-- Ubuntu mainline 6.3 cannot attach LSM/fentry programs: `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS`
-  returns ENOTSUPP from `bpf_tracing_prog_attach`, so the probe treats its trampolines as
-  unavailable and those scenarios SKIP with that reason.
+- **Arm64 6.1 (Debian 12) and 6.3 cannot attach LSM/fentry/fmod_ret programs** although they
+  load them. Debian's 6.1 kernel returns ENOTSUPP (524) from `bpf_raw_tracepoint_open`; Ubuntu
+  mainline 6.3's `CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS` build does the same. The probe's
+  try-load+try-attach step now detects this at startup, the plan falls back to kprobe file hooks,
+  `doctor` says so, and `attach-coverage` proves file events still arrive. File *blocking* is
+  unavailable on those kernels (kprobe cannot veto `security_*`) and those rules are downgraded
+  with a WARN or refused with `requireEnforcement`.
 - On 5.15 the kernel prints a one-time `WARNING: ... trace type BPF program uses run-time
   allocation` stack trace at load, because tracing programs reference `BPF_F_NO_PREALLOC` hash maps.
   Oxmoat's programs only *look up* those maps (no in-kernel allocation), so this is noise, not a
   hazard — but it alarms operators; TODO: preallocate those maps on kernels < 6.1.
 - `path_chmod` events carry `(dev, ino)`; user space resolves the path from the watched-inode map
   instead of the kernel calling `bpf_d_path` (not legal outside sleepable hooks on 6.3–6.7).
-- Verified end-to-end (full vm-test suite): 6.8 aarch64 (Ubuntu 24.04), with and without BPF LSM.
-  x86_64 has not run yet (DESIGN §23).
-- Kernels older than 5.8 (no ring buffer) cannot load the object yet (DESIGN §14.3).
+- Verified end-to-end (full vm-test suite): 6.8 aarch64 (Ubuntu 24.04), with and without BPF LSM;
+  mainline 5.15/6.3/6.5/6.7/7.0; Debian 12 (6.1) and Rocky 9 (5.14). x86_64 runtime coverage is
+  the CI `e2e-x86_64` job (real x86_64 kernel); the ia32 compat helper currently reports
+  `EXPECTED-FAIL` with DESIGN §23.2 (compat detection is not implemented).
+- Kernels older than 5.8 (no ring buffer) cannot load the object yet (DESIGN §14.3). The
+  PerfEventArray reader exists but does not deliver records on the tested kernels; with no ring
+  buffer the agent refuses to start with a clear error rather than run blind. vm-test
+  `fault-missing-ringbuf` asserts the refusal and the absence of leaked programs.
 - eBPF guarantees kernel memory safety, not policy correctness: a policy that blocks a critical
   path in `enforce` mode will do exactly that. Always roll out in `audit` first.

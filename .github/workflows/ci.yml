@@ -58,6 +58,9 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+      - name: Test matrix completeness
+        run: ./testbed/check-matrix.sh
+
   static-musl:
     name: static musl (${{ matrix.target }})
     strategy:
@@ -112,6 +115,72 @@ jobs:
           name: oxmoat-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/oxmoat
           if-no-files-found: error
+
+  # x86_64 runtime coverage (DESIGN §23): no arm64 compat execution exists on
+  # Apple Silicon, so the real x86_64 kernel path runs here. Capability-aware
+  # vm-test scenarios SKIP what the runner's kernel cannot do (no BPF LSM).
+  e2e-x86_64:
+    name: e2e + ia32 compat (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains, musl, bpf-linker and test tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            musl-tools zstd gcc-multilib jq podman util-linux psmisc python3 \
+            systemd curl ca-certificates
+          asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          curl -fsSL -o "/tmp/$asset" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER_VERSION/$asset"
+          echo "$BPF_LINKER_SHA_X86_64  /tmp/$asset" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar --zstd -xOf "/tmp/$asset" bpf-linker >"$HOME/.cargo/bin/bpf-linker"
+          chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+          bpf-linker --version
+
+      - name: Build static binary
+        run: ./scripts/build-static.sh --target x86_64-unknown-linux-musl
+
+      - name: doctor and verifier report
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
+          sudo -E env PATH="$PATH" "$bin" doctor
+          sudo -E env PATH="$PATH" "$bin" doctor --load-all
+
+      - name: vm-test (capability-aware SKIPs)
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
+          sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" ./testbed/vm-test.sh
+
+      - name: ia32 compat bypass (expected-fail documents DESIGN §23.2 if open)
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
+          sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" ./testbed/x86_64-compat.sh | tee /tmp/compat.txt
+          grep -qE 'PASS|EXPECTED-FAIL|SKIP' /tmp/compat.txt
+
+  coverage:
+    name: coverage (oxmoat-core >= 85 % lines)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install llvm-tools and cargo-llvm-cov
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov --locked
+      - name: Coverage gate
+        run: cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85
 
   # Optional image build on the native x86_64 runner (no eBPF execution here).
   container:

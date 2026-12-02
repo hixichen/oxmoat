@@ -10,6 +10,13 @@ behind the eBPF claims.
 | Layer | Runs on | Command | What it proves |
 |---|---|---|---|
 | Unit (policy, decode, BTF, tracepoint formats, fswatch, detectors, new HTTP/metrics/health/verifier helpers) | any OS | `cargo test --workspace` (or `blaze test` for the fast loop) | Pure logic, parsing and limits, no kernel needed |
+| Property (L2) | any OS | `cargo test -p oxmoat-core --test proptest_properties` (`PROPTEST_CASES=10000` nightly) | Policy YAML (native + Tetragon), verifier stats, `/proc`/tracefs parsers, HTTP, metrics, globs, decode never panic and are deterministic |
+| Fuzz (L3) | VM, nightly | `testbed/fuzz.sh 120` | `fuzz/` cargo-fuzz crate: policy, HTTP, ring-buffer decode, BTF; checked-in corpora; no crash |
+| Golden (L4) | any OS | `cargo test -p oxmoat-core --test golden` (`UPDATE_GOLDEN=1` regenerates) | Tetragon reports, both event formats, `policy compile`; Helm render is checked by `verify.sh` |
+| False positives (L7) | VM, root | `testbed/benign.sh` | package dry-run, compile, ssh, podman, log rotation, allow-listed PKI rotation → 0 blocks / 0 allow-listed events |
+| Performance (L9) | VM, root | `testbed/perf.sh` | syscall/open/exec overhead vs. no agent, events/s, drops, RSS + map memlock (JSON) |
+| Soak (L10) | VM, root | `testbed/soak.sh 15` | memory/fd/map growth plateaus, no drops at the nominal rate |
+| Test matrix | any OS | `testbed/check-matrix.sh` | every DESIGN feature ID has a `TEST-MATRIX.md` row |
 | CLI contract | any OS | `cargo test -p oxmoat --test cli` | Exit codes, `policy check/translate/compile`, `version`, Linux-only errors |
 | Manifest/chart invariants | any OS | `cargo test -p oxmoat --test deploy_manifests` | hostPID, privileged/capabilities, read-only host mounts, probes, resources, policy compiles for both arches, golden chart render |
 | Helm lint/render | VM (helm 3.16.3) | `helm lint deploy/helm/oxmoat` and the render-vs-golden diff in `verify.sh` | The chart renders what `deploy/k8s` contains |
@@ -17,7 +24,10 @@ behind the eBPF claims.
 | VM end-to-end | VM, root | `testbed/vm-test.sh` | Real eBPF attach, events, enforcement, packaging, health endpoint |
 | Static binary | VM | `testbed/vm-test.sh` with `OXMOAT_BIN=target/<target>/release/oxmoat` | The musl/static artifact has the same behavior |
 | Kernel matrix | `oxmoat-matrix` Lima VM (repo read-only) | `testbed/matrix/run.sh` (see below) | every program loads (or is skipped by the probe) and every scenario PASSes or SKIPs with a reason on 5.15, 6.3, 6.5, 6.7, 7.0 (+ 6.8 dev VM) |
-| Distro definitions | CI/VM definitions | `limactl validate testbed/lima/kernels/*.yaml` | Ubuntu 22.04, Debian 12, Rocky 9, LSM-disabled variants (not run yet) |
+| Distro definitions | CI/VM definitions | `limactl validate testbed/lima/kernels/*.yaml` | Ubuntu 22.04, Debian 12, Rocky 9, LSM-disabled variants |
+| Distro kernels | `oxmoat-debian12`, `oxmoat-rocky9` | `MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current` | the same suite on Debian 12 (6.1) and Rocky 9 (5.14) |
+| x86_64 | GitHub Actions ubuntu-24.04 | CI `e2e-x86_64` | static build, `doctor`, `doctor --load-all`, vm-test with capability-aware SKIPs, ia32 compat helper (expected-fail documents DESIGN §23.2) |
+| Coverage | VM | `cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85` | `oxmoat-core` line coverage gate in `verify.sh`/CI |
 
 Exactly one command runs everything in order and prints a PASS/FAIL table:
 
@@ -59,9 +69,11 @@ build eBPF, cross targets or release artifacts; use `cargo` for those.
 
 ## Kernel matrix
 
-One extra Lima VM, `oxmoat-matrix`, holds several Ubuntu mainline arm64 kernels
-(`testbed/matrix/kernels.txt`: 5.15, 6.3, 6.5, 6.7, 7.0) on an Ubuntu 24.04 userland, all booted with
-`lsm=…,bpf`. The repository is mounted **read-only** there.
+`testbed/matrix/targets.txt` is the six-target bed on real distro/cloud kernels: Ubuntu 22.04
+(5.15), Debian 12 (6.1), Ubuntu 24.04 (6.8 with `lsm=…,bpf` and without), Rocky 10 (6.12),
+Amazon Linux 2023 (6.18) and Ubuntu 26.04 (7.0). `run-targets.sh` starts one VM at a time and
+stops it afterwards; `run.sh`/`boot-kernel.sh` still switch kernels inside `oxmoat-matrix`.
+Every repository is mounted **read-only**.
 
 ```sh
 # one-time setup (macOS)
@@ -70,28 +82,35 @@ limactl create --name=oxmoat-matrix /tmp/oxmoat-matrix.yaml && limactl start oxm
 limactl shell oxmoat-matrix -- sudo /oxmoat/testbed/matrix/install-kernels.sh   # sha256-verified
 
 # build the static binary in the dev VM first (testbed/verify.sh or scripts/build-static.sh), then:
-testbed/matrix/run.sh                 # every kernel: boot, doctor, doctor --load-all, vm-test
-testbed/matrix/run.sh 6.5 7.0         # a subset
-SUITE=0 testbed/matrix/run.sh         # boot + doctor + verifier report only (~4 min)
+testbed/matrix/run-targets.sh          # all six targets: start VM, doctor, load-all, vm-test, stop
+testbed/matrix/run-targets.sh debian12-6.1   # a subset
+MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current
+SUITE=0 testbed/matrix/run-targets.sh  # boot + doctor + verifier report only
 ```
 
 `run.sh` restarts only `oxmoat-matrix` (it refuses to touch the dev VM), copies the binary to `/tmp`
 in the VM, and writes per-kernel `host.txt`, `doctor.txt`, `load-all.txt`, `suite.log` plus
 `summary.tsv` to `$OUT`. `summary.tsv` counts PASS, SKIP and FAIL separately.
 
-M9 results (static binary; scanned by `doctor --load-all`, whose per-program verifier log tail is
-printed under the table and included in `--json`; the count includes the 11 fmod_ret programs):
+M10 results (static binary, `testbed/matrix/run-targets.sh`; `doctor --load-all` count includes the
+11 fmod_ret programs):
 
-| Kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
-|---|---|---|---|
-| 5.15 | 17 / 20 / 0 | not exposed before 5.16 | 9 / 12 / 0 |
-| 6.3 | 17 / 20 / 0 | 150,934 (15 %) | 9 / 12 / 0 |
-| 6.5 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
-| 6.7 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
-| 7.0 | 47 / 0 / 0 | 386,790 (39 %) | 21 / 0 / 0 |
-| stock (6.8 + lsm=bpf) | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 |
-| stock-nolsm (6.8, no bpf in lsm=) | 36 / 11 / 0 | 260,444 (26 %) | 14 / 7 / 0 (`enforce-fmod-ret` PASS) |
-| 6.8 (dev VM) | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 (release + static) |
+| Target | kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
+|---|---|---|---|---|
+| ubuntu22-5.15 | 5.15.0 | 16 / 21 / 0 | not exposed before 5.16 | 25 / 21 / 0 |
+| debian12-6.1 | 6.1.0 | 16 / 21 / 0 | 313,526 (31 %) | 25 / 21 / 0 |
+| ubuntu24-6.8 | 6.8.0 | 47 / 0 / 0 | 261,082 (26 %) | 46 / 0 / 0 |
+| ubuntu24-6.8-nolsm | 6.8.0 | 36 / 11 / 0 | 261,080 (26 %) | 34 / 12 / 0 |
+| rocky10-6.12 | 6.12.0 | 46 / 1 / 0 | 363,641 (36 %) | 45 / 6 / 0 |
+| al2023-6.18 | 6.18.62 | 47 / 0 / 0 | 385,181 (39 %) | 44 / 2 / 0 |
+| ubuntu26-7.0 | 7.0.0 | 36 / 11 / 0 | 386,672 (39 %) | 34 / 12 / 0 |
+| 6.8 dev VM (release + static) | 6.8.0 | 47 / 0 / 0 | 261,082 (26 %) | 46 / 0 / 0 |
+| rocky9-5.14 (extra) | 5.14.0 | 16 / 21 / 0 | 176,129 (18 %) | 24 / 22 / 0 |
+
+SKIPs are predicted by the probe (no BPF trampolines on 5.15/5.14 and Debian 6.1; no
+`override_return` on Debian/Rocky; no `lsm=bpf` on stock-nolsm/Ubuntu 26). The AL2023 VM in this
+round had no repository mount and no podman, so the suite ran from a copy of the tree and skipped
+`ssh-auth` (no sshpass) and `container-image` (no podman).
 
 On 5.15 and 6.3 arm64 the 20 skips are predicted by the probe: LSM, fentry and fmod_ret need
 working BPF trampolines (arm64 ≥ 6.0, and Ubuntu mainline 6.3's
@@ -123,6 +142,9 @@ the static binary run every scenario.
 | `health` | `/healthz` 200, `/readyz` 200 with the plan JSON, `/metrics` exposes build info and counters that rise after an exec, 404/405, and the port closes on stop; periodic `stats` INFO line |
 | `systemd` | the shipped unit verifies, starts with `--listen`, serves `/healthz`, emits exec/file events, and leaves no BPF programs behind after SIGINT; `install.sh --destdir/--uninstall` |
 | `container-image` | the `scratch` image reaches the LSM attach plan, publishes `127.0.0.1:<port>:9464` and serves `/readyz`, sees host exec and PKI reads, leaves no container/image |
+| `attach-coverage` | every feature the plan reports (`exec`, `files`, `syscalls`) has ≥ 1 attached program in `/readyz`, the matching `oxmoat_feature_programs` metric, and produces its event; passes on Debian 12 via the kprobe fallback |
+| `matrix-<feature>-<rung>-<mode>` | table-driven L6: files/exec rungs `lsm|fentry|kprobe`, syscall transports `rawtp|tp`, modes `audit|enforce`, break-glass where the rung blocks; asserts the positive event, the expected allow/deny, and no collateral blocks |
+| `fault-*` | L8: SIGKILL mid-enforce, one-page ring-buffer overflow (drops counted), simulated missing LSM/BTF/ring buffer, unreadable policy, occupied port, sink write error → fail open (or refuse cleanly), WARN/metric, no leaked program |
 
 ## Reading a failure
 

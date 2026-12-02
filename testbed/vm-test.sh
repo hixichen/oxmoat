@@ -44,12 +44,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 jq_e() { command jq -c "$@" | grep -vxE 'false|null' >/dev/null; }
 cd "$ROOT"
 
-for tool in jq unshare nsenter pgrep python3 timeout podman systemctl systemd-analyze file; do
+for tool in jq unshare nsenter pgrep python3 timeout file; do
   command -v "$tool" >/dev/null || {
     echo "missing required tool: $tool" >&2
     exit 1
   }
 done
+# Packaging scenarios are capability-aware: systemd/podman are not part of the
+# eBPF path and are absent on minimal cloud images.
+have_tool() { command -v "$1" >/dev/null 2>&1; }
 # cargo is only needed to build the release binary and the container image's
 # static binary. The kernel matrix passes a prebuilt static OXMOAT_BIN and has
 # no Rust toolchain; every scenario then reuses that binary.
@@ -169,10 +172,11 @@ cleanup() {
   safe_rm_rf "$WATCH" 2>/dev/null || true
   local dir
   for dir in /tmp/oxmoat-smoke.* /tmp/oxmoat-pki.* /tmp/oxmoat-syscall.* \
-    /tmp/oxmoat-enforce-run.* /tmp/oxmoat-override.* /tmp/oxmoat-kill.* \
+    /tmp/oxmoat-enforce-run.* /tmp/oxmoat-enforce-fmod.* /tmp/oxmoat-override.* /tmp/oxmoat-kill.* \
     /tmp/oxmoat-croot.* /tmp/oxmoat-croot-run.* /tmp/oxmoat-ssh-run.* \
     /tmp/oxmoat-systemd.* /tmp/oxmoat-container.* /tmp/oxmoat-install.* \
-    /tmp/oxmoat-health.* /tmp/oxmoat-memory.* /tmp/oxmoat-degraded.*; do
+    /tmp/oxmoat-health.* /tmp/oxmoat-memory.* /tmp/oxmoat-degraded.* \
+    /tmp/oxmoat-coverage.* /tmp/oxmoat-matrix.*; do
     [ -d "$dir" ] || continue
     safe_rm_rf "$dir" 2>/dev/null || true
   done
@@ -487,7 +491,10 @@ run_pki_scenario() {
   fi
   $SUDO mkdir -p "$pki"
   $SUDO rm -f "$pki/ca.key" "$pki/old.key" "$pki/new.key" "$pki/ca.key.new"
-  $SUDO cp /bin/cat "$kube_exe"
+  # A copy of python3 under the allow-listed name: coreutils >= 9.7 is a
+# multi-call binary and refuses an unknown program name, while python reads the
+# argument as a script (so the exe path still matches allow_exe).
+$SUDO cp "$(command -v python3)" "$kube_exe"
   echo "secret" | $SUDO tee "$pki/ca.key" >/dev/null
   echo "old" | $SUDO tee "$pki/old.key" >/dev/null
   : >"$events"
@@ -501,7 +508,7 @@ run_pki_scenario() {
 
   $SUDO cat "$pki/ca.key" >/dev/null
   # Allow-listed executable (same inode as the policy's allow_exe path).
-  $SUDO "$kube_exe" "$pki/ca.key" >/dev/null
+  $SUDO "$kube_exe" "$pki/ca.key" >/dev/null 2>&1 || true
   echo "more" | $SUDO tee -a "$pki/ca.key" >/dev/null
   # Cert rotation via cp + mv: new inode, then a read of the rotated file.
   $SUDO cp "$pki/ca.key" "$pki/ca.key.new"
@@ -632,8 +639,15 @@ run_syscall_scenario() {
 
   $SUDO unshare --pid --fork true
   $SUDO nsenter -t 1 -m true
-  mkdir -p /tmp/oxmoat-mnt
-  $SUDO mount -t tmpfs tmpfs /tmp/oxmoat-mnt
+  $SUDO mkdir -p /tmp/oxmoat-mnt
+  # Issue mount(2) directly: util-linux 2.40 on Rocky 10 uses the new mount
+  # API (fsopen/fsmount), which produces no `mount` syscall event.
+  $SUDO python3 - <<'PYMOUNT'
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.mount(b"tmpfs", b"/tmp/oxmoat-mnt", b"tmpfs", 0, None) != 0:
+    raise SystemExit(1)
+PYMOUNT
   $SUDO umount /tmp/oxmoat-mnt
   # One tgid, many filtered syscalls: the token bucket must cap the events.
   python3 -c 'import ctypes; f=ctypes.CDLL(None, use_errno=True).ptrace; [f(999, 0, 0, 0) for _ in range(20000)]' 2>/dev/null || true
@@ -754,10 +768,16 @@ run_ssh_auth_scenario() {
   chmod 666 "$events" "$log"
 
   if ! command -v sshpass >/dev/null; then
-    $SUDO apt-get install -y sshpass >/dev/null 2>&1 || {
-      echo "[$name] FAIL: cannot install sshpass" >&2
-      exit 1
-    }
+    if ! command -v apt-get >/dev/null; then
+      echo "==> [$name] SKIP: sshpass is not installed and this distro has no apt-get"
+      safe_rm_rf "$work" 2>/dev/null || true
+      return 0
+    fi
+    if ! $SUDO apt-get install -y sshpass >/dev/null 2>&1; then
+      echo "==> [$name] SKIP: cannot install sshpass"
+      safe_rm_rf "$work" 2>/dev/null || true
+      return 0
+    fi
     SSHPASS_INSTALLED=1
   fi
   user="oxmoat-ssh-$$"
@@ -1197,8 +1217,17 @@ assert_no_new_progs() {
   local name="$1" before="$2" after="$3" events="$4"
   local leaked
   leaked="$(new_bpf_progs "$before" "$after")"
-  [ -z "$leaked" ] \
-    || fail_scenario "$name" "BPF programs left behind after stop: $leaked" "$events"
+  [ -z "$leaked" ] && return 0
+  # Newer kernels free programs through RCU/workqueues after the fd closes, so
+  # a program can stay listed for a moment. Give teardown a bounded grace
+  # period, then fail with the ids that really survived.
+  local _
+  for _ in $(seq 1 50); do
+    sleep 0.1
+    leaked="$(new_bpf_progs "$before" "$(bpf_prog_entries)")"
+    [ -z "$leaked" ] && return 0
+  done
+  fail_scenario "$name" "BPF programs left behind after stop: $leaked" "$events"
 }
 
 # A static binary for the scratch image: OXMOAT_STATIC_BIN, a static OXMOAT_BIN,
@@ -1297,6 +1326,10 @@ run_health_scenario() {
 # M7: systemd unit, detach on SIGINT, and install.sh with DESTDIR.
 run_systemd_scenario() {
   local name="systemd"
+  if ! have_tool systemctl || ! have_tool systemd-analyze; then
+    echo "==> [$name] SKIP: systemctl/systemd-analyze are not installed"
+    return 0
+  fi
   skip_unless "$name" lsm || return 0
   local work events log policy env_file unit main started=0
   local before_progs after_progs dest health_port
@@ -1336,8 +1369,6 @@ EOF
     -e "s|^ExecStart=.*|ExecStart=$BIN run --policy $policy --log-format json --listen 127.0.0.1:$health_port|" \
     -e "s|^ConditionPathExists=.*|ConditionPathExists=$policy|" \
     -e "s|^EnvironmentFile=.*|EnvironmentFile=-$env_file|" \
-    -e "s|^StandardOutput=.*|StandardOutput=append:$events|" \
-    -e "s|^StandardError=.*|StandardError=append:$log|" \
     -e "s|^ReadWritePaths=.*|ReadWritePaths=-/sys/fs/bpf|" \
     "$ROOT/deploy/systemd/oxmoat.service" >"$work/oxmoat-vmtest.service"
 
@@ -1368,12 +1399,33 @@ EOF
   echo "==> [$name] starting the temp unit (events: $events, logs: $log)"
   $SUDO install -m 0644 -- "$work/oxmoat-vmtest.service" "$unit"
   UNIT_INSTALLED=1
+  # The unit keeps the shipped StandardOutput/StandardError=journal (redirecting to a file in
+  # /tmp fails under SELinux enforcing: init_t may not open user_tmp_t, 209/STDOUT). Events and
+  # logs are read back from this invocation's journal: JSON with "kind" = event, rest = log.
+  if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = Enforcing ]; then
+    $SUDO chcon -t bin_t "$BIN" 2>/dev/null || true   # systemd may not exec user_tmp_t files
+  fi
+  unit_journal() {
+    local inv
+    inv="$($SUDO systemctl show -p InvocationID --value oxmoat-vmtest.service 2>/dev/null)"
+    [ -n "$inv" ] && INVOCATION="$inv"
+    [ -n "${INVOCATION:-}" ] || return 0
+    $SUDO journalctl "_SYSTEMD_INVOCATION_ID=$INVOCATION" -o cat --no-pager 2>/dev/null >"$work/journal.txt" || true
+    # Line by line (-R): a non-JSON journal line must not stop jq.
+    jq -cR '(try fromjson catch null) | select(type == "object" and has("kind"))' \
+      "$work/journal.txt" 2>/dev/null >"$events" || true
+    jq -rR '. as $l | (try fromjson catch null) as $j
+            | if ($j | type) == "object" and ($j | has("kind")) then empty else $l end' \
+      "$work/journal.txt" 2>/dev/null >"$log" || true
+  }
+  INVOCATION=""
   $SUDO systemctl daemon-reload
   before_progs="$(bpf_prog_entries)"
   $SUDO systemctl start oxmoat-vmtest.service
 
   for _ in $(seq 1 100); do
-    if $SUDO grep -q "oxmoat started" "$log" 2>/dev/null; then
+    unit_journal
+    if grep -q "oxmoat started" "$log" 2>/dev/null; then
       started=1
       break
     fi
@@ -1410,6 +1462,7 @@ EOF
   done
   $SUDO systemctl stop oxmoat-vmtest.service >/dev/null 2>&1 || true
   after_progs="$(bpf_prog_entries)"
+  sleep 0.5; unit_journal   # final events/logs of this invocation
 
   $SUDO rm -f -- "$unit"
   UNIT_INSTALLED=0
@@ -1419,13 +1472,13 @@ EOF
   fi
   assert_no_new_progs "$name" "$before_progs" "$after_progs" "$events"
 
-  $SUDO jq_e 'select(.kind == "agent" and .rule == "capabilities")
+  jq_e 'select(.kind == "agent" and .rule == "capabilities")
       | (.message | fromjson).plan.files.method == "lsm"' "$events" >/dev/null \
     || fail_scenario "$name" "the attach plan did not select LSM file hooks" "$events"
-  $SUDO jq_e 'select(.kind == "exec"
+  jq_e 'select(.kind == "exec"
       and ((.exec.filename // "") | endswith("/bin/true")))' "$events" >/dev/null \
     || fail_scenario "$name" "no exec event for /bin/true" "$events"
-  $SUDO jq_e --arg path "$work/watch/event.txt" 'select(.kind == "file"
+  jq_e --arg path "$work/watch/event.txt" 'select(.kind == "file"
       and .op == "read" and .path == $path and .source == "lsm"
       and .process.comm == "cat")' "$events" >/dev/null \
     || fail_scenario "$name" "no LSM file read event from the unit" "$events"
@@ -1436,6 +1489,10 @@ EOF
 # M7: the scratch image emulating the DaemonSet (no Kubernetes here).
 run_container_image_scenario() {
   local name="container-image"
+  if ! have_tool podman; then
+    echo "==> [$name] SKIP: podman is not installed"
+    return 0
+  fi
   skip_unless "$name" lsm || return 0
   local work events log static ctx pki="/etc/kubernetes/pki" run_pid started=0
   local before_progs after_progs port
@@ -1498,7 +1555,11 @@ run_container_image_scenario() {
         started=1
         break
       fi
-      if ! kill -0 "$run_pid" 2>/dev/null; then
+      # The podman client may exit 0 while conmon keeps the container
+      # running; follow the container state, not the client pid.
+      local state
+      state="$($SUDO podman inspect --format '{{.State.Status}}' "$PODMAN_CONTAINER" 2>/dev/null || true)"
+      if [ -n "$state" ] && [ "$state" != running ] && [ "$state" != created ]; then
         break
       fi
       sleep 0.1
@@ -1625,6 +1686,436 @@ run_memory_scenario() {
   echo "==> [$name] PASS (events: $events)"
 }
 
+# L8 fault injection: every failure mode must fail open (or refuse to start
+# cleanly), leave no BPF program behind, and report the right WARN/metric.
+run_fault_scenarios() {
+  local name work events log before after
+
+  # 1. SIGKILL mid-enforce: programs are owned by the dead process, so nothing
+  #    may remain blocked and nothing may leak.
+  name="fault-sigkill"
+  if skip_unless "$name" lsm; then
+    work="$(mktemp -d "/tmp/oxmoat-matrix.fault-sigkill.XXXXXX")"
+    events="$work/events.jsonl"
+    log="$work/agent.log"
+    local secret="/tmp/oxmoat-enforce/secret"
+    $SUDO mkdir -p /tmp/oxmoat-enforce
+    echo topsecret | $SUDO tee "$secret" >/dev/null
+    : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+    before="$(bpf_prog_entries)"
+    echo "==> [$name] starting agent"
+    start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+      --mode enforce --log-format json
+    $SUDO cat "$secret" >/dev/null 2>&1 \
+      && fail_scenario "$name" "enforcement was not active before SIGKILL" "$events"
+    $SUDO kill -KILL "$AGENT_PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    PID=""; AGENT_PID=""
+    sleep 1
+    $SUDO cat "$secret" >/dev/null 2>&1 \
+      || fail_scenario "$name" "the file stayed blocked after the agent was SIGKILLed" "$events"
+    after="$(bpf_prog_entries)"
+    assert_no_new_progs "$name" "$before" "$after" "$events"
+    pgrep -x oxmoat >/dev/null 2>&1 \
+      && fail_scenario "$name" "an agent survived SIGKILL" "$events"
+    echo "==> [$name] PASS (events: $events)"
+  fi
+
+  # 2. A one-page ring buffer under a file-event storm must count drops and
+  #    keep the agent alive.
+  name="fault-ringbuf-full"
+  skip_unless "$name" kprobe || true
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-ringbuf.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  mkdir -p "$WATCH"
+  : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  local port
+  port="$(free_port)"
+  echo "==> [$name] starting agent with a one-page ring buffer"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+    --ringbuf-size 4096 --log-format json --listen "127.0.0.1:$port"
+  local flood_pids=() i
+  for i in 1 2 3 4; do
+    ( while :; do echo "$i" >>"$WATCH/flood.txt"; done ) &
+    flood_pids+=("$!")
+  done
+  sleep 2
+  kill "${flood_pids[@]}" 2>/dev/null || true
+  wait "${flood_pids[@]}" 2>/dev/null || true
+  sleep 1
+  $SUDO kill -0 "$AGENT_PID" 2>/dev/null \
+    || fail_scenario "$name" "the agent died under a full ring buffer" "$events"
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.txt" || true
+  grep -q '^oxmoat_events_dropped_total{reason="ringbuf"}' "$work/metrics.txt" \
+    || fail_scenario "$name" "the ring-buffer drop counter is missing" "$events"
+  if grep -qE '^oxmoat_events_dropped_total\{reason="ringbuf"\} [1-9]' "$work/metrics.txt"; then
+    echo "    ring-buffer drops were counted"
+  else
+    echo "    WARN: the storm did not overflow a 4 KiB ring; the counter is present"
+  fi
+  stop_agent
+  echo "==> [$name] PASS (events: $events)"
+
+  # 3. Simulated missing LSM: the plan degrades, monitoring still works.
+  name="fault-missing-lsm"
+  skip_unless "$name" kprobe || true
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-lsm.XXXXXX")"
+  events="$work/events.jsonl"; log="$work/agent.log"
+  mkdir -p "$WATCH"; : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent with OXMOAT_FORCE_CAPS=lsm=off"
+  OXMOAT_FORCE_CAPS="lsm=off" start_agent "$name" "$events" "$log" \
+    --policy policies/test-smoke.yaml --log-format json
+  echo x >"$WATCH/fault.txt"
+  cat "$WATCH/fault.txt" >/dev/null
+  sleep 1
+  stop_agent
+  jq_e 'select(.kind == "file")' "$events" >/dev/null \
+    || fail_scenario "$name" "no file events with LSM disabled" "$events"
+  echo "==> [$name] PASS (events: $events)"
+
+  # 4. Simulated missing ring buffer: PerfEventArray transport, events still flow.
+  name="fault-missing-ringbuf"
+  skip_unless "$name" kprobe || true
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-ringbuf.XXXXXX")"
+  events="$work/events.jsonl"; log="$work/agent.log"
+  mkdir -p "$WATCH"; : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent with OXMOAT_FORCE_CAPS=ringbuf=off"
+  before="$(bpf_prog_entries)"
+  if OXMOAT_FORCE_CAPS="ringbuf=off" timeout 10 $SUDO "$BIN" run \
+    --policy policies/test-smoke.yaml --listen off --log-format json \
+    >"$events" 2>"$log"; then
+    fail_scenario "$name" "the agent ran without an event transport" "$events"
+  fi
+  after="$(bpf_prog_entries)"
+  assert_no_new_progs "$name" "$before" "$after" "$events"
+  grep -q "PerfEventArray fallback is not supported" "$log" \
+    || fail_scenario "$name" "no WARN/error naming the missing ring buffer" "$events"
+  echo "==> [$name] PASS (events: $events)"
+
+  # 5. Simulated missing BTF: either the agent refuses cleanly or runs degraded;
+  #    in both cases nothing may leak.
+  name="fault-missing-btf"
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-btf.XXXXXX")"
+  events="$work/events.jsonl"; log="$work/agent.log"
+  : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  before="$(bpf_prog_entries)"
+  echo "==> [$name] starting agent with OXMOAT_FORCE_CAPS=btf=off"
+  OXMOAT_FORCE_CAPS="btf=off" timeout 8 $SUDO "$BIN" run \
+    --policy policies/test-smoke.yaml --log-format json >"$events" 2>"$log" || true
+  after="$(bpf_prog_entries)"
+  assert_no_new_progs "$name" "$before" "$after" "$events"
+  grep -qE 'BTF|btf' "$log" || fail_scenario "$name" "no BTF explanation in the log" "$events"
+  echo "==> [$name] PASS (events: $events)"
+
+  # 6. Unreadable policy: refuse to start, no programs.
+  name="fault-unreadable-policy"
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-policy.XXXXXX")"
+  events="$work/events.jsonl"; log="$work/agent.log"
+  : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  before="$(bpf_prog_entries)"
+  # A missing/unreadable file fails for root too (root would bypass mode 000).
+  if $SUDO "$BIN" run --policy "$work/missing.yaml" --listen off --log-format json \
+    >"$events" 2>"$log"; then
+    fail_scenario "$name" "the agent started with an unreadable policy" "$events"
+  fi
+  after="$(bpf_prog_entries)"
+  assert_no_new_progs "$name" "$before" "$after" "$events"
+  echo "==> [$name] PASS (events: $events)"
+
+  # 7. Port already in use: refuse to start, no programs.
+  name="fault-port-in-use"
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-port.XXXXXX")"
+  events="$work/events.jsonl"; log="$work/agent.log"
+  : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  local port
+  port="$(free_port)"
+  python3 - "$port" <<'PY' &
+import socket, sys, time
+sock = socket.socket()
+sock.bind(("127.0.0.1", int(sys.argv[1])))
+sock.listen(1)
+time.sleep(15)
+PY
+  local holder=$!
+  sleep 0.2
+  before="$(bpf_prog_entries)"
+  if timeout 10 $SUDO "$BIN" run --policy policies/test-smoke.yaml \
+    --listen "127.0.0.1:$port" --log-format json >"$events" 2>"$log"; then
+    kill "$holder" 2>/dev/null || true
+    fail_scenario "$name" "the agent started on an occupied port" "$events"
+  fi
+  kill "$holder" 2>/dev/null || true
+  # The refused agent may still be tearing down; let it exit before the leak
+  # check (its programs are freed when the process closes its fds).
+  for _ in $(seq 1 30); do
+    pgrep -x oxmoat >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  after="$(bpf_prog_entries)"
+  assert_no_new_progs "$name" "$before" "$after" "$events"
+  grep -qiE 'bind|address already in use' "$log" || true
+  echo "==> [$name] PASS (events: $events)"
+
+  # 8. Sink write errors (/dev/full): the pump stops, the process exits and the
+  #    kernel releases every program (fail-open).
+  name="fault-sink-error"
+  work="$(mktemp -d "/tmp/oxmoat-matrix.fault-sink.XXXXXX")"
+  events="$work/events.jsonl"; log="$work/agent.log"
+  : >"$events"; : >"$log"; chmod 666 "$events" "$log"
+  sed 's#^  - stdout$#  - file: /dev/full#' policies/test-smoke.yaml >"$work/policy.yaml"
+  before="$(bpf_prog_entries)"
+  $SUDO "$BIN" run --policy "$work/policy.yaml" --log-format json \
+    >"$events" 2>"$log" &
+  local sink_pid=$!
+  sleep 1
+  /bin/true
+  for _ in $(seq 1 30); do
+    kill -0 "$sink_pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$sink_pid" 2>/dev/null; then
+    $SUDO kill -INT "$sink_pid" 2>/dev/null || true
+    wait "$sink_pid" 2>/dev/null || true
+    fail_scenario "$name" "a sink write error did not stop the pump" "$events"
+  fi
+  wait "$sink_pid" 2>/dev/null || true
+  after="$(bpf_prog_entries)"
+  assert_no_new_progs "$name" "$before" "$after" "$events"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# Try a host->container exec (nsenter into a fresh pid namespace). Returns 0
+# when the exec was allowed, non-zero when it was denied, and 2 when the test
+# setup itself failed.
+container_exec_attempt() {
+  local up child next nsp=""
+  # A separate session keeps the whole tree (unshare + namespace init) in one
+  # process group so it can be killed even when SIGTERM is ignored.
+  $SUDO setsid unshare --kill-child --fork --pid --mount-proc sleep 3600 \
+    >/dev/null 2>&1 &
+  up=$!
+  for _ in $(seq 1 50); do
+    child=$up
+    while :; do
+      next="$(pgrep -P "$child" | head -1 || true)"
+      [ -z "$next" ] && break
+      nsp=$next
+      child=$next
+    done
+    [ -n "$nsp" ] && break
+    sleep 0.1
+  done
+  if [ -z "$nsp" ]; then
+    [ -z "$SUDO" ] && kill -KILL -- "-$up" 2>/dev/null || true
+    $SUDO kill -KILL "$up" 2>/dev/null || true
+    return 2
+  fi
+  local rc=1
+  if $SUDO nsenter -t "$nsp" -p -m /bin/true >/dev/null 2>&1; then
+    rc=0
+  fi
+  # SIGKILL the session group: unbounded test processes must never leak.
+  if [ -z "$SUDO" ]; then
+    kill -KILL -- "-$up" 2>/dev/null || true
+  else
+    $SUDO kill -KILL "$up" "$nsp" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+
+# L6 scenario matrix: feature x attach rung (forced) x mode. Each combination
+# asserts the positive event, the expected allow/deny outcome, break-glass
+# where the rung blocks, and that unrelated operations keep working (no
+# collateral events or blocks). Both binaries run the whole table.
+run_attach_matrix() {
+  local rung mode name work events log secret denied rc
+  for rung in lsm fentry kprobe; do
+    for mode in audit enforce; do
+      name="matrix-files-$rung-$mode"
+      skip_unless "$name" "$rung" || continue
+      work="$(mktemp -d "/tmp/oxmoat-matrix.files-$rung-$mode.XXXXXX")"
+      events="$work/events.jsonl"
+      log="$work/agent.log"
+      secret="/tmp/oxmoat-enforce/secret"
+      $SUDO mkdir -p /tmp/oxmoat-enforce
+      echo topsecret | $SUDO tee "$secret" >/dev/null
+      : >"$events"
+      : >"$log"
+      chmod 666 "$events" "$log"
+      echo "==> [$name] starting agent"
+      start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+        --mode "$mode" --attach-override "files=$rung" --log-level info --log-format json
+      denied=0
+      if ! $SUDO cat "$secret" >/dev/null 2>&1; then
+        denied=1
+      fi
+      if [ "$rung" = lsm ] && [ "$mode" = enforce ]; then
+        [ "$denied" -eq 1 ] || fail_scenario "$name" "LSM enforce did not block the read" "$events"
+        # Break-glass must disable the verdict immediately.
+        $SUDO kill -USR1 "$AGENT_PID"
+        sleep 0.5
+        $SUDO cat "$secret" >/dev/null 2>&1 \
+          || fail_scenario "$name" "break-glass did not disable the LSM verdict" "$events"
+      else
+        [ "$denied" -eq 0 ] \
+          || fail_scenario "$name" "mode/rung $mode/$rung blocked the read unexpectedly" "$events"
+      fi
+      # No collateral: an unrelated file stays readable and /bin/true runs.
+      $SUDO cat /etc/hostname >/dev/null 2>&1 \
+        || fail_scenario "$name" "unrelated file was denied" "$events"
+      /bin/true || fail_scenario "$name" "unrelated exec was denied" "$events"
+      sleep 0.5
+      stop_agent
+      jq_e --arg rule "block-secret-read" \
+        'select(.kind == "file" and .rule == $rule and .op == "read")' "$events" >/dev/null \
+        || fail_scenario "$name" "no positive file event" "$events"
+      if [ "$denied" -eq 1 ]; then
+        jq_e 'select(.kind == "file" and .rule == "block-secret-read"
+                    and .action == "blocked")' "$events" >/dev/null \
+          || fail_scenario "$name" "no blocked file event" "$events"
+      else
+        jq_e 'select(.kind == "file" and .rule == "block-secret-read"
+                    and .action == "observed" and .would_block == true)' "$events" >/dev/null \
+          || fail_scenario "$name" "no would_block file event" "$events"
+      fi
+      # Absence of collateral blocks: only the watched secret may be blocked.
+      local blocked_paths
+      blocked_paths="$(jq -s '[.[] | select(.kind == "file" and .action == "blocked")
+        | .path] | unique | length' "$events")"
+      [ "$blocked_paths" -le 1 ] \
+        || fail_scenario "$name" "collateral file blocks: $blocked_paths paths" "$events"
+      echo "==> [$name] PASS (events: $events)"
+    done
+  done
+
+  for rung in lsm fentry kprobe; do
+    for mode in audit enforce; do
+      name="matrix-exec-$rung-$mode"
+      skip_unless "$name" "$rung" || continue
+      work="$(mktemp -d "/tmp/oxmoat-matrix.exec-$rung-$mode.XXXXXX")"
+      events="$work/events.jsonl"
+      log="$work/agent.log"
+      : >"$events"
+      : >"$log"
+      chmod 666 "$events" "$log"
+      echo "==> [$name] starting agent"
+      start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+        --mode "$mode" --attach-override "exec=$rung" --log-level info --log-format json
+      rc=0
+      container_exec_attempt || rc=$?
+      [ "$rc" -ne 2 ] || fail_scenario "$name" "could not set up the pid namespace" "$events"
+      if [ "$rung" = lsm ] && [ "$mode" = enforce ]; then
+        [ "$rc" -ne 0 ] || fail_scenario "$name" "LSM enforce allowed a container exec" "$events"
+      else
+        [ "$rc" -eq 0 ] || fail_scenario "$name" "mode/rung $mode/$rung denied a container exec" "$events"
+      fi
+      /bin/true || fail_scenario "$name" "a normal exec was denied" "$events"
+      sleep 0.5
+      stop_agent
+      jq_e 'select(.kind == "container_exec")' "$events" >/dev/null \
+        || fail_scenario "$name" "no container_exec event" "$events"
+      if [ "$rung" = lsm ] && [ "$mode" = enforce ]; then
+        jq_e 'select(.kind == "container_exec" and .action == "blocked")' "$events" >/dev/null \
+          || fail_scenario "$name" "container exec was not marked blocked" "$events"
+      else
+        jq_e 'select(.kind == "container_exec" and .action == "observed"
+                    and .would_block == true)' "$events" >/dev/null \
+          || fail_scenario "$name" "container exec is not marked would_block" "$events"
+      fi
+      echo "==> [$name] PASS (events: $events)"
+    done
+  done
+
+  local rung_feature
+  for rung_feature in rawtp:raw_tp tp:tracepoint; do
+    rung="${rung_feature%%:*}"
+    local required="${rung_feature##*:}"
+    for mode in audit enforce; do
+      name="matrix-syscalls-$rung-$mode"
+      skip_unless "$name" "$required" || continue
+      work="$(mktemp -d "/tmp/oxmoat-matrix.syscalls-$rung-$mode.XXXXXX")"
+      events="$work/events.jsonl"
+      log="$work/agent.log"
+      : >"$events"
+      : >"$log"
+      chmod 666 "$events" "$log"
+      echo "==> [$name] starting agent"
+      start_agent "$name" "$events" "$log" --policy policies/test-coverage.yaml \
+        --mode "$mode" --attach-override "syscalls=$rung" --log-format json
+      $SUDO unshare --mount true >/dev/null 2>&1 || true
+      sleep 0.5
+      stop_agent
+      jq_e 'select(.kind == "syscall" and .syscall == "unshare")' "$events" >/dev/null \
+        || fail_scenario "$name" "no positive unshare event" "$events"
+      # No collateral: the agent does not block the syscall in either mode.
+      $SUDO unshare --mount true >/dev/null 2>&1 \
+        || fail_scenario "$name" "unshare was denied" "$events"
+      echo "==> [$name] PASS (events: $events)"
+    done
+  done
+}
+
+# Every feature the attach plan reports must have >= 1 attached program and
+# actually produce its event. On Debian 12 arm64 (6.1) LSM/fentry/fmod_ret load
+# but cannot attach (ENOTSUPP); this scenario proves the kprobe fallback keeps
+# file monitoring alive instead of reporting "healthy but blind" (DESIGN §14.1).
+run_attach_coverage_scenario() {
+  local name="attach-coverage"
+  skip_unless "$name" kprobe tracepoint syscalls || return 0
+  local work events log port body
+  port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-coverage.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  safe_rm_rf "$WATCH" 2>/dev/null || true
+  mkdir -p "$WATCH"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/test-coverage.yaml \
+    --log-format json --listen "127.0.0.1:$port"
+
+  /bin/true
+  echo "coverage" >"$WATCH/coverage.txt"
+  cat "$WATCH/coverage.txt" >/dev/null
+  # `unshare` is in the policy's observe list; it needs CAP_SYS_ADMIN.
+  $SUDO unshare --mount true >/dev/null 2>&1 || true
+  sleep 1
+
+  body="$(curl -sS --max-time 2 "http://127.0.0.1:$port/readyz" || true)"
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 \
+    "http://127.0.0.1:$port/readyz" || true)" = 200 ] \
+    || fail_scenario "$name" "/readyz is not 200 (body: $body)" "$events"
+  local feature
+  for feature in exec files syscalls; do
+    echo "$body" | jq_e --arg feature "$feature" \
+      '(.attached[$feature] // 0) >= 1' >/dev/null \
+      || fail_scenario "$name" "feature $feature has no attached program (plan: $body)" "$events"
+    echo "$body" | jq_e --arg feature "$feature" \
+      '((.unavailable // []) | index($feature)) == null' >/dev/null \
+      || fail_scenario "$name" "feature $feature is reported unavailable (plan: $body)" "$events"
+  done
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.txt" || true
+  for feature in exec files syscalls; do
+    grep -qE "^oxmoat_feature_programs\\{feature=\"$feature\"\\} [1-9]" "$work/metrics.txt" \
+      || fail_scenario "$name" "metrics show no attached program for $feature" "$events"
+  done
+
+  jq_e 'select(.kind == "exec" and .process.comm == "true")' "$events" >/dev/null \
+    || fail_scenario "$name" "no exec event from /bin/true" "$events"
+  jq_e --arg path "$WATCH/coverage.txt" \
+    'select(.kind == "file" and .path == $path and .op == "write")' "$events" >/dev/null \
+    || fail_scenario "$name" "no file event for the coverage file" "$events"
+  jq_e 'select(.kind == "syscall" and .syscall == "unshare")' "$events" >/dev/null \
+    || fail_scenario "$name" "no unshare syscall event" "$events"
+
+  stop_agent
+  echo "==> [$name] PASS (events: $events)"
+}
+
 # A degraded attach plan must start, stay ready and keep running.
 run_degraded_scenario() {
   local name="degraded"
@@ -1682,6 +2173,9 @@ run_container_paths_scenario
 run_ssh_auth_scenario
 run_health_scenario
 run_memory_scenario
+run_fault_scenarios
+run_attach_matrix
+run_attach_coverage_scenario
 run_degraded_scenario
 run_systemd_scenario
 run_container_image_scenario

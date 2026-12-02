@@ -420,6 +420,20 @@ mod tests {
     }
 
     #[test]
+    fn verifier_edges_and_elf_scanning() {
+        assert!(ProgramReport::skipped("p", "kprobe", None, "unavailable")
+            .reason
+            .is_some());
+        let stats = parse_verifier_stats("processed 5 insns (limit 0)").unwrap();
+        assert_eq!(stats.limit_fraction(), 0.0);
+        assert!(parse_verifier_stats("processed 5 (limit 10)").is_none());
+        assert!(parse_verifier_stats("processed x insns").is_none());
+        // Non-ELF and empty inputs are rejected without panicking.
+        assert!(global_subprograms(b"").is_empty());
+        assert!(global_subprograms(b"not an elf").is_empty());
+    }
+
+    #[test]
     fn keeps_the_tail_of_a_verifier_log() {
         let text = "line1\n\nline2\nline3\nline4\n";
         assert_eq!(verifier_log_tail(text, 2), vec!["line3", "line4"]);

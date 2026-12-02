@@ -26,14 +26,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 QUICK=0
-case "${1:-}" in
-  --quick) QUICK=1 ;;
-  "") ;;
-  *)
-    echo "unknown argument: $1 (expected --quick)" >&2
-    exit 2
-    ;;
-esac
+SKIP_COVERAGE=0
+for arg in "$@"; do
+  case "$arg" in
+    --quick) QUICK=1 ;;
+    --skip-coverage) SKIP_COVERAGE=1 ;;
+    *)
+      echo "unknown argument: $arg (expected --quick or --skip-coverage)" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [ "$(uname -s)" != "Linux" ]; then
   echo "verify.sh must run inside the Linux VM (use --from-mac on macOS)" >&2
@@ -95,8 +98,19 @@ helm_golden() {
     diff -u deploy/helm/oxmoat/tests/golden/default.yaml "$RUN_DIR/render.yaml"
 }
 verifier() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/verifier-report.sh; }
+matrix() { ./testbed/check-matrix.sh; }
+coverage() {
+  if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+    echo "SKIP: cargo-llvm-cov is not installed (rustup component add llvm-tools-preview; cargo install cargo-llvm-cov)"
+    return 0
+  fi
+  # Gate: oxmoat-core >= 85 % lines. The agent binary is reported, not gated.
+  cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85
+  cargo llvm-cov -p oxmoat --summary-only || true
+}
 vm_test_release() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/vm-test.sh; }
 vm_test_static() { OXMOAT_BIN="$STATIC_BIN" ./testbed/vm-test.sh; }
+benign() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/benign.sh; }
 
 run_step fmt fmt
 run_step clippy clippy
@@ -106,9 +120,14 @@ run_step static-build static_build
 run_step helm-lint helm_lint
 run_step helm-golden helm_golden
 run_step verifier verifier
+run_step matrix matrix
+if [ "$SKIP_COVERAGE" != 1 ]; then
+  run_step coverage coverage
+fi
 if [ "$QUICK" != 1 ]; then
   run_step vm-test-release vm_test_release
   run_step vm-test-static vm_test_static
+  run_step benign benign
 fi
 
 echo "==> leak check"

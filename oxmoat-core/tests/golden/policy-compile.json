@@ -1,0 +1,2654 @@
+[
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 2,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 3,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 4,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/local/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 5,
+          "name": "serviceaccount-token-read",
+          "ops_mask": 1,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "container-runtime-config",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/etc/docker/daemon.json",
+            "/etc/containerd/config.toml",
+            "/etc/crio/crio.conf"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "builtin": true,
+          "id": 2,
+          "name": "ssh-config",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/sshd_config.d/**",
+            "/etc/ssh/ssh_host_*",
+            "/root/.ssh/authorized_keys",
+            "/home/*/.ssh/authorized_keys",
+            "/etc/pam.d/sshd",
+            "/etc/pam.d/common-auth"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": true,
+        "config": true
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 101,
+          "packed": 5,
+          "scope": "containers"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 101
+        },
+        {
+          "action": 1,
+          "nr": 165
+        },
+        {
+          "action": 1,
+          "nr": 175
+        },
+        {
+          "action": 1,
+          "nr": 246
+        },
+        {
+          "action": 1,
+          "nr": 272
+        },
+        {
+          "action": 1,
+          "nr": 308
+        },
+        {
+          "action": 1,
+          "nr": 313
+        },
+        {
+          "action": 1,
+          "nr": 321
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 101,
+          "rule": "no-ptrace-in-containers",
+          "scope": "containers",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "default.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 2,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 3,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 4,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/local/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 5,
+          "name": "serviceaccount-token-read",
+          "ops_mask": 1,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "container-runtime-config",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/etc/docker/daemon.json",
+            "/etc/containerd/config.toml",
+            "/etc/crio/crio.conf"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "builtin": true,
+          "id": 2,
+          "name": "ssh-config",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/sshd_config.d/**",
+            "/etc/ssh/ssh_host_*",
+            "/root/.ssh/authorized_keys",
+            "/home/*/.ssh/authorized_keys",
+            "/etc/pam.d/sshd",
+            "/etc/pam.d/common-auth"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": true,
+        "config": true
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 117,
+          "packed": 5,
+          "scope": "containers"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 40
+        },
+        {
+          "action": 1,
+          "nr": 97
+        },
+        {
+          "action": 1,
+          "nr": 104
+        },
+        {
+          "action": 1,
+          "nr": 105
+        },
+        {
+          "action": 2,
+          "nr": 117
+        },
+        {
+          "action": 1,
+          "nr": 268
+        },
+        {
+          "action": 1,
+          "nr": 273
+        },
+        {
+          "action": 1,
+          "nr": 280
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 117,
+          "rule": "no-ptrace-in-containers",
+          "scope": "containers",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "default.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 2,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 3,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 4,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/local/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 5,
+          "name": "serviceaccount-token-read",
+          "ops_mask": 1,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [
+            "/usr/local/bin/kube-apiserver",
+            "/usr/local/bin/kube-controller-manager",
+            "/usr/local/bin/kube-scheduler",
+            "/usr/local/bin/etcd",
+            "/usr/bin/kubelet",
+            "/usr/bin/kubeadm"
+          ],
+          "id": 1,
+          "name": "k8s-pki",
+          "ops": [
+            "read",
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown",
+            "create"
+          ],
+          "ops_mask": 127,
+          "paths": [
+            "/etc/kubernetes/pki/**",
+            "/etc/kubernetes/*.conf"
+          ],
+          "severity": "critical"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [
+            "/usr/local/bin/etcd"
+          ],
+          "id": 2,
+          "name": "etcd-data",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/var/lib/etcd/**"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 3,
+          "name": "kubelet-pki",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/var/lib/kubelet/pki/**"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "builtin": true,
+          "id": 4,
+          "name": "ssh-config",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/sshd_config.d/**",
+            "/etc/ssh/ssh_host_*",
+            "/root/.ssh/authorized_keys",
+            "/home/*/.ssh/authorized_keys",
+            "/etc/pam.d/sshd",
+            "/etc/pam.d/common-auth"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": true,
+        "config": true
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 101,
+          "packed": 5,
+          "scope": "containers"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 101
+        },
+        {
+          "action": 1,
+          "nr": 165
+        },
+        {
+          "action": 1,
+          "nr": 175
+        },
+        {
+          "action": 1,
+          "nr": 246
+        },
+        {
+          "action": 1,
+          "nr": 272
+        },
+        {
+          "action": 1,
+          "nr": 308
+        },
+        {
+          "action": 1,
+          "nr": 313
+        },
+        {
+          "action": 1,
+          "nr": 321
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 101,
+          "rule": "no-ptrace-in-containers",
+          "scope": "containers",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "k8s-control-plane.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 2,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 3,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 4,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/local/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 5,
+          "name": "serviceaccount-token-read",
+          "ops_mask": 1,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [
+            "/usr/local/bin/kube-apiserver",
+            "/usr/local/bin/kube-controller-manager",
+            "/usr/local/bin/kube-scheduler",
+            "/usr/local/bin/etcd",
+            "/usr/bin/kubelet",
+            "/usr/bin/kubeadm"
+          ],
+          "id": 1,
+          "name": "k8s-pki",
+          "ops": [
+            "read",
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown",
+            "create"
+          ],
+          "ops_mask": 127,
+          "paths": [
+            "/etc/kubernetes/pki/**",
+            "/etc/kubernetes/*.conf"
+          ],
+          "severity": "critical"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [
+            "/usr/local/bin/etcd"
+          ],
+          "id": 2,
+          "name": "etcd-data",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/var/lib/etcd/**"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 3,
+          "name": "kubelet-pki",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/var/lib/kubelet/pki/**"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "builtin": true,
+          "id": 4,
+          "name": "ssh-config",
+          "ops": [
+            "write",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 62,
+          "paths": [
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/sshd_config.d/**",
+            "/etc/ssh/ssh_host_*",
+            "/root/.ssh/authorized_keys",
+            "/home/*/.ssh/authorized_keys",
+            "/etc/pam.d/sshd",
+            "/etc/pam.d/common-auth"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": true,
+        "config": true
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 117,
+          "packed": 5,
+          "scope": "containers"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 40
+        },
+        {
+          "action": 1,
+          "nr": 97
+        },
+        {
+          "action": 1,
+          "nr": 104
+        },
+        {
+          "action": 1,
+          "nr": 105
+        },
+        {
+          "action": 2,
+          "nr": 117
+        },
+        {
+          "action": 1,
+          "nr": 268
+        },
+        {
+          "action": 1,
+          "nr": 273
+        },
+        {
+          "action": 1,
+          "nr": 280
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 117,
+          "rule": "no-ptrace-in-containers",
+          "scope": "containers",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "k8s-control-plane.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 2,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 3,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 4,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/local/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 5,
+          "name": "serviceaccount-token-read",
+          "ops_mask": 1,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "test-container-paths.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 2,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 3,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/sbin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 4,
+          "name": "bin-drift",
+          "ops_mask": 86,
+          "prefix": "/usr/local/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 5,
+          "name": "serviceaccount-token-read",
+          "ops_mask": 1,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "test-container-paths.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "block",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "block",
+          "allow_exe": [
+            "/usr/local/bin/oxmoat-allow-cat"
+          ],
+          "id": 1,
+          "name": "block-secret-read",
+          "ops": [
+            "read"
+          ],
+          "ops_mask": 1,
+          "paths": [
+            "/tmp/oxmoat-enforce/secret"
+          ],
+          "severity": "critical"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 101,
+          "packed": 1,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 101
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 101,
+          "rule": "no-ptrace",
+          "scope": "all",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "test-enforce.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "block",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "block",
+          "allow_exe": [
+            "/usr/local/bin/oxmoat-allow-cat"
+          ],
+          "id": 1,
+          "name": "block-secret-read",
+          "ops": [
+            "read"
+          ],
+          "ops_mask": 1,
+          "paths": [
+            "/tmp/oxmoat-enforce/secret"
+          ],
+          "severity": "critical"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 117,
+          "packed": 1,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 117
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 117,
+          "rule": "no-ptrace",
+          "scope": "all",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "test-enforce.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "kill",
+          "nr": 321,
+          "packed": 2,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 321
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "kill",
+          "nr": 321,
+          "rule": "no-bpf-syscall",
+          "scope": "all",
+          "syscall": "bpf"
+        }
+      ]
+    },
+    "file": "test-kill.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "kill",
+          "nr": 280,
+          "packed": 2,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 280
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "kill",
+          "nr": 280,
+          "rule": "no-bpf-syscall",
+          "scope": "all",
+          "syscall": "bpf"
+        }
+      ]
+    },
+    "file": "test-kill.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "smoke-dir",
+          "ops": [
+            "read",
+            "write",
+            "create",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 127,
+          "paths": [
+            "/tmp/oxmoat-smoke/**"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "test-smoke.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "smoke-dir",
+          "ops": [
+            "read",
+            "write",
+            "create",
+            "rename",
+            "unlink",
+            "chmod",
+            "chown"
+          ],
+          "ops_mask": 127,
+          "paths": [
+            "/tmp/oxmoat-smoke/**"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "test-smoke.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 321,
+          "packed": 1,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 321
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 321,
+          "rule": "bpf-override/0",
+          "scope": "all",
+          "syscall": "bpf"
+        }
+      ]
+    },
+    "file": "bpf-override.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 280,
+          "packed": 1,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 280
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 280,
+          "rule": "bpf-override/0",
+          "scope": "all",
+          "syscall": "bpf"
+        }
+      ]
+    },
+    "file": "bpf-override.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "container-paths/0",
+          "ops_mask": 3,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "container-paths/0",
+          "ops_mask": 3,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "container-paths.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "container-paths/0",
+          "ops_mask": 3,
+          "prefix": "/bin",
+          "severity": "high"
+        },
+        {
+          "action": "observe",
+          "index": 1,
+          "name": "container-paths/0",
+          "ops_mask": 3,
+          "prefix": "/usr/bin",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "container-paths.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "block",
+          "allow_exe": [],
+          "id": 1,
+          "name": "container-runtime-sockets/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/var/run/docker.sock",
+            "/run/containerd/containerd.sock",
+            "/run/crio/crio.sock"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "container-runtime-sockets.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "block",
+          "allow_exe": [],
+          "id": 1,
+          "name": "container-runtime-sockets/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/var/run/docker.sock",
+            "/run/containerd/containerd.sock",
+            "/run/crio/crio.sock"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "container-runtime-sockets.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "k8s-kubeconfig/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/etc/kubernetes/**",
+            "/etc/kubernetes"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "k8s-kubeconfig.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "k8s-kubeconfig/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/etc/kubernetes/**",
+            "/etc/kubernetes"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "k8s-kubeconfig.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "k8s-pki/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/etc/kubernetes/pki/**",
+            "/etc/kubernetes/pki"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "k8s-pki.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "k8s-pki/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/etc/kubernetes/pki/**",
+            "/etc/kubernetes/pki"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "k8s-pki.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "kill",
+          "nr": 175,
+          "packed": 2,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 175
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "kill",
+          "nr": 175,
+          "rule": "kernel-module/0",
+          "scope": "all",
+          "syscall": "init_module"
+        }
+      ]
+    },
+    "file": "kernel-module.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "kill",
+          "nr": 105,
+          "packed": 2,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 105
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "kill",
+          "nr": 105,
+          "rule": "kernel-module/0",
+          "scope": "all",
+          "syscall": "init_module"
+        }
+      ]
+    },
+    "file": "kernel-module.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "block",
+        "binaries": [
+          "/bin/sh",
+          "/bin/bash"
+        ],
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "kubectl-exec.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "block",
+        "binaries": [
+          "/bin/sh",
+          "/bin/bash"
+        ],
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "kubectl-exec.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 165
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "observe",
+          "nr": 165,
+          "rule": "mount-detect/0",
+          "scope": "host",
+          "syscall": "mount"
+        }
+      ]
+    },
+    "file": "mount-detect.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 40
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "observe",
+          "nr": 40,
+          "rule": "mount-detect/0",
+          "scope": "host",
+          "syscall": "mount"
+        }
+      ]
+    },
+    "file": "mount-detect.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 165,
+          "packed": 5,
+          "scope": "containers"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 165
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 165,
+          "rule": "mount-override/0",
+          "scope": "containers",
+          "syscall": "mount"
+        }
+      ]
+    },
+    "file": "mount-override.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [
+        {
+          "action": "block",
+          "nr": 40,
+          "packed": 5,
+          "scope": "containers"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 40
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "block",
+          "nr": 40,
+          "rule": "mount-override/0",
+          "scope": "containers",
+          "syscall": "mount"
+        }
+      ]
+    },
+    "file": "mount-override.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "enforce_arg_matches": [
+        {
+          "index": 0,
+          "nr": 101,
+          "operator": "equal",
+          "value": 16
+        }
+      ],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_arg_matches": [
+        {
+          "index": 0,
+          "nr": 101,
+          "operator": "equal",
+          "value": 16
+        }
+      ],
+      "syscall_enforcement": [
+        {
+          "action": "kill",
+          "nr": 101,
+          "packed": 2,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 101
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "kill",
+          "arg": {
+            "index": 0,
+            "operator": "equal",
+            "value": 16
+          },
+          "nr": 101,
+          "rule": "ptrace-sigkill/0",
+          "scope": "all",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "ptrace-sigkill.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "enforce_arg_matches": [
+        {
+          "index": 0,
+          "nr": 117,
+          "operator": "equal",
+          "value": 16
+        }
+      ],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_arg_matches": [
+        {
+          "index": 0,
+          "nr": 117,
+          "operator": "equal",
+          "value": 16
+        }
+      ],
+      "syscall_enforcement": [
+        {
+          "action": "kill",
+          "nr": 117,
+          "packed": 2,
+          "scope": "all"
+        }
+      ],
+      "syscall_filter": [
+        {
+          "action": 2,
+          "nr": 117
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "kill",
+          "arg": {
+            "index": 0,
+            "operator": "equal",
+            "value": 16
+          },
+          "nr": 117,
+          "rule": "ptrace-sigkill/0",
+          "scope": "all",
+          "syscall": "ptrace"
+        }
+      ]
+    },
+    "file": "ptrace-sigkill.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "block",
+          "allow_exe": [],
+          "id": 1,
+          "name": "read-only-kubelet/0",
+          "ops": [
+            "truncate"
+          ],
+          "ops_mask": 128,
+          "paths": [
+            "/var/lib/kubelet/pki/**",
+            "/var/lib/kubelet/pki"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "read-only-kubelet.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "block",
+          "allow_exe": [],
+          "id": 1,
+          "name": "read-only-kubelet/0",
+          "ops": [
+            "truncate"
+          ],
+          "ops_mask": 128,
+          "paths": [
+            "/var/lib/kubelet/pki/**",
+            "/var/lib/kubelet/pki"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "read-only-kubelet.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "sensitive-files/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/root/.ssh/authorized_keys"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "sensitive-files.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "sensitive-files/0",
+          "ops": [
+            "read",
+            "write"
+          ],
+          "ops_mask": 3,
+          "paths": [
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/root/.ssh/authorized_keys"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "sensitive-files.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "serviceaccount-token/0",
+          "ops_mask": 3,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "serviceaccount-token.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [
+        {
+          "action": "observe",
+          "index": 0,
+          "name": "serviceaccount-token/0",
+          "ops_mask": 3,
+          "prefix": "/var/run/secrets/kubernetes.io/serviceaccount",
+          "severity": "high"
+        }
+      ],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "serviceaccount-token.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": true,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "ssh-auth.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": true,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "ssh-auth.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "sshd-config/0",
+          "ops": [
+            "chmod"
+          ],
+          "ops_mask": 16,
+          "paths": [
+            "/etc/ssh/sshd_config",
+            "/etc/pam.d/sshd"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "kill",
+          "allow_exe": [],
+          "id": 2,
+          "name": "sshd-config/1",
+          "ops": [
+            "unlink"
+          ],
+          "ops_mask": 8,
+          "paths": [
+            "/etc/ssh/sshd_config"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "sshd-config.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [
+        {
+          "action": "observe",
+          "allow_exe": [],
+          "id": 1,
+          "name": "sshd-config/0",
+          "ops": [
+            "chmod"
+          ],
+          "ops_mask": 16,
+          "paths": [
+            "/etc/ssh/sshd_config",
+            "/etc/pam.d/sshd"
+          ],
+          "severity": "high"
+        },
+        {
+          "action": "kill",
+          "allow_exe": [],
+          "id": 2,
+          "name": "sshd-config/1",
+          "ops": [
+            "unlink"
+          ],
+          "ops_mask": 8,
+          "paths": [
+            "/etc/ssh/sshd_config"
+          ],
+          "severity": "high"
+        }
+      ],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [],
+      "syscall_rules": []
+    },
+    "file": "sshd-config.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 272
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "observe",
+          "nr": 272,
+          "rule": "unshare-syscall/0",
+          "scope": "all",
+          "syscall": "unshare"
+        }
+      ]
+    },
+    "file": "unshare-syscall.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "mode": "enforce",
+      "output": [
+        "stdout"
+      ],
+      "require_enforcement": false,
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 97
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "observe",
+          "nr": 97,
+          "rule": "unshare-syscall/0",
+          "scope": "all",
+          "syscall": "unshare"
+        }
+      ]
+    },
+    "file": "unshare-syscall.yaml"
+  }
+]

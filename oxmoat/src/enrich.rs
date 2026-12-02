@@ -70,7 +70,11 @@ impl Enricher {
             if process.ppid == 0 {
                 process.ppid = info.ppid;
             }
-            process.comm = info.comm.clone();
+            // The kernel's comm (bpf_get_current_comm at the hook) is authoritative; /proc is a
+            // later, possibly stale snapshot of the same pid (e.g. taken before an exec).
+            if process.comm.is_empty() {
+                process.comm = info.comm.clone();
+            }
             process.exe = info.exe.clone();
             process.uid = Some(info.uid);
             process.gid = Some(info.gid);

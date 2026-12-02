@@ -179,22 +179,33 @@ pub fn attach(
 /// Whether a feature currently has an fmod_ret shell attached.
 #[must_use]
 pub fn active(attached: &AttachedFmod, feature: &str) -> bool {
-    match feature {
-        "files" => attached.attached.iter().any(|name| {
-            !name.starts_with("bprm")
-                && !name.starts_with("ptrace")
-                && !name.starts_with("bpf")
-                && !name.starts_with("sb_mount")
-        }),
-        "exec" => attached
-            .attached
-            .iter()
-            .any(|name| name == "bprm_check_fmod"),
-        "syscalls" => attached.attached.iter().any(|name| {
-            name == "ptrace_access_check_fmod" || name == "bpf_fmod" || name == "sb_mount_fmod"
-        }),
-        _ => false,
-    }
+    count(attached, feature) > 0
+}
+
+/// Number of attached fmod_ret shells serving `feature`.
+#[must_use]
+pub fn count(attached: &AttachedFmod, feature: &str) -> usize {
+    attached
+        .attached
+        .iter()
+        .filter(|name| match feature {
+            "files" => is_file_shell(name),
+            "exec" => name.as_str() == "bprm_check_fmod",
+            "syscalls" => {
+                name.as_str() == "ptrace_access_check_fmod"
+                    || name.as_str() == "bpf_fmod"
+                    || name.as_str() == "sb_mount_fmod"
+            }
+            _ => false,
+        })
+        .count()
+}
+
+fn is_file_shell(name: &str) -> bool {
+    !name.starts_with("bprm")
+        && !name.starts_with("ptrace")
+        && !name.starts_with("bpf")
+        && !name.starts_with("sb_mount")
 }
 
 fn truncate_name(name: &str) -> String {

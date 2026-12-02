@@ -616,6 +616,8 @@ Every feature ships with tests at **every layer that applies**, listed in
 `testbed/TEST-MATRIX.md` (feature → test IDs). A feature without a matrix row is not done;
 `testbed/check-matrix.sh` fails CI if a `DESIGN.md` feature ID has no test ID.
 
+Feature IDs: G1 G2 G3 G4 G5 G6 C1 E1 P1 P2 H1 D1 A1 R1 S1 F1 (checked by `testbed/check-matrix.sh`).
+
 | Layer | What | Tooling | Gate |
 |---|---|---|---|
 | L1 unit | every pure function; table-driven; error paths | `cargo test` / `blaze test` | all pass macOS + Linux |
@@ -637,6 +639,20 @@ obey the testbed safety guards (SAFETY.md §3); every e2e scenario asserts both 
 
 CI: GitHub Actions ubuntu-24.04 (kernel 6.8, BPF LSM requires `lsm=` boot param → integration
 for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration runs directly).
+The M10 `e2e-x86_64` job runs the static binary, `doctor`, `doctor --load-all`, the
+capability-aware `testbed/vm-test.sh` and the ia32 compat helper on a real x86_64 runner.
+
+**Implementation note (M10).** Commands: `cargo test --workspace` (L1), `PROPTEST_CASES=10000
+cargo test -p oxmoat-core --test proptest_properties` (L2, 1k default), `testbed/fuzz.sh 120`
+(L3, `fuzz/` is a separate cargo-fuzz crate with checked-in seeds), `UPDATE_GOLDEN=1 cargo test
+-p oxmoat-core --test golden` (L4), `testbed/vm-test.sh` (L6/L8), `testbed/benign.sh` (L7),
+`testbed/perf.sh` (L9), `testbed/soak.sh 15` (L10), `testbed/matrix/run.sh` and
+`MATRIX_VM=oxmoat-debian12|oxmoat-rocky9 testbed/matrix/run.sh current` (L11). Coverage is
+`cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85` and runs in `verify.sh`
+(skippable with `--skip-coverage`). The table-driven L6 matrix is `run_attach_matrix()` in
+`testbed/vm-test.sh`: files/exec rungs `lsm|fentry|kprobe`, syscall transports `rawtp|tp`, modes
+`audit|enforce`, break-glass where the rung blocks, each asserting its positive event and the
+absence of collateral blocks; `verify.sh` runs the whole table with both binaries.
 
 ---
 
@@ -663,8 +679,14 @@ for LSM runs in a nested VM with `vmtest`/`virtme-ng`; observe-only integration 
 11. **M9 policies & enforcement**: Tetragon `TracingPolicy` subset + translation report +
     corpus (§15), Tetragon event format (§15.4), `AgentConfig`, per-rule enforcement ladder with
     `fmod_ret` (§16).
-12. **M10 test expansion**: §12.1 layers L2–L11 for everything built so far, `TEST-MATRIX.md`,
-    coverage gate, compat (32-bit) bypass tests, x86_64 QEMU VM.
+12. **M10 test expansion (done)**: §12.1 layers L2–L11 for everything built so far:
+    `proptest` properties, a `fuzz/` cargo-fuzz crate (policy/HTTP/decode/BTF) with checked-in
+    corpora, golden files (Tetragon reports, both event formats, `policy compile`, Helm render),
+    a table-driven vm-test matrix (feature × forced rung × mode, both binaries), `testbed/benign.sh`,
+    `fault-*` scenarios, `testbed/perf.sh`, `testbed/soak.sh`, the 7-kernel + Debian 12 + Rocky 9
+    matrix, the `e2e-x86_64` CI job with an ia32 compat helper, `testbed/TEST-MATRIX.md` +
+    `check-matrix.sh`, and the `oxmoat-core ≥ 85 %` line-coverage gate. There is no x86_64/QEMU
+    VM on the Apple Silicon host; CI replaces it (DESIGN §23).
 13. **M11 detection features**: process snapshot & drift (§20), container escape (§21), listening
     ports (§22), modes model (§16.1).
 14. **M12 multi-arch & footprint**: §23 items, §24 memory budget changes, cgroup egress/device
@@ -699,6 +721,24 @@ the best available attach method per feature**, never hard-fail because one mech
 Probe results are cached for the process lifetime and printed by `oxmoat doctor` as a table,
 logged at startup (`info`, one structured line per capability), and emitted once as an
 `agent` event `{"kind":"agent","msg":"capabilities",...}`.
+
+**Implementation note (M10).** A load is not proof of attach. On arm64 Debian 12 (6.1) and
+Ubuntu mainline 6.3 the probe used to report `bpf_lsm`/`fentry` available because their programs
+*loaded*; the first real hook attach then returned ENOTSUPP (524) and the agent ran with zero file
+programs while `/readyz` said healthy. `oxmoat/src/attach_probe.rs` now try-loads **and
+try-attaches** a trivial `r0 = 0; exit` program for each trampoline rung (LSM, fentry,
+`BPF_MODIFY_RETURN`), detaches it, and only then sets `bpf_lsm_active`/`fentry`/`fmod_ret`. Version
+tables remain as explanations in the `doctor` detail, never as the authority. Symbol tables can be
+hidden from a sandboxed unit (`kernel.kptr_restrict`, systemd `ProtectKernelTunables`), so fentry
+and fmod_ret are not gated on `kallsyms`; kprobe availability is `kprobe_events` plus the loader's
+per-hook attach result. The loader repeats
+the check per feature: a failed rung falls down the ladder (files/exec `lsm → fentry → kprobe`,
+enforcement `lsm → fmod_ret → kprobe override → kill-only`), the feature is marked degraded with
+the reason, and if **no** rung attaches it is `unavailable`: `AttachPlan.unavailable` and
+`.attached` are in `/readyz`, `oxmoat_feature_programs{feature}` is in `/metrics`, and readiness
+fails instead of reporting a blind agent. `OXMOAT_FORCE_CAPS=btf=off,lsm=off,ringbuf=off,uprobes=off`
+simulates missing features for the L8 scenarios (it can only disable). `doctor --load-all` skips
+`syscall_block_kprobe` when `bpf_override_return` is unavailable instead of reporting a load failure.
 
 **Implementation note (M3.5).** The pure text parsers live in `oxmoat-core::caps`; `probe.rs`
 supplies the file contents and does the cheap filesystem checks. Where a *try-load* probe is
@@ -756,8 +796,12 @@ Rules:
   logged). Records are still built inside a ring-buffer reservation to stay off the BPF stack.
   **Deviation:** aya 0.16 offers no way to replace a map's *type* before load, so the not-yet-
   rewritten `RINGBUF` map definition still makes the object fail to load on kernels <5.8; the
-  map-definition rewrite promised above remains open (see the TODO in the final report). On the
-  supported baseline (≥5.15) the ring buffer is always present.
+  map-definition rewrite promised above remains open. On the supported baseline (≥5.15) the ring
+  buffer is always present. **M10:** the `PerfEventArray` reader exists, but on the tested kernels
+  `bpf_perf_event_output` returns `-ENOENT` for the current CPU (no ring buffer is allocated for
+  the software BPF-output event), so the loader refuses to start with an explicit error when the
+  probe reports no ring buffer instead of running blind. The L8 `fault-missing-ringbuf` scenario
+  asserts that refusal and that no program leaks.
 
 ### 14.4 Testing
 - `oxmoat-core::caps` has table-driven unit tests: a matrix of synthetic `Capabilities`
@@ -1015,10 +1059,18 @@ with the golden file. `deploy/k8s` is generated from the chart's default render.
 - `testbed/verifier-report.sh` → `oxmoat doctor --load-all`: loads every program variant
   **without attaching** and prints verifier-processed instruction counts and stack usage per
   program; used to prove every program verifies on each matrix kernel (§SAFETY).
+- `testbed/TEST-MATRIX.md` + `testbed/check-matrix.sh`: feature IDs → test IDs per layer; the
+  checker fails when a DESIGN feature ID has no row (CI + `verify.sh`).
+- `testbed/fuzz.sh`, `testbed/benign.sh`, `testbed/perf.sh`, `testbed/soak.sh`,
+  `testbed/x86_64-compat.sh`: L3/L7/L9/L10 and the ia32 compat test (CI).
 
 ### 19.1 Kernel matrix (implemented)
-`testbed/matrix/` runs the static binary on **5.15, 6.3, 6.5, 6.7 and 7.0** (Ubuntu mainline arm64
-builds, sha256-verified against the mainline `CHECKSUMS`), plus the dev VM's 6.8:
+`testbed/matrix/targets.txt` defines the deduplicated six-target test bed: Ubuntu 22.04 (5.15,
+oldest supported), Debian 12 (6.1), Ubuntu 24.04 (6.8) with BPF LSM **and** without it, Rocky 10
+(6.12), Amazon Linux 2023 (6.18) and Ubuntu 26.04 (7.0). `testbed/matrix/run-targets.sh` starts
+one VM at a time, runs `run.sh` against it, and stops it again. Mainline point releases between
+those lines are duplicates and were removed from `kernels.txt`. The previous mainline entries
+(6.3/6.5/6.7) remain selectable in the `oxmoat-matrix` VM via `boot-kernel.sh` if installed:
 - `matrix.yaml`: one Lima VM `oxmoat-matrix` (Ubuntu 24.04 userland, BPF LSM on the cmdline of every
   kernel) with the repository mounted **read-only**; nothing run there can modify the source tree.
 - `install-kernels.sh` installs the kernels listed in `kernels.txt` (idempotent); `boot-kernel.sh`
@@ -1036,25 +1088,25 @@ builds, sha256-verified against the mainline `CHECKSUMS`), plus the dev VM's 6.8
 | 6.8 | 36 | — | max 870,776 processed instructions (87 % of the budget). |
 | 7.0 | 35 | `inode_rename_lsm` | exceeded 1,000,000 processed instructions (E2BIG): the container path walk, prefix hashing and 64-rule loop were inlined twice (old and new dentry). |
 
-**After M9** (`doctor --load-all`, static binary; the 47 programs include the 11 fmod_ret
-shells):
+**After M10** (`doctor --load-all`, static binary, `testbed/matrix/run-targets.sh`; the 47
+programs include the 11 fmod_ret shells):
 
-| Kernel | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL |
+| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL |
 |---|---|---|---|
-| 5.15 | 17 / 20 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 9 / 12 / 0 |
-| 6.3 | 17 / 20 / 0 | 150,934 (15 %) | 9 / 12 / 0 |
-| 6.5 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
-| 6.7 | 47 / 0 / 0 | 263,845 (26 %) | 21 / 0 / 0 |
-| 7.0 | 47 / 0 / 0 | 386,790 (39 %) | 21 / 0 / 0 |
-| stock 6.8 (lsm=bpf) | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 |
-| stock-nolsm (no bpf in lsm=) | 36 / 11 / 0 | 260,444 (26 %) | 14 / 7 / 0 |
-| 6.8 dev VM | 47 / 0 / 0 | 260,446 (26 %) | 21 / 0 / 0 (release + static) |
+| Ubuntu 22.04 5.15 | 16 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 25 / 21 / 0 |
+| Debian 12 6.1 | 16 / 21 / 0 | 313,526 (31 %) | 25 / 21 / 0 |
+| Ubuntu 24.04 6.8 (`lsm=bpf`) | 47 / 0 / 0 | 261,082 (26 %) | 46 / 0 / 0 |
+| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 36 / 11 / 0 | 261,080 (26 %) | 34 / 12 / 0 |
+| Rocky 10 6.12 | 46 / 1 / 0 | 363,641 (36 %) | 45 / 6 / 0 |
+| Amazon Linux 2023 6.18 | 47 / 0 / 0 | 385,181 (39 %) | 44 / 2 / 0 |
+| Ubuntu 26.04 7.0 | 36 / 11 / 0 | 386,672 (39 %) | 34 / 12 / 0 |
+| 6.8 dev VM | 47 / 0 / 0 | 261,082 (26 %) | 46 / 0 / 0 (release + static) |
 
-The 20 skips on 5.15 and 6.3 are predicted by the probe: all LSM, fentry and fmod_ret variants
-(no arm64 trampolines before 6.0; Ubuntu mainline 6.3 returns ENOTSUPP because of
-`CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS`). The plan selects `files=kprobe`, `exec=tracepoint`,
-`syscalls=raw_tp` (and no override rung), and the vm-test reports exactly those scenarios as SKIP
-with the missing feature, instead of FAIL.
+The 21 skips on 5.15/5.14 and Debian 6.1 are predicted by the try-attach probe: all LSM, fentry
+and fmod_ret variants (no arm64 trampolines before 6.0, and Debian's 6.1 returns ENOTSUPP). The
+plan selects `files=kprobe`, `exec=tracepoint`, `syscalls=raw_tp` (and no override rung), and
+vm-test reports exactly those scenarios as SKIP with the missing feature, instead of FAIL. The
+`stock-nolsm` 12 skips are the LSM-only scenarios.
 
 What changed (verified by `oxmoat/tests/ebpf_object.rs` for the global-subprog invariant):
 
@@ -1223,8 +1275,12 @@ the design:
 8. **Big-endian aarch64** is rejected by `doctor` with a clear message (object is `bpfel`).
 9. **Multi-arch delivery**: one image manifest (amd64+arm64) built natively on both CI runners;
    static musl binaries for both; Helm chart has no arch pinning.
-10. **Verification gap (reverse)**: x86_64 kernel paths (`__x64_sys_*`, x86 `pt_regs`, ia32) have never
-    run. CI x86 runners run the observe e2e subset; a Lima QEMU x86_64 VM runs LSM/enforce scenarios.
+10. **Verification gap (reverse)**: x86_64 kernel paths (`__x64_sys_*`, x86 `pt_regs`, ia32) are
+    covered by the M10 `e2e-x86_64` GitHub Actions job (real x86_64 kernel): static build,
+    `doctor`, `doctor --load-all`, capability-aware `vm-test` and an ia32 compat helper. The Apple
+    Silicon host cannot run a QEMU x86 VM, so CI is the x86_64 authority. The ia32 helper
+    (`gcc -m32 -static`, `int 0x80` path) is expected-fail until compat detection/tables are
+    implemented; it prints `EXPECTED-FAIL` with this DESIGN reference instead of silently passing.
     The kernel matrix includes Ubuntu 22.04 arm64 (5.15, no trampoline), a 64K-page kernel
     (Rocky 9 `kernel-64k`), and x86_64.
 11. **Performance** is measured on real ARM server hardware (e.g. one Graviton instance) as well as

@@ -108,3 +108,25 @@ Measured result: **51.3 MiB glibc / 14.3 MiB static, flat under load** — the 6
 
 Numbers in this file are updated each time they are re-measured. DESIGN.md §11.1 and §24.1 hold the
 design rationale.
+
+## 6. Performance and soak (M10)
+
+`testbed/perf.sh` (6.8 aarch64, glibc release, 4 CPUs, median of 5 runs; `syscall` =
+200k `getpid`, `open` = 200k open/close, `exec` = 300 fork+exec+wait):
+
+| Benchmark | Baseline | With agent | Overhead |
+|---|---|---|---|
+| syscall loop | measured per run | measured per run | **+7.0 %** |
+| open/close loop | measured per run | measured per run | **+42.3 %** |
+| fork+exec loop | measured per run | measured per run | **−10.0 %** (noise) |
+
+Event throughput: **22,377 events/s**, 0 ring-buffer drops. Agent at the time of the run:
+51.4 MiB RSS + 3.0 MiB BPF memlock = **54.6 MiB**. The `open` micro-benchmark exceeds the 5 %
+budget because every `security_file_open` call runs the LSM hook (inode/dev map lookup) even for
+unwatched files; the number is reported as measured, not tuned. The syscall loop is +7 % for the
+same reason (one `sys_enter` program call per syscall). Absolute overhead per operation is in the
+low hundreds of nanoseconds; the real workload test is `testbed/benign.sh`.
+
+`testbed/soak.sh 15` (15 min, 4 KiB pages, 101 samples): RSS +720 KiB, fds +0, BPF memlock +0
+between the first and second half medians; **0 drops** at the nominal rate; no restart. Verdict:
+plateau (well inside the ±2 MiB allocator variance), no leak.

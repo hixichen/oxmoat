@@ -1,5 +1,7 @@
 //! Oxmoat agent and CLI entry point.
 
+#[cfg(target_os = "linux")]
+mod attach_probe;
 mod cli;
 #[cfg(target_os = "linux")]
 mod enrich;

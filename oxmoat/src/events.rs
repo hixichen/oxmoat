@@ -319,6 +319,10 @@ impl Handler {
             session.message = Some("interactive shell started under sshd".to_owned());
             self.write_event(&session)?;
         }
+        // An exec seen at the LSM `bprm_check` hook fires before the new image is installed,
+        // so the /proc snapshot taken above can still describe the old image (comm/cmdline of
+        // e.g. `env` before it execs `cat`). Drop it; the next event re-reads /proc.
+        self.enricher.forget(pid);
         Ok(())
     }
 

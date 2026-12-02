@@ -431,3 +431,109 @@ files:
         oxmoat_common::file_op::TRUNCATE
     );
 }
+
+#[test]
+fn every_validation_error_path_is_reported() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "apiVersion",
+            "apiVersion: oxmoat.dev/v0\nkind: Policy\n",
+            "unsupported apiVersion",
+        ),
+        (
+            "kind",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: TracingPolicy\n",
+            "unsupported kind",
+        ),
+        (
+            "empty output",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\noutput: []\n",
+            "at least one sink",
+        ),
+        (
+            "relative output file",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\noutput:\n  - file: relative.log\n",
+            "absolute",
+        ),
+        (
+            "duplicate names",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: same\n    paths: [\"/a\"]\n    ops: [read]\n    action: observe\n  - name: same\n    paths: [\"/b\"]\n    ops: [read]\n    action: observe\n",
+            "duplicate",
+        ),
+        (
+            "empty syscalls",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nsyscalls:\n  rules:\n    - name: r\n      syscalls: []\n      action: observe\n",
+            "must not be empty",
+        ),
+        (
+            "arg index",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nsyscalls:\n  rules:\n    - name: r\n      syscalls: [ptrace]\n      action: observe\n      arg:\n        index: 6\n        operator: equal\n        value: 1\n",
+            "out of range",
+        ),
+        (
+            "empty paths",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: []\n    ops: [read]\n    action: observe\n",
+            "paths must not be empty",
+        ),
+        (
+            "duplicate path",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/a\", \"/a\"]\n    ops: [read]\n    action: observe\n",
+            "duplicate path",
+        ),
+        (
+            "invalid glob",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/[abc\"]\n    ops: [read]\n    action: observe\n",
+            "invalid glob",
+        ),
+        (
+            "empty ops",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/a\"]\n    ops: []\n    action: observe\n",
+            "ops",
+        ),
+        (
+            "relative allow_exe",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/a\"]\n    ops: [read]\n    action: observe\n    allow_exe: [kube-apiserver]\n",
+            "absolute",
+        ),
+        (
+            "allow and match exe",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/a\"]\n    ops: [read]\n    action: observe\n    allow_exe: [/bin/a]\n    match_exe: [/bin/b]\n",
+            "cannot be combined",
+        ),
+        (
+            "relative match_exe",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/a\"]\n    ops: [read]\n    action: observe\n    match_exe: [bin/b]\n",
+            "absolute",
+        ),
+        (
+            "invalid exclude glob",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nfiles:\n  - name: f\n    paths: [\"/a\"]\n    ops: [read]\n    action: observe\n    exclude_paths: [\"/[bad\"]\n",
+            "invalid glob",
+        ),
+        (
+            "container prefix glob",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\ncontainerPaths:\n  - name: c\n    prefixes: [\"/usr/*\"]\n    ops: [write]\n    action: observe\n",
+            "literal; globs are not supported",
+        ),
+        (
+            "container empty prefixes",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\ncontainerPaths:\n  - name: c\n    prefixes: []\n    ops: [write]\n    action: observe\n",
+            "prefixes",
+        ),
+        (
+            "unknown yaml field",
+            "apiVersion: oxmoat.dev/v1alpha1\nkind: Policy\nunknownField: true\n",
+            "unknown field",
+        ),
+    ];
+    for (name, yaml, expected) in cases {
+        let err = Policy::from_yaml_str(yaml)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: expected an error"))
+            .to_string();
+        assert!(
+            err.contains(expected),
+            "{name}: error {err:?} does not contain {expected:?}"
+        );
+    }
+}

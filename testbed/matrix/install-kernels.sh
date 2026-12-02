@@ -21,6 +21,14 @@ for d in "${dirs[@]}"; do [ -d "$d" ] || continue; /bin/run-parts "${opts[@]}" "
 SHIM
   chmod 0755 /usr/local/sbin/run-parts
 fi
+# /boot on the Ubuntu cloud image is 891 MB; with MODULES=most each mainline initramfs is ~68 MB
+# and a dozen kernels do not fit. Every matrix kernel boots the same virtual hardware, so only the
+# modules that hardware needs (MODULES=dep, ~1/3 the size) are packed. Regenerate once if changed.
+conf=/etc/initramfs-tools/conf.d/oxmoat-matrix.conf
+if [ "$(cat "$conf" 2>/dev/null)" != "MODULES=dep" ]; then
+  echo "MODULES=dep" > "$conf"
+  update-initramfs -u -k all
+fi
 grep -vE '^\s*(#|$)' "$here/kernels.txt" | while read -r ver dir; do
   [ "$dir" = - ] && continue   # distro kernel (e.g. stock / stock-nolsm): nothing to download
   if dpkg-query -W -f="${Status}" "linux-image-unsigned-${ver}.0-*-generic" 2>/dev/null | grep -q "install ok installed"; then

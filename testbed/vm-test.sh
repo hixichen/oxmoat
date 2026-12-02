@@ -564,11 +564,17 @@ start_agent() {
     "$BIN" run "$@" >"$events" 2>"$log" &
   PID=$!
   AGENT_PID=""
-  for _ in $(seq 1 100); do
+  # Startup verifies every planned program; on a 2-vCPU x86_64 runner
+  # `doctor --load-all` alone takes ~9 s. The deadline is generous, and the
+  # measured time is printed so a slow-startup regression stays visible.
+  local startup_limit="${OXMOAT_STARTUP_SECS:-60}" started_ns
+  started_ns="$(date +%s%N)"
+  for _ in $(seq 1 $((startup_limit * 10))); do
     if [ -z "$AGENT_PID" ] && [ -s "$pidfile" ]; then
       AGENT_PID="$(cat "$pidfile")"
     fi
     if grep -q "oxmoat started" "$log" 2>/dev/null; then
+      echo "==> [$name] agent started in $(( ($(date +%s%N) - started_ns) / 1000000 )) ms"
       return 0
     fi
     # The agent runs as root, so only `sudo kill -0` can probe it; a plain
@@ -582,7 +588,7 @@ start_agent() {
     fi
     sleep 0.1
   done
-  echo "[$name] agent did not report startup within 10s; log:" >&2
+  echo "[$name] FAIL: agent did not report startup within ${startup_limit}s; log:" >&2
   cat "$log" >&2
   exit 1
 }

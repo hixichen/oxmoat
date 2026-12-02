@@ -4,11 +4,11 @@
  * Built with `gcc -m32 -static`. It forks a child and PTRACE_ATTACHes it via
  * the i386 `int 0x80` ABI (__NR_ptrace = 26). Oxmoat supports 64-bit
  * workloads only: the guard treats this task as anomalous and, in enforce
- * mode, denies the syscall at the syscall LSM/fmod_ret hook. There is no
- * per-number compat table.
+ * mode, `sys_enter` sends SIGKILL on the first compat syscall (the LSM hook
+ * may also deny it). There is no per-number compat table.
  *
- * Exit status: 0 = the attach succeeded (not blocked), 3 = EPERM (blocked),
- * 4 = any other error.
+ * Exit status: 0 = the attach succeeded (audit), 3 = EPERM (blocked before
+ * the kill landed), 137 = SIGKILL (normal enforce outcome), 4 = other error.
  */
 #include <errno.h>
 #include <signal.h>

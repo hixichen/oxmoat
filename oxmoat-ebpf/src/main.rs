@@ -20,12 +20,7 @@ mod enforce_core;
 #[cfg(target_arch = "bpf")]
 mod exec;
 #[cfg(target_arch = "bpf")]
-mod exec_core;
-#[cfg(target_arch = "bpf")]
-mod file;
-#[cfg(target_arch = "bpf")]
-mod file_core;
-#[cfg(target_arch = "bpf")]
+#[allow(dead_code)] // shared with the fmod_ret object
 mod helpers;
 #[cfg(target_arch = "bpf")]
 mod ssh;

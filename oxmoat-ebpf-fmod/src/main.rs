@@ -15,7 +15,7 @@
 #[cfg(target_arch = "bpf")]
 mod enforce_core;
 #[cfg(target_arch = "bpf")]
-mod exec_core;
+mod exec_bprm;
 #[cfg(target_arch = "bpf")]
 mod file_core;
 #[cfg(target_arch = "bpf")]

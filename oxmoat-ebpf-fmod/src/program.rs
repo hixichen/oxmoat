@@ -108,7 +108,7 @@ pub fn inode_setattr_fmod_idmap(ctx: LsmContext) -> i32 {
 #[lsm(hook = "bprm_check_security")]
 #[inline(always)]
 pub fn bprm_check_fmod(ctx: LsmContext) -> i32 {
-    crate::helpers::verdict(crate::exec_core::emit_bprm_exec(
+    crate::helpers::verdict(crate::exec_bprm::emit_bprm_exec(
         ctx.arg::<u64>(0) as *const u8,
         event_source::FMOD_RET,
         ctx.as_ptr(),

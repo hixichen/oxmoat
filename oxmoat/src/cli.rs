@@ -72,8 +72,20 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Run kernel-side self-tests (Linux only).
+    Selftest {
+        #[command(subcommand)]
+        command: SelftestCommand,
+    },
     /// Print the version.
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum SelftestCommand {
+    /// Load the CO-RE object and drive `sys_enter_raw` through
+    /// `BPF_PROG_TEST_RUN` (DESIGN §19).
+    Bpf,
 }
 
 #[derive(Debug, clap::Args)]
@@ -133,6 +145,10 @@ struct RunArgs {
     /// Learning window for `--baseline learn=...` (e.g. `24h`, `30m`).
     #[arg(long, value_name = "DURATION")]
     learn_for: Option<String>,
+    /// External kernel BTF file used for CO-RE relocations and offset
+    /// resolution instead of `/sys/kernel/btf/vmlinux` (BTFHub layout).
+    #[arg(long, value_name = "FILE")]
+    btf: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -250,6 +266,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Snapshot { output, json } => snapshot_command(&output, json),
         Command::Ports { json } => ports_command(json),
         Command::Audit { command } => audit_command(command),
+        Command::Selftest { command } => selftest_command(command),
         Command::Version => {
             println!("oxmoat {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -310,6 +327,8 @@ pub struct RunSettings {
     pub ports_allow: Vec<oxmoat_core::config::PortAllow>,
     pub escape: oxmoat_core::detect::container_escape::ContainerEscape,
     pub baseline: Option<BaselineSetting>,
+    /// External kernel BTF (`--btf`) for CO-RE relocations and offsets.
+    pub btf: Option<PathBuf>,
     /// Cgroup egress/device rules (DESIGN §24.3).
     pub cgroup: oxmoat_core::cgroup::CompiledCgroup,
 }
@@ -480,6 +499,7 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
             Some(spec) => Some(parse_baseline(spec, args.learn_for.as_deref())?),
             None => None,
         },
+        btf: args.btf.clone(),
         cgroup,
     };
     tracing::info!(
@@ -550,6 +570,25 @@ fn parse_baseline(spec: &str, learn_for: Option<&str>) -> Result<BaselineSetting
             })
         }
         other => anyhow::bail!("invalid --baseline mode {other:?} (expected detect or learn)"),
+    }
+}
+
+fn selftest_command(command: SelftestCommand) -> Result<()> {
+    let SelftestCommand::Bpf = command;
+    #[cfg(target_os = "linux")]
+    {
+        let failures = crate::selftest::run()?;
+        if failures > 0 {
+            anyhow::bail!("{failures} bpf selftest case(s) failed");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::bail!(
+            "`oxmoat selftest` requires Linux; this build targets {}",
+            std::env::consts::OS
+        )
     }
 }
 

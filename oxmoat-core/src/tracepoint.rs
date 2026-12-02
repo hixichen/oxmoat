@@ -125,8 +125,10 @@ fn parse_number(value: &str, declaration: &str) -> Result<Option<u32>, FormatErr
         .map_err(|_| FormatError::Malformed(declaration.to_owned()))
 }
 
-/// Build the `TP_OFFSETS` payload from the `sched_process_exec` and
-/// `sched_process_fork` formats of the running kernel.
+/// Build the `TP_OFFSETS` payload from the `sched_process_fork` format of the
+/// running kernel. The `sched_process_exec` format is validated but no offset
+/// is stored: the CO-RE C object reads `__data_loc_filename` with a relocation
+/// (DESIGN §25).
 pub fn tp_offsets(exec: &Format, fork: &Format) -> Result<TpOffsets, FormatError> {
     let filename = exec
         .field("filename")
@@ -144,7 +146,6 @@ pub fn tp_offsets(exec: &Format, fork: &Format) -> Result<TpOffsets, FormatError
     let parent_pid = fork.field("parent_pid");
 
     Ok(TpOffsets {
-        exec_filename_loc: filename.offset,
         fork_parent_comm: parent_comm
             .filter(|field| !field.is_data_loc)
             .map_or(0, |field| field.offset),
@@ -160,25 +161,7 @@ pub fn tp_offsets(exec: &Format, fork: &Format) -> Result<TpOffsets, FormatError
             0
         },
         fork_child_pid: child_pid.offset,
-        // Filled by `sys_enter_offsets` when the fallback tracepoint is used.
-        sys_enter_id: 0,
-        sys_enter_args: 0,
     })
-}
-
-/// Offsets of the `raw_syscalls/sys_enter` record fields used by the
-/// tracepoint fallback when `raw_tp/sys_enter` is unavailable (DESIGN §14.2).
-pub fn sys_enter_offsets(format: &Format) -> Result<(u32, u32), FormatError> {
-    let id = format.field("id").ok_or(FormatError::MissingField("id"))?;
-    let args = format
-        .field("args")
-        .ok_or(FormatError::MissingField("args"))?;
-    if args.size < 8 {
-        return Err(FormatError::Malformed(
-            "raw_syscalls/sys_enter args is not an array of 64-bit values".to_owned(),
-        ));
-    }
-    Ok((id.offset, args.offset))
 }
 
 #[cfg(test)]
@@ -237,14 +220,11 @@ mod tests {
         assert_eq!(
             old,
             TpOffsets {
-                exec_filename_loc: 8,
                 fork_parent_comm: 8,
                 fork_parent_pid: 24,
                 fork_child_comm: 28,
                 fork_child_comm_loc: 0,
                 fork_child_pid: 44,
-                sys_enter_id: 0,
-                sys_enter_args: 0,
             }
         );
 
@@ -256,14 +236,11 @@ mod tests {
         assert_eq!(
             new,
             TpOffsets {
-                exec_filename_loc: 8,
                 fork_parent_comm: 0,
                 fork_parent_pid: 12,
                 fork_child_comm: 0,
                 fork_child_comm_loc: 16,
                 fork_child_pid: 20,
-                sys_enter_id: 0,
-                sys_enter_args: 0,
             }
         );
     }
@@ -303,30 +280,6 @@ mod tests {
         assert!(matches!(
             tp_offsets(&static_exec, &parse_format(FORK_5_15).unwrap()),
             Err(FormatError::NotDataLoc("filename"))
-        ));
-    }
-
-    #[test]
-    fn resolves_sys_enter_offsets() {
-        let text = "\
-name: sys_enter
-ID: 8
-format:
-	field:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;
-	field:unsigned char common_flags;\toffset:2;\tsize:1;\tsigned:0;
-	field:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
-
-	field:long id;\toffset:8;\tsize:8;\tsigned:1;
-	field:unsigned long args[6];\toffset:16;\tsize:48;\tsigned:0;
-";
-        let format = parse_format(text).unwrap();
-        assert_eq!(sys_enter_offsets(&format).unwrap(), (8, 16));
-
-        let mut missing = format.clone();
-        missing.fields.retain(|field| field.name != "args");
-        assert!(matches!(
-            sys_enter_offsets(&missing),
-            Err(FormatError::MissingField("args"))
         ));
     }
 

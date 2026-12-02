@@ -88,6 +88,8 @@ fi
 command -v cargo >/dev/null || { echo "error: cargo not on PATH" >&2; exit 1; }
 command -v rustup >/dev/null || { echo "error: rustup not on PATH" >&2; exit 1; }
 command -v bpf-linker >/dev/null || { echo "error: bpf-linker not on PATH (needed by aya-build)" >&2; exit 1; }
+command -v clang >/dev/null || { echo "error: clang not on PATH (needed for the CO-RE C object, DESIGN §25)" >&2; exit 1; }
+command -v bpftool >/dev/null || { echo "error: bpftool not on PATH (needed to statically link the Rust and C objects, DESIGN §25.3)" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "error: python3 not on PATH" >&2; exit 1; }
 command -v readelf >/dev/null || { echo "error: readelf not on PATH (binutils)" >&2; exit 1; }
 
@@ -134,7 +136,7 @@ echo "==> verifying the embedded eBPF object keeps .BTF"
 # after profile/flag changes, so probe newest-first for the bytes embedded in
 # the final binary.
 mapfile -t OBJECTS < <(
-  find "$TARGET_DIR/$TARGET/release/build" -path '*/out/oxmoat-ebpf' -type f \
+  find "$TARGET_DIR/$TARGET/release/build" -path '*/out/oxmoat-ebpf*' -type f \
     -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-
 )
 [ "${#OBJECTS[@]}" -gt 0 ] || {

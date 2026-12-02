@@ -24,7 +24,11 @@ use std::path::{Path, PathBuf};
 fn main() {
     emit_build_info();
     #[cfg(target_os = "linux")]
-    build_ebpf();
+    {
+        build_ebpf();
+        build_c_ebpf();
+        merge_objects();
+    }
     #[cfg(not(target_os = "linux"))]
     write_placeholder();
 }
@@ -222,6 +226,217 @@ fn build_ebpf() {
     }
 }
 
+/// Compile the CO-RE C object (`oxmoat-ebpf-c/src/*.bpf.c`) with clang.
+///
+/// `-g` is mandatory: the field/type relocations live in `.BTF.ext` and the
+/// kernel receives only the relocated instruction stream. The target arch is
+/// the agent target, matching `build_ebpf`; the BPF object is always
+/// little-endian (`-target bpf`).
+#[cfg(target_os = "linux")]
+fn build_c_ebpf() {
+    let manifest_dir = match std::env::var("CARGO_MANIFEST_DIR") {
+        Ok(value) => value,
+        Err(err) => {
+            println!("cargo::error=CARGO_MANIFEST_DIR is not set: {err}");
+            std::process::exit(1);
+        }
+    };
+    let out_dir = match std::env::var("OUT_DIR") {
+        Ok(value) => value,
+        Err(err) => {
+            println!("cargo::error=OUT_DIR is not set: {err}");
+            std::process::exit(1);
+        }
+    };
+    let root = Path::new(&manifest_dir).join("../oxmoat-ebpf-c");
+    let include = root.join("include");
+    println!("cargo:rerun-if-changed={}", root.join("src").display());
+    println!("cargo:rerun-if-changed={}", include.display());
+
+    let bpf_arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "__TARGET_ARCH_x86",
+        Ok("aarch64") => "__TARGET_ARCH_arm64",
+        other => {
+            println!(
+                "cargo::error=oxmoat-ebpf-c: unsupported target architecture {other:?} (only x86_64 and aarch64)"
+            );
+            std::process::exit(1);
+        }
+    };
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".to_owned());
+    let mut sources: Vec<PathBuf> = match std::fs::read_dir(root.join("src")) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("c")
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".bpf.c"))
+            })
+            .collect(),
+        Err(err) => {
+            println!("cargo::error=oxmoat-ebpf-c: reading src: {err}");
+            std::process::exit(1);
+        }
+    };
+    sources.sort();
+    for source in &sources {
+        let stem = source
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("program");
+        let output = Path::new(&out_dir).join(format!("oxmoat-c-{stem}"));
+        let status = std::process::Command::new(&clang)
+            .arg("-target")
+            .arg("bpf")
+            .arg("-O2")
+            .arg("-g")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Wshadow")
+            .arg("-Wpointer-arith")
+            .arg("-Wundef")
+            .arg("-Werror")
+            .arg(format!("-D{bpf_arch}"))
+            .arg("-I")
+            .arg(&include)
+            .arg("-c")
+            .arg(source)
+            .arg("-o")
+            .arg(&output)
+            .status();
+        match status {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                println!(
+                    "cargo::error=oxmoat-ebpf-c: clang failed for {} with {status}",
+                    source.display()
+                );
+                std::process::exit(1);
+            }
+            Err(err) => {
+                println!(
+                    "cargo::error=oxmoat-ebpf-c: cannot run `{clang}` ({err}); install clang/llvm (BPF target) or set CLANG"
+                );
+                std::process::exit(1);
+            }
+        }
+        strip_c_debug(&output);
+    }
+}
+
+/// Statically link the Rust and C objects into one BPF ELF.
+///
+/// libbpf's static linker (`bpftool gen object`) resolves the C object's map
+/// references to the Rust object's map definitions and merges the BTF, so the
+/// loader builds **one** object and both halves program against the same maps
+/// with no bpffs pin (DESIGN §25.3).
+///
+/// Two preparations are required:
+/// * aya-ebpf's `mem*` helpers stay in the ELF symbol table as GLOBAL even
+///   though their BTF linkage was rewritten to static; libbpf refuses a
+///   global symbol without matching BTF, so localize the symbol too.
+/// * the C map definitions are weak and deliberately use aya's mangled BTF
+///   type names (`aya_shared_maps.h`); the linker merges them with the Rust
+///   strong definitions.
+#[cfg(target_os = "linux")]
+fn merge_objects() {
+    let out_dir = match std::env::var("OUT_DIR") {
+        Ok(value) => value,
+        Err(err) => {
+            println!("cargo::error=OUT_DIR is not set: {err}");
+            std::process::exit(1);
+        }
+    };
+    let rust = Path::new(&out_dir).join("oxmoat-ebpf");
+    let merged = Path::new(&out_dir).join("oxmoat-ebpf-merged");
+    if let Err(err) = localize_elf_symbols(&rust) {
+        println!("cargo::error=oxmoat: {err}");
+        std::process::exit(1);
+    }
+    let mut c_objects: Vec<PathBuf> = match std::fs::read_dir(&out_dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("oxmoat-c-"))
+            })
+            .collect(),
+        Err(err) => {
+            println!("cargo::error=oxmoat: reading OUT_DIR: {err}");
+            std::process::exit(1);
+        }
+    };
+    c_objects.sort();
+    if c_objects.is_empty() {
+        println!("cargo::error=oxmoat: no CO-RE C object was built");
+        std::process::exit(1);
+    }
+    let mut command = std::process::Command::new("bpftool");
+    command.arg("gen").arg("object").arg(&merged).arg(&rust);
+    for object in &c_objects {
+        command.arg(object);
+    }
+    let status = command.status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            println!("cargo::error=oxmoat: `bpftool gen object` failed with {status}");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            println!(
+                "cargo::error=oxmoat: cannot run bpftool ({err}); install bpftool (libbpf-tools)"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Mark aya-ebpf's `mem*` helpers LOCAL in the ELF symbol table, matching the
+/// static linkage already written into `.BTF` by `localize_memory_builtins`.
+#[cfg(target_os = "linux")]
+fn localize_elf_symbols(object: &Path) -> Result<(), String> {
+    const SYMBOLS: &[&str] = &["memcpy", "memmove", "memset", "memcmp", "bcmp"];
+    for tool in ["llvm-objcopy", "objcopy"] {
+        let mut command = std::process::Command::new(tool);
+        for symbol in SYMBOLS {
+            command.arg(format!("--localize-symbol={symbol}"));
+        }
+        match command.arg(object).status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    Err("cannot localize mem* symbols (llvm-objcopy/objcopy missing)".to_owned())
+}
+
+/// Drop DWARF from the C object but keep `.BTF`/`.BTF.ext` (the relocations
+/// and line info the loader needs). The C object is 12× smaller; a missing
+/// objcopy is not fatal, the unstripped object still loads.
+#[cfg(target_os = "linux")]
+fn strip_c_debug(output: &Path) {
+    let temp = output.with_extension("unstripped");
+    for tool in ["llvm-objcopy", "objcopy"] {
+        let stripped = std::process::Command::new(tool)
+            .arg("--strip-debug")
+            .arg(output)
+            .arg(&temp)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if stripped && std::fs::rename(&temp, output).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
 /// Mark aya-ebpf's `mem*` implementations as static in `.BTF`.
 ///
 /// They are `#[no_mangle]` helpers in the aya-ebpf crate, so bpf-linker emits
@@ -337,9 +552,11 @@ fn write_placeholder() {
             std::process::exit(1);
         }
     };
-    let path = std::path::Path::new(&out_dir).join("oxmoat-ebpf");
-    if let Err(err) = std::fs::write(&path, []) {
-        println!("cargo::error=writing {}: {err}", path.display());
-        std::process::exit(1);
+    for name in ["oxmoat-ebpf", "oxmoat-ebpf-merged"] {
+        let path = std::path::Path::new(&out_dir).join(name);
+        if let Err(err) = std::fs::write(&path, []) {
+            println!("cargo::error=writing {}: {err}", path.display());
+            std::process::exit(1);
+        }
     }
 }

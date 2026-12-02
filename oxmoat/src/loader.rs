@@ -38,14 +38,10 @@ struct ProgramSpec {
     event: &'static str,
 }
 
-/// Process lifecycle tracepoints; `on_fork`/`on_exit` are always useful for
-/// session tracking, `on_exec` is only attached when it is the planned method.
+/// Process lifecycle tracepoints handled by the Rust object. `sched_process_exec`
+/// moved to the CO-RE C object (`oxmoat-ebpf-c`, DESIGN §25); fork/exit only
+/// read tracepoint fields and small headers, so they stay here.
 const TRACEPOINTS: &[ProgramSpec] = &[
-    ProgramSpec {
-        name: "on_exec",
-        category: "sched",
-        event: "sched_process_exec",
-    },
     ProgramSpec {
         name: "on_fork",
         category: "sched",
@@ -128,12 +124,12 @@ const FILE_HOOKS: &[FileHook] = &[
     },
 ];
 
-/// `bprm_check_security` exec variants.
+/// `bprm_check_security` exec variants in the CO-RE C object (DESIGN §25).
 const EXEC_BPRM_FUNCTION: &str = "security_bprm_check";
 const EXEC_BPRM_PROGRAMS: &[(Method, &str)] = &[
-    (Method::Lsm, "bprm_check_lsm"),
-    (Method::Fentry, "bprm_check_fentry"),
-    (Method::Kprobe, "bprm_check_kprobe"),
+    (Method::Lsm, "oxmoat_exec_lsm"),
+    (Method::Fentry, "oxmoat_exec_fentry"),
+    (Method::Kprobe, "oxmoat_exec_kprobe"),
 ];
 
 #[tracing::instrument(
@@ -255,12 +251,14 @@ pub fn run(
             "the BPF ring buffer is unavailable; the PerfEventArray fallback is not supported by this build (DESIGN §14.3)"
         );
     }
-    let mut ebpf = load_ebpf(&plan, ringbuf_bytes)?;
+    // One statically linked object holds the Rust programs and the CO-RE C
+    // programs (DESIGN §25.3).
+    let mut ebpf = load_ebpf(&plan, ringbuf_bytes, settings.btf.as_deref())?;
     // The parsed kernel BTF (6.8 MB on the test host) was dropped by
     // `load_ebpf`, but glibc keeps freed arena pages. Return them (DESIGN §24.1).
     trim_allocator();
 
-    let mut config = build_config(&compiled, ebpf_debug, &plan);
+    let mut config = build_config(&compiled, ebpf_debug, &plan, settings.btf.as_deref());
     trim_allocator();
     // Keep the map handles alive until the programs are loaded: map
     // relocations store the map file descriptors in the program instructions,
@@ -270,7 +268,6 @@ pub fn run(
     let tp_map = match write_tp_offsets(&mut ebpf) {
         Ok((offsets, map)) => {
             tracing::info!(
-                exec_filename_loc = offsets.exec_filename_loc,
                 fork_child_pid = offsets.fork_child_pid,
                 fork_child_comm_loc = offsets.fork_child_comm_loc,
                 "tracepoint offsets resolved"
@@ -314,6 +311,7 @@ pub fn run(
         &capabilities,
         &compiled,
         &mut enforcement_maps,
+        settings.btf.as_deref(),
     );
     if attached.path_chmod {
         // Exactly one `chmod` event: `inode_setattr` now skips mode-only
@@ -333,25 +331,26 @@ pub fn run(
             compile_downgrade(&mut compiled, "syscall enforcement hooks failed to attach");
         }
     }
-    // The 32-bit guard is denied only by the LSM/fmod_ret syscall shells (the
-    // per-rule override rung attaches to `__x64_sys_*`/`__arm64_sys_*`, which
-    // a compat task never enters). No hook attached -> alert-only.
+    // The head of the guard is `sys_enter`: in enforce mode it sends SIGKILL
+    // on the first compat syscall, whatever the other hooks are. The LSM /
+    // fmod_ret shells additionally deny the current operation; the native
+    // override rung can never see a compat task. No deny hook -> the task is
+    // still killed, but the current syscall may complete.
     config.compat_enforce_path = u8::from(attached.syscall_enforce_method == 1);
     let guard_method = match (config.compat_enforce_path, plan.syscalls_enforcement) {
         (1, Enforcement::FmodRet) => "fmod_ret",
         (1, _) => "lsm",
-        _ => "audit",
+        _ => "kill",
     };
     let guard_rule = compiled.compat_guard.rule.clone();
     compiled
         .enforce_methods
         .insert(guard_rule.clone(), guard_method.to_owned());
-    if config.compat_enforce_path == 0 {
+    if config.compat_enforce_path == 0 && compiled.compat_guard.mode == Mode::Enforce {
         tracing::warn!(
             rule = %guard_rule,
-            "no syscall enforcement hook is attached; 32-bit compat syscalls are alerted, not blocked"
+            "no syscall LSM/fmod_ret hook is attached; 32-bit compat tasks are killed from sys_enter, but the current syscall may complete"
         );
-        append_downgraded(&mut compiled, &[guard_rule]);
     }
     if !attached.syscall_downgraded.is_empty() {
         append_downgraded(&mut compiled, &attached.syscall_downgraded);
@@ -1113,8 +1112,13 @@ fn build_facts(
     })
 }
 
+/// Load the embedded object with the target BTF the operator selected.
+///
+/// `--btf <file>` feeds aya's CO-RE relocation step (the same blob user space
+/// uses for the remaining `KernelOffsets`); the default is the running
+/// kernel's `/sys/kernel/btf/vmlinux`.
 #[tracing::instrument(skip_all)]
-fn load_ebpf(plan: &AttachPlan, ringbuf_bytes: u32) -> Result<Ebpf> {
+fn load_ebpf(plan: &AttachPlan, ringbuf_bytes: u32, btf_path: Option<&Path>) -> Result<Ebpf> {
     let mut loader = EbpfLoader::new();
     let limits = oxmoat_core::limits::Limits::default();
     loader
@@ -1127,10 +1131,24 @@ fn load_ebpf(plan: &AttachPlan, ringbuf_bytes: u32) -> Result<Ebpf> {
         let entries = cpus.iter().copied().max().unwrap_or(0) + 1;
         loader.map_max_entries(consts::MAP_PERF_EVENTS, entries);
     }
+    let target_btf = match btf_path {
+        Some(path) => Some(
+            Btf::parse_file(path, object::Endianness::Little)
+                .with_context(|| format!("parsing --btf {}", path.display()))?,
+        ),
+        None => None,
+    };
+    if let Some(btf) = &target_btf {
+        loader.btf(btf);
+        tracing::info!(path = %btf_path.map_or_else(String::new, |p| p.display().to_string()), "using external BTF");
+    }
+    // One object: the Rust programs and the CO-RE C programs were statically
+    // linked at build time (`bpftool gen object`, DESIGN §25.3), so both halves
+    // share the same maps without a bpffs pin.
     loader
         .load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
-            "/oxmoat-ebpf"
+            "/oxmoat-ebpf-merged"
         )))
         .context("loading the embedded eBPF object")
 }
@@ -1297,6 +1315,7 @@ fn run_pump(
                 syscall_rate_limited = stats.syscall_rate_limited,
                 blocked = stats.blocked,
                 killed = stats.killed,
+                path_truncated = stats.path_truncated,
                 process_cache_entries = handler.cache_entries(),
                 "stats"
             );
@@ -1319,6 +1338,7 @@ fn read_stats(map: &PerCpuArray<MapData, u64>) -> KernelStats {
         cgroup_egress: counter(map, stats::CGROUP_EGRESS),
         cgroup_device: counter(map, stats::CGROUP_DEVICE),
         cgroup_denied: counter(map, stats::CGROUP_DENIED),
+        path_truncated: counter(map, stats::PATH_TRUNCATED),
     }
 }
 
@@ -1371,6 +1391,7 @@ pub struct AttachedFmod {
 /// Attach only the programs in `plan` (DESIGN §14.3). Each failure degrades
 /// that hook with a warning; the agent keeps running.
 #[tracing::instrument(skip_all)]
+#[allow(clippy::too_many_arguments)]
 fn attach_planned(
     ebpf: &mut Ebpf,
     plan: &mut AttachPlan,
@@ -1379,6 +1400,7 @@ fn attach_planned(
     capabilities: &Capabilities,
     compiled: &CompiledPolicy,
     maps: &mut EnforcementMaps,
+    btf_path: Option<&Path>,
 ) -> Attached {
     let mut attached = Attached {
         tracepoints: 0,
@@ -1395,22 +1417,34 @@ fn attach_planned(
     };
     if tracepoints_ready {
         for spec in TRACEPOINTS {
-            if spec.name == "on_exec" && plan.exec.method != Method::Tracepoint {
-                continue;
-            }
             match attach_tracepoint(ebpf, spec) {
-                Ok(()) => {
-                    attached.tracepoints += 1;
-                    if spec.name == "on_exec" {
-                        attached.exec += 1;
-                    }
-                }
+                Ok(()) => attached.tracepoints += 1,
                 Err(err) => tracing::warn!(
                     program = spec.name,
                     error = %format!("{err:#}"),
                     "tracepoint unavailable; skipping"
                 ),
             }
+        }
+    }
+    // `sched_process_exec` lives in the CO-RE C object (DESIGN §25). It reads
+    // the filename from the tracepoint record with a BTF relocation, so it
+    // does not need `TP_OFFSETS`.
+    if plan.exec.method == Method::Tracepoint {
+        const EXEC_TP: ProgramSpec = ProgramSpec {
+            name: "oxmoat_exec_tp",
+            category: "sched",
+            event: "sched_process_exec",
+        };
+        match attach_tracepoint(ebpf, &EXEC_TP) {
+            Ok(()) => {
+                attached.tracepoints += 1;
+                attached.exec += 1;
+            }
+            Err(err) => tracing::warn!(
+                error = %format!("{err:#}"),
+                "CO-RE exec tracepoint unavailable"
+            ),
         }
     }
 
@@ -1421,7 +1455,12 @@ fn attach_planned(
         || plan.exec_fmod
         || plan.syscalls_fmod;
     let btf = if needs_btf {
-        match Btf::from_sys_fs() {
+        let parsed = match btf_path {
+            Some(path) => Btf::parse_file(path, object::Endianness::Little)
+                .with_context(|| format!("parsing --btf {}", path.display())),
+            None => Btf::from_sys_fs().map_err(Into::into),
+        };
+        match parsed {
             Ok(btf) => Some(btf),
             Err(err) => {
                 tracing::warn!(error = %err, "kernel BTF unavailable; BTF-based hooks disabled");
@@ -1988,6 +2027,17 @@ fn attach_file_hooks(
                 if hook.hook == "path_chmod" {
                     path_chmod = true;
                 }
+                if hook.hook == "inode_setattr" {
+                    // The `mnt_idmap` arity is a kernel property; report the
+                    // variant that actually attached so the test bed can
+                    // assert the right signature was chosen (DESIGN §5.4).
+                    tracing::info!(
+                        variant = program,
+                        base,
+                        method = method.as_str(),
+                        "inode_setattr variant attached"
+                    );
+                }
             }
             Err(err) => tracing::warn!(
                 program,
@@ -2056,8 +2106,12 @@ fn attach_ssh_auth(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy
 fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy) -> usize {
     // No syscall rule and no observe entry: attaching `sys_enter` would add a
     // program invocation to every syscall for nothing. This was 36 ns/syscall
-    // in the M12 benchmark.
-    if compiled.syscall_filter.is_empty() {
+    // in the M12 benchmark. The one exception is the built-in 32-bit guard in
+    // enforce mode: it kills from `sys_enter` where compat is detected, so
+    // that tracepoint is required even with no user syscall rules.
+    let compat_kills = compiled.compat_guard.mode == Mode::Enforce
+        && compiled.compat_guard.action != RuleAction::Observe;
+    if compiled.syscall_filter.is_empty() && !compat_kills {
         return 0;
     }
     let result = match plan.syscalls.method {
@@ -2145,7 +2199,7 @@ impl FileHook {
     }
 }
 
-fn attach_exec_hook(ebpf: &mut Ebpf, method: Method, btf: Option<&Btf>) -> usize {
+fn attach_exec_hook(object: &mut Ebpf, method: Method, btf: Option<&Btf>) -> usize {
     let Some((_, program)) = EXEC_BPRM_PROGRAMS
         .iter()
         .find(|(planned, _)| *planned == method)
@@ -2159,11 +2213,11 @@ fn attach_exec_hook(ebpf: &mut Ebpf, method: Method, btf: Option<&Btf>) -> usize
     let result = match method {
         Method::Lsm => btf
             .ok_or_else(|| anyhow!("BTF unavailable"))
-            .and_then(|btf| attach_lsm(ebpf, btf, program, "bprm_check_security")),
+            .and_then(|btf| attach_lsm(object, btf, program, "bprm_check_security")),
         Method::Fentry => btf
             .ok_or_else(|| anyhow!("BTF unavailable"))
-            .and_then(|btf| attach_fentry(ebpf, btf, program, EXEC_BPRM_FUNCTION)),
-        Method::Kprobe => attach_kprobe(ebpf, program, EXEC_BPRM_FUNCTION),
+            .and_then(|btf| attach_fentry(object, btf, program, EXEC_BPRM_FUNCTION)),
+        Method::Kprobe => attach_kprobe(object, program, EXEC_BPRM_FUNCTION),
         _ => Err(anyhow!("no exec variant for {}", method.as_str())),
     };
     match result {
@@ -2251,9 +2305,15 @@ fn attach_kprobe(ebpf: &mut Ebpf, program_name: &str, function: &str) -> Result<
 }
 
 #[tracing::instrument(skip_all, fields(ebpf_debug))]
-fn build_config(compiled: &CompiledPolicy, ebpf_debug: bool, plan: &AttachPlan) -> Config {
+fn build_config(
+    compiled: &CompiledPolicy,
+    ebpf_debug: bool,
+    plan: &AttachPlan,
+    btf_path: Option<&Path>,
+) -> Config {
+    let kernel_btf = btf_path.unwrap_or_else(|| Path::new("/sys/kernel/btf/vmlinux"));
     let (offsets, setattr_lsm_base, setattr_probe_base, syscall_nr_offset) =
-        match btf::resolve_file(Path::new("/sys/kernel/btf/vmlinux")) {
+        match btf::resolve_file(kernel_btf) {
             Ok(resolution) => {
                 if !resolution.missing.is_empty() {
                     tracing::warn!(
@@ -2320,11 +2380,25 @@ fn build_config(compiled: &CompiledPolicy, ebpf_debug: bool, plan: &AttachPlan) 
         compat_enforce_path: 0,
         has_container_rules: u8::from(!compiled.container_path_rules.is_empty()),
         // The guard is built in: detect compat tasks whenever BTF gives us the
-        // flag. A missing offset disables detection and the doctor reports it.
-        compat_flag: if KernelOffsets::is_present(offsets.task_thread_info_flags) {
-            compiled.arch.compat_tif_flag()
-        } else {
-            0
+        // arch's field (x86 `thread_info.status`, aarch64 `thread_info.flags`).
+        // A missing field disables detection here and the doctor reports it;
+        // there is no fallback to another bit (x86 flags bit 17 is
+        // TIF_NOTIFY_SIGNAL, not TIF_IA32).
+        compat_flag: {
+            let offset = match compiled.arch.compat_field() {
+                oxmoat_core::syscalls::CompatField::Status => offsets.task_thread_info_status,
+                oxmoat_core::syscalls::CompatField::Flags => offsets.task_thread_info_flags,
+            };
+            if KernelOffsets::is_present(offset) {
+                compiled.arch.compat_bit()
+            } else {
+                tracing::warn!(
+                    arch = %compiled.arch,
+                    field = ?compiled.arch.compat_field(),
+                    "compat syscall detection unavailable: BTF is missing the thread_info field; the 32-bit guard is disabled"
+                );
+                0
+            }
         },
         syscall_nr_offset: if syscall_nr_offset == KernelOffsets::MISSING {
             0
@@ -2612,18 +2686,7 @@ fn write_tp_offsets(ebpf: &mut Ebpf) -> Result<(TpOffsets, Array<MapData, TpOffs
     let events = tracefs_events().ok_or_else(|| anyhow!("tracefs is not mounted"))?;
     let exec = read_format(&events, "sched", "sched_process_exec")?;
     let fork = read_format(&events, "sched", "sched_process_fork")?;
-    let mut offsets = tracepoint::tp_offsets(&exec, &fork)?;
-    match read_format(&events, "raw_syscalls", "sys_enter") {
-        Ok(format) => {
-            let (id, args) = tracepoint::sys_enter_offsets(&format)?;
-            offsets.sys_enter_id = id;
-            offsets.sys_enter_args = args;
-        }
-        Err(err) => tracing::debug!(
-            error = %err,
-            "raw_syscalls/sys_enter format unavailable; tracepoint fallback disabled"
-        ),
-    }
+    let offsets = tracepoint::tp_offsets(&exec, &fork)?;
     let map = ebpf
         .take_map(consts::MAP_TP_OFFSETS)
         .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_TP_OFFSETS))?;

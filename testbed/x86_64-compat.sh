@@ -7,7 +7,8 @@
 #
 # The helper forks and PTRACE_ATTACHes through the i386 `int 0x80` ABI. With a
 # policy that has no syscall rules of its own:
-#   * enforce mode -> the helper must get EPERM (status 3);
+#   * enforce mode -> `sys_enter` sends SIGKILL (status 137) and the agent
+#                     emits a `compat_syscall` event with action `killed`;
 #   * audit mode   -> the helper must succeed (status 0) and the agent must
 #                     emit a `compat_syscall` event for raw nr 26.
 #
@@ -46,8 +47,8 @@ if ! grep -qE 'compat_syscalls[[:space:]]+present' "$caps"; then
 fi
 # The guard is denied by the syscall LSM/fmod_ret shells. The override rung
 # attaches to the native wrappers, which a compat task never enters.
-if ! grep -qE '^\[ok\][[:space:]]+(bpf_lsm|fmod_ret)([[:space:]]|$)' "$caps"; then
-  echo "SKIP: no syscall LSM/fmod_ret hook; the guard is alert-only on this kernel"
+if ! grep -qE '^\[ok\][[:space:]]+compat_guard([[:space:]]|$)' "$caps"; then
+  echo "SKIP: BTF has no arch compat marker; the guard is disabled (DESIGN §23.2)"
   exit 0
 fi
 
@@ -69,18 +70,23 @@ stop_agent() {
   AGENT=""
 }
 
-# --- enforce: the compat ptrace must be denied -----------------------------
+# --- enforce: the first compat syscall kills the task ----------------------
 run_agent enforce "$WORK/enforce.jsonl"
 status=0
 "$WORK/ia32-ptrace" || status=$?
 stop_agent
 case "$status" in
-  3) : ;;
+  137) : ;;
   0) echo "FAIL: ia32 compat ptrace bypassed the guard in enforce mode" >&2
      exit 1 ;;
-  *) echo "FAIL: ia32 helper could not decide (status $status); see $WORK/agent-enforce.log" >&2
+  *) echo "FAIL: ia32 helper status $status (expected SIGKILL=137); see $WORK/agent-enforce.log" >&2
      exit 1 ;;
 esac
+if ! jq -e 'select(.kind == "compat_syscall" and .syscall_nr == 26
+      and .action == "killed")' "$WORK/enforce.jsonl" >/dev/null 2>&1; then
+  echo "FAIL: no compat_syscall event with action killed in enforce mode" >&2
+  exit 1
+fi
 
 # --- audit: same syscall is alerted, not blocked ---------------------------
 run_agent audit "$WORK/audit.jsonl"

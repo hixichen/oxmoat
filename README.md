@@ -23,7 +23,7 @@ security-relevant kernel activity and can block it using BPF LSM.
 | Listening-port inventory, wildcard flagging, `/ports` | ✅ | — |
 | Per-rule audit/enforce modes, root-only runtime switch, promotion report | ✅ | ✅ |
 | Per-container egress deny by CIDR/port and device deny, without BPF LSM (`AgentConfig egress:`/`devices:`) | ✅ sampled events + counters | ✅ (`cgroup/connect*`, `sendmsg*`, `cgroup/dev`) |
-| 32-bit compat syscall guard (built-in `builtin-no-32bit`: one `compat_syscall` event; no 32-bit model) | ✅ | ✅ where a syscall LSM/fmod_ret hook exists |
+| 32-bit compat syscall guard (`builtin-no-32bit`: one `compat_syscall` event; no 32-bit model) | ✅ | ✅ SIGKILL from `sys_enter`; an attached LSM/fmod_ret hook also denies the operation |
 
 Enforcement defaults to **audit mode** (`would_block: true` in events). It is switched on per rule or globally.
 
@@ -41,6 +41,15 @@ Enforcement defaults to **audit mode** (`would_block: true` in events). It is sw
 
 Run `oxmoat doctor` to check a node.
 
+**Build prerequisites** (not runtime): `clang`/`llvm` with the BPF target and
+`bpftool` (libbpf static linker). The struct-walking programs
+programs are written in C with real CO-RE (`oxmoat-ebpf-c/`, DESIGN §25) and are compiled
+by `oxmoat/build.rs` with `clang -target bpf -O2 -g` and linked with the Rust object by
+`bpftool gen object`; a missing clang/bpftool fails the Linux
+build with a clear error. The Rust eBPF object still needs nightly + `bpf-linker`. The
+checked-in reference `vmlinux.h` headers make the build hermetic; regenerate them with
+`oxmoat-ebpf-c/scripts/gen-vmlinux.sh` only when changing the reference kernels.
+
 ## Tested kernels and resource use
 
 Supported: **x86_64 and aarch64, 64-bit only** (little-endian). Other
@@ -57,11 +66,13 @@ Kernel matrix (`testbed/matrix/run-targets.sh`, aarch64, real distro/cloud kerne
 | Rocky 10 (6.12) | **51 PASS / 3 SKIP / 0 FAIL** (no `override_return`, no sshpass) |
 | Amazon Linux 2023 (6.18) | **52 PASS / 2 SKIP / 0 FAIL** (image has no podman/sshpass); cgroup egress enforced, device link not invoked (SKIP with reason) |
 | Ubuntu 26.04 (7.0) | no `lsm=bpf`: **43 PASS / 11 SKIP / 0 FAIL**, observe via fentry/kprobe, cgroup egress PASS |
-| x86_64 | CI `e2e (x86_64)` job (real x86_64 runner): static build, `doctor`, `doctor --load-all`, capability-aware vm-test and the `32-bit syscall guard` step (blocked in enforce, alerted in audit; SKIP when the kernel or hook is absent) |
+| x86_64 | CI `e2e (x86_64)` job (real x86_64 runner): static build, `doctor`, `doctor --load-all`, capability-aware vm-test and the `32-bit syscall guard` step (killed in enforce with `action: killed`, alerted in audit; SKIP when the kernel lacks compat) |
 
 The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
 reports the degraded feature, so these are coverage limits, not stability risks (see
-[SAFETY.md](SAFETY.md)).
+[SAFETY.md](SAFETY.md)). The CO-RE C programs (exec, file, syscall) load on every target (LSM/fentry
+variants are probe-skipped where trampolines are missing); `doctor --load-all` reports them as
+`c:oxmoat_exec_*` with 490–681 processed instructions.
 
 Memory (6.8, 4 CPUs, measured, flat under load): **13.1 MiB user RSS + 3.0 MiB kernel BPF maps =
 16.1 MiB** for the static binary, and **45.2 + 3.0 = 48.2 MiB** for the glibc build (glibc retains
@@ -83,13 +94,17 @@ Designed in [DESIGN.md](DESIGN.md); milestones through M12 are implemented:
 - **M12 (done)** 64-bit-only targets (x86_64/aarch64) with one blunt 32-bit syscall guard instead of compat tables (§23), footprint
   budget and hot-path cuts, cgroup egress/device enforcement for hosts without BPF LSM,
   `testbed/preflight.sh`, and the opt-in Tetragon comparison (§24).
+- **M13 (done)** real CO-RE in C for the struct-walking exec programs
+  (`oxmoat-ebpf-c`, §25): clang/`preserve_access_index` relocations, shared maps, `--btf`,
+  ABI drift test. File/syscall/fmod_ret stay on the Rust path.
 
 ## Build
 
 ```bash
 rustup toolchain install nightly --component rust-src
 cargo install bpf-linker            # 0.13.0; CI downloads the pinned prebuilt instead
-cargo build --release               # builds the eBPF object and embeds it in the agent
+sudo apt-get install -y clang llvm bpftool  # CO-RE C objects + static link (DESIGN §25)
+cargo build --release               # builds both eBPF objects and embeds them in the agent
 ```
 
 Fully static musl binaries (eBPF object embedded, `.BTF` retained for verifier logs):
@@ -353,8 +368,9 @@ devices:
 ```
 
 `oxmoat doctor` reports `cgroup_v2`, `compat_syscalls` (a warning-level note: the
-kernel accepts 32-bit syscalls; Oxmoat blocks/alerts them but does not model them),
-`page_size` and `byte_order`; `testbed/preflight.sh` gives the same picture read-only.
+kernel accepts 32-bit syscalls; Oxmoat kills/alerts them but does not model them),
+`compat_guard` (the arch's BTF compat marker was resolved), `page_size` and
+`byte_order`; `testbed/preflight.sh` gives the same picture read-only.
 
 See [SAFETY.md](SAFETY.md) and the [testbed](testbed/README.md) for the full
 safety argument and the verification commands.

@@ -189,6 +189,21 @@ impl<'a> Resolver<'a> {
             "flags",
             "task_struct.thread_info.flags",
         );
+        // x86-only: absent on aarch64, so it never lands in `missing`. The
+        // loader checks the field its own architecture needs and disables the
+        // guard (with a doctor WARN) instead of guessing.
+        self.offsets.task_thread_info_status = self
+            .structs
+            .get("task_struct")
+            .and_then(|def| def.members.get("thread_info"))
+            .copied()
+            .and_then(|base| {
+                self.structs
+                    .get("thread_info")
+                    .and_then(|def| def.members.get("status"))
+                    .and_then(|inner| base.checked_add(*inner))
+            })
+            .unwrap_or(KernelOffsets::MISSING);
         self.offsets.bprm_interp = self.field("linux_binprm", "interp", "linux_binprm.interp");
 
         self.offsets.nsproxy_mnt_ns = self.field("nsproxy", "mnt_ns", "nsproxy.mnt_ns");
@@ -615,7 +630,7 @@ mod tests {
         builder.add_struct("qstr", 16, &[("len", 4), ("name", 8)]);
         builder.add_struct("path", 16, &[("dentry", 8)]);
         builder.add_struct("iattr", 48, &[("ia_valid", 0)]);
-        builder.add_struct("thread_info", 32, &[("flags", 0)]);
+        builder.add_struct("thread_info", 32, &[("flags", 0), ("status", 16)]);
         builder.add_struct("linux_binprm", 128, &[("interp", 72)]);
         builder.finish()
     }
@@ -629,6 +644,7 @@ mod tests {
         assert_eq!(offsets.task_comm, 112);
         assert_eq!(offsets.task_flags, 120);
         assert_eq!(offsets.task_thread_info_flags, 0);
+        assert_eq!(offsets.task_thread_info_status, 16);
         assert_eq!(offsets.bprm_interp, 72);
         assert_eq!(offsets.nsproxy_mnt_ns, 0);
         assert_eq!(offsets.mnt_namespace_ns_inum, 8);

@@ -13,7 +13,8 @@ use oxmoat_core::verifier::{
 };
 use serde::Serialize;
 
-const OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/oxmoat-ebpf"));
+/// The statically linked Rust + CO-RE C object (DESIGN §25.3).
+const OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/oxmoat-ebpf-merged"));
 
 /// How many trailing verifier-log lines a failed load reports.
 const VERIFIER_LOG_LINES: usize = 15;
@@ -52,12 +53,19 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
 
     let mut reports = Vec::with_capacity(names.len());
     for name in names {
+        // C exec programs keep the `c:` prefix in the report so the origin of
+        // each CO-RE variant stays visible (DESIGN §25).
+        let report_name = if name.starts_with("oxmoat_exec_") {
+            format!("c:{name}")
+        } else {
+            name.clone()
+        };
         let kind = program_kind(&ebpf, &name);
         let target = attach_target(&name);
         let stack = sections.get(&name).and_then(|bytes| max_stack_bytes(bytes));
         let Some(requirement) = requirement(kind) else {
             reports.push(ProgramReport::skipped(
-                &name,
+                &report_name,
                 kind,
                 target,
                 "program type is not loaded by the agent",
@@ -65,7 +73,7 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
             continue;
         };
         if let Some(reason) = unsupported(capabilities, btf.is_some(), requirement) {
-            reports.push(ProgramReport::skipped(&name, kind, target, reason));
+            reports.push(ProgramReport::skipped(&report_name, kind, target, reason));
             continue;
         }
         // `bpf_override_return` is helper-level: on a kernel without
@@ -73,7 +81,7 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
         // though kprobes themselves work (Debian 12 cloud kernel).
         if name == "syscall_block_kprobe" && !capabilities.override_return {
             reports.push(ProgramReport::skipped(
-                &name,
+                &report_name,
                 kind,
                 target,
                 "bpf_override_return is unavailable (no CONFIG_BPF_KPROBE_OVERRIDE or trampolines)",
@@ -83,7 +91,7 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
         match load_one(&mut ebpf, &name, kind, target.as_deref(), btf.as_ref()) {
             Ok(info) => {
                 reports.push(ProgramReport {
-                    name,
+                    name: report_name,
                     kind: kind.to_owned(),
                     attach: target,
                     status: "loaded".to_owned(),
@@ -100,7 +108,7 @@ pub fn report(capabilities: &Capabilities, json: bool) -> Result<()> {
                 let text = format!("{err:#}");
                 let stats = parse_verifier_stats(&text);
                 reports.push(ProgramReport {
-                    name,
+                    name: report_name,
                     kind: kind.to_owned(),
                     attach: target,
                     status: "failed".to_owned(),
@@ -349,6 +357,10 @@ fn attach_target(name: &str) -> Option<String> {
         "on_exec" => "sched/sched_process_exec",
         "on_fork" => "sched/sched_process_fork",
         "on_exit" => "sched/sched_process_exit",
+        "oxmoat_exec_tp" => "sched/sched_process_exec",
+        "oxmoat_exec_lsm" => "bprm_check_security",
+        "oxmoat_exec_fentry" => "security_bprm_check",
+        "oxmoat_exec_kprobe" => "security_bprm_check",
         "egress_connect4" => "cgroup/connect4",
         "egress_connect6" => "cgroup/connect6",
         "egress_sendmsg4" => "cgroup/sendmsg4",

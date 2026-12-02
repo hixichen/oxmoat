@@ -172,7 +172,7 @@ plateau (well inside the ±2 MiB allocator variance), no leak.
 
 | Feature | State | Bound |
 |---|---|---|
-| 32-bit compat syscall guard | `TIF_32BIT`/`TIF_IA32` check on `task_struct.thread_info.flags`; one `compat_syscall` event; built-in `builtin-no-32bit`; `COMPAT_ENFORCE[1]` | one 8-byte map entry and ~1 probe read per syscall; the `i386`/`arm` tables (≈860 entries) are gone |
+| 32-bit compat syscall guard | x86_64 `thread_info.status & TS_COMPAT` (never flags bit 17 = TIF_NOTIFY_SIGNAL), aarch64 `thread_info.flags & TIF_32BIT`, both CO-RE; one `compat_syscall` event; SIGKILL from `sys_enter` in enforce mode (`action: killed`); built-in `builtin-no-32bit`; `COMPAT_ENFORCE[1]` | one 8-byte map entry and ~1 CO-RE read per syscall; the `i386`/`arm` tables (≈860 entries) are gone |
 | Cgroup egress/device enforcement | `AgentConfig egress:`/`devices:`; programs attached to one explicit cgroup v2 directory via `bpf_link` | 64 egress rules / 32 device rules (Array maps), sampled events |
 | Exec-session audit | `exec_session_id` on every exec in a `container_exec` subtree | session map bounded by tracked processes, entries removed on exit |
 | Preflight | `testbed/preflight.sh`, compared with `doctor` in `run.sh` | read-only, no allocation |
@@ -192,3 +192,33 @@ after start: **14,052 → 14,020 KiB** (allocator noise, no measurable growth).
 Tetragon v1.4.0 comparison (same VM/workload/policy, `testbed/compare-tetragon.sh`):
 Tetragon 123.0 MiB RSS + 64.1 MiB BPF, +61 % open / +37 % exec, 457 records;
 Oxmoat 45.5 MiB RSS + 3.0 MiB BPF, +24 % open / +5 % exec, 218 records.
+
+## 9. M13: real CO-RE in C
+
+The exec, file and syscall struct walkers moved to `oxmoat-ebpf-c` (DESIGN §25). No map was
+added: the C objects weak-declare the shared maps and `bpftool gen object` statically links
+them with the Rust object into one ELF, so both halves use the same kernel maps with no
+bpffs pin. Only the fmod_ret shells and the kprobe override still read `KernelOffsets`
+(35 fields) / fork-exit `TpOffsets` (5).
+
+| Metric (6.8 aarch64 dev VM) | M12 | M13 |
+|---|---|---|
+| static binary (aarch64 musl) | 19,596,512 B | **19,159,216 B** (−437,296, −2.2 %) |
+| embedded Rust object | 4,516,360 B | 4,179,864 B |
+| embedded C objects (stripped, BTF kept) | — | 77 KB exec + 193 KB file + syscall |
+| statically linked object | — | 355,656 B (one ELF; no bpffs pin) |
+| CO-RE exec programs, processed insns (6.8) | — | lsm 663, fentry 524, kprobe 524, tp 496 |
+| CO-RE exec programs, processed insns (6.1) | — | kprobe 1,005, tp 947 (LSM/fentry probe-skipped) |
+| user-space RSS (perf run, static) | 12–13 MiB | unchanged within allocator noise |
+
+`testbed/perf.sh` (static, `PERF_RUNS=5`, one run): exec overhead **+2.4 %** (M12: 3.1 %,
+noise), open +26.6 %, syscall +9.2 % (the syscall/open numbers vary 10–30 % between runs on
+this 4-vCPU VM; no C program runs on those paths). Per program (`bpf_stats_enabled`):
+`oxmoat_exec_tp` **530 ns/run** over 22 k execs; `on_fork`/`on_exit` 360–380 ns/run.
+The exec tracepoint emits a 608-byte record with three string reads, so the number is not
+comparable to the Rust `on_fork` shell (different work), but it is stable and the end-to-end
+exec benchmark is inside noise.
+
+The C object is DWARF-stripped at build time (`llvm-objcopy --strip-debug`); `.BTF` and
+`.BTF.ext` are kept, so CO-RE relocations and verifier line info still work. This is why
+the binary is smaller than M12 despite the second object.

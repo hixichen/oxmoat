@@ -1,0 +1,27 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+# Enforce mode with rules that match nothing the stress generator does
+# (DESIGN §19, M13 part 3). Any block/kill record is a false positive.
+mode: enforce
+scope: all
+output:
+  - stdout
+syscalls:
+  observe:
+    - kexec_load
+files:
+  - name: absent-watch
+    paths:
+      - /var/lib/oxmoat-stress-never/**
+    ops: [read, write, rename, unlink, chmod, chown]
+    action: observe
+    severity: low
+containerPaths:
+  - name: absent-prefix
+    prefixes: [/var/lib/oxmoat-stress-never]
+    ops: [write, create, rename, unlink, chmod]
+    action: block
+    severity: critical
+containerExec:
+  action: observe
+  ignore_parent_comm: []

@@ -232,6 +232,11 @@ pub struct Capabilities {
     /// and, where a hook is attached, denies them; it does not model them.
     #[serde(default)]
     pub compat_syscalls: bool,
+    /// The compat marker field this architecture needs was resolved from BTF
+    /// (x86 `thread_info.status`, aarch64 `thread_info.flags`). `false` means
+    /// the 32-bit guard is disabled, never guessed (DESIGN §23.2).
+    #[serde(default)]
+    pub compat_guard: bool,
     /// Runtime page size (4/16/64 KiB), for the sizing report (DESIGN §23.5).
     #[serde(default)]
     pub page_size: u32,
@@ -349,10 +354,21 @@ impl Capabilities {
                 "compat_syscalls",
                 false,
                 if self.compat_syscalls {
-                    "present; kernel accepts 32-bit syscalls; Oxmoat blocks/alerts them, does not model them"
+                    "present; kernel accepts 32-bit syscalls; Oxmoat blocks/kills/alerts them, does not model them"
                         .to_owned()
                 } else {
                     "absent".to_owned()
+                },
+            ),
+            (
+                "compat_guard",
+                self.compat_guard,
+                if self.compat_guard {
+                    "BTF has the arch compat marker (x86 thread_info.status, aarch64 thread_info.flags)"
+                        .to_owned()
+                } else {
+                    "disabled: BTF is missing the arch compat marker; 32-bit syscalls are not detected (DESIGN §23.2)"
+                        .to_owned()
                 },
             ),
             ("ring_buffer", self.ring_buffer, "BPF ring buffer".into()),

@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd
+          sudo apt-get install -y --no-install-recommends zstd clang llvm bpftool
           rustup toolchain install nightly --profile minimal --component rust-src
           asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
           curl -fsSL -o "/tmp/$asset" \
@@ -85,7 +85,7 @@ jobs:
           rustup default stable
           rustup target add "${{ matrix.target }}"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools zstd
+          sudo apt-get install -y --no-install-recommends musl-tools zstd clang llvm bpftool
           arch="$(uname -m)"
           asset="bpf-linker-${arch}-unknown-linux-musl.tar.zst"
           curl -fsSL -o "/tmp/$asset" \
@@ -135,7 +135,7 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            musl-tools zstd gcc-multilib jq podman util-linux psmisc python3 \
+            musl-tools zstd clang llvm bpftool gcc-multilib jq podman util-linux psmisc python3 \
             systemd curl ca-certificates
           asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
           curl -fsSL -o "/tmp/$asset" \

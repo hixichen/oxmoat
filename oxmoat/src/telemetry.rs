@@ -57,6 +57,7 @@ pub struct KernelCounters {
     pub cgroup_egress: u64,
     pub cgroup_device: u64,
     pub cgroup_denied: u64,
+    pub path_truncated: u64,
 }
 
 /// Runtime mode view updated on a switch.
@@ -237,6 +238,8 @@ impl Telemetry {
             if let Some(rule) = &event.rule {
                 let verdict = if event.action == Action::Blocked {
                     "blocked"
+                } else if event.action == Action::Killed {
+                    "killed"
                 } else if event.would_block {
                     "would_block"
                 } else {
@@ -496,6 +499,12 @@ impl Telemetry {
             "Cgroup decisions that denied the operation.",
             &[],
             kernel.cgroup_denied,
+        );
+        registry.counter(
+            "oxmoat_kernel_path_truncated_total",
+            "In-container paths the dentry walk could not complete.",
+            &[],
+            kernel.path_truncated,
         );
         registry.counter(
             "oxmoat_kernel_matches_total",
@@ -821,6 +830,7 @@ fn action_name(action: Action) -> &'static str {
     match action {
         Action::Observed => "observed",
         Action::Blocked => "blocked",
+        Action::Killed => "killed",
     }
 }
 
@@ -908,6 +918,7 @@ mod tests {
             cgroup_egress: 4,
             cgroup_device: 5,
             cgroup_denied: 3,
+            path_truncated: 6,
         });
         let text = telemetry.render_metrics();
         assert!(text.contains("oxmoat_build_info{commit=\"abc1234\""));
@@ -918,6 +929,7 @@ mod tests {
         assert!(text.contains("oxmoat_cgroup_egress_total 4"));
         assert!(text.contains("oxmoat_cgroup_device_total 5"));
         assert!(text.contains("oxmoat_cgroup_denied_total 3"));
+        assert!(text.contains("oxmoat_kernel_path_truncated_total 6"));
         assert!(!text.contains("oxmoat_verdicts_total{action=\"blocked\",rule=\"kernel\"}"));
         telemetry.record_mode_switch("agent");
         telemetry.record_mode_switch("break_glass");

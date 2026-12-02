@@ -26,7 +26,13 @@ while read -r id vm token _; do
   # Only stop VMs this script started (someone else may be using a running one).
   was_running=$("$LIMACTL" list --format '{{.Name}} {{.Status}}' </dev/null | awk -v v="$vm" '$1==v{print $2}')
   [ "$was_running" = Running ] || "$LIMACTL" start "$vm" --tty=false </dev/null >/dev/null 2>&1 || true
-  MATRIX_VM="$vm" OUT="$OUT/$id" "$here/run.sh" "$token" </dev/null > "$OUT/$id.log" 2>&1 || true
+  # The five-minute no-false-positive stress run (DESIGN §19) runs on the two
+  # targets the M13 part 3 budget names, and only there, to keep the matrix fast.
+  stress=0
+  case "$id" in
+    ubuntu24-6.8|al2023-6.18) stress=1 ;;
+  esac
+  OXMOAT_STRESS="$stress" MATRIX_VM="$vm" OUT="$OUT/$id" "$here/run.sh" "$token" </dev/null > "$OUT/$id.log" 2>&1 || true
   tail -n +2 "$OUT/$id/summary.tsv" 2>/dev/null | cut -f2- | sed "s/^/$id\t/" >> "$OUT/summary.tsv" \
     || printf '%s\tRUN-FAIL\t-\t-\t-\t-\t0\t0\t0\n' "$id" >> "$OUT/summary.tsv"
   [ "$was_running" = Running ] || "$LIMACTL" stop "$vm" </dev/null >/dev/null 2>&1 || true

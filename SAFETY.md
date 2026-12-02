@@ -32,19 +32,28 @@ prints the verifier's instruction count and stack depth per program; the testbed
 kernel in the matrix.
 
 Further structural guarantees of how Oxmoat uses eBPF:
-- **No pinning by default.** Programs and maps are owned by the agent's file descriptors. When the
+- **Nothing is ever pinned.** Programs and maps are owned by the agent's file descriptors. When the
   agent exits for any reason — including `SIGKILL`, OOM kill or a panic — the kernel detaches and
-  frees them. Enforcement cannot outlive the agent. **(evidence)** vm-test `kill`, `systemd` and
-  `container-image` scenarios assert that no agent program remains after stop.
+  frees them. Enforcement cannot outlive the agent. The Rust and CO-RE C programs are one
+  statically linked ELF (`bpftool gen object`, DESIGN §25.3), so maps are shared natively and the
+  agent never writes bpffs. **(evidence)** vm-test `kill`, `no-pin`, `systemd` and
+  `container-image` scenarios assert that no agent program remains and no `/sys/fs/bpf/oxmoat*`
+  path exists while running or after `SIGKILL`.
 - **Bounded work per event.** No program loops over unbounded data: path walks are capped
   (8 components in-container, fixed buffers), prefix matching uses fixed-size FNV hashes, and the
   `sys_enter` hot path is an O(1) array lookup with an early return for ignored syscalls.
 - **Bounded memory.** All maps have fixed `max_entries`; the ring buffer has a fixed size and
   drops (counted) instead of blocking when full.
-- **CO-RE substitute without guessing.** Kernel struct offsets come from the running kernel's BTF
-  (`/sys/kernel/btf/vmlinux`); if an offset cannot be resolved the dependent feature is disabled
-  with a WARN rather than reading at a guessed offset. Reads are `bpf_probe_read_kernel`, so even a
-  wrong offset yields wrong *data*, not a crash.
+- **CO-RE substitute without guessing.** The exec, file and syscall struct walkers are compiled in
+  C with real CO-RE relocations (`oxmoat-ebpf-c`, DESIGN §25): the loader rewrites every field
+  access against the running kernel's BTF, and a missing field or type fails the load instead of
+  producing a guessed offset. The remaining fmod_ret shells and the kprobe override use offsets
+  resolved from the same BTF (`/sys/kernel/btf/vmlinux` or `--btf`); if an offset cannot be
+  resolved the dependent feature is disabled with a WARN rather than reading at a guessed offset.
+  The 32-bit compat marker is `thread_info.status & TS_COMPAT` on x86_64 (never the unrelated
+  `flags` bit 17, which is `TIF_NOTIFY_SIGNAL`) and `thread_info.flags & TIF_32BIT` on aarch64;
+  a missing field disables the guard with a doctor WARN. Reads are
+  `bpf_probe_read_kernel`, so even a wrong offset yields wrong *data*, not a crash.
 
 ## 2. What can still go wrong, and the containment for each
 
@@ -61,11 +70,11 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | Kernel feature missing / different kernel | Every attach goes through the probe + plan (DESIGN §14/§16). Missing features degrade with a WARN; they never crash the agent, and never cause a program to load that the kernel does not support. |
 | Performance impact on hot paths | O(1) early return on `sys_enter`; per-syscall rate limiting; file matching keyed by inode, not string compare; drops are counted (`oxmoat_events_dropped_total`). |
 | kprobes on internal functions change between kernels | kprobes are a fallback rung only, and only on symbols verified present in `kallsyms`; overrides only on functions the kernel lists in `error_injection/list`, and only on kernels where the override rung passed the matrix (it livelocks arm64 5.15 — §4). |
-| Agent compromise (it runs privileged) | Static `scratch` image with no shell; systemd unit with `ProtectSystem=strict`, `NoNewPrivileges`, minimal capability set; K8s mounts host paths read-only except `/sys/fs/bpf`; no network listener except the local health/metrics endpoint (GET-only, size- and time-limited). |
+| Agent compromise (it runs privileged) | Static `scratch` image with no shell; systemd unit with `ProtectSystem=strict`, `ProtectKernelTunables=yes`, `NoNewPrivileges`, minimal capability set; every K8s host path (including `/sys/fs/bpf`) is mounted read-only; no network listener except the local health/metrics endpoint (GET-only, size- and time-limited). The agent never writes bpffs: the Rust and CO-RE C programs are one statically linked object (DESIGN §25.3). |
 | A runtime mode switch is abused | The control socket is a Unix socket at `/run/oxmoat.sock`, mode 0600, and every request is checked with `SO_PEERCRED` for uid 0. It never listens on the network, never reads a body, accepts one bounded line, and writes one JSON line back. Every successful switch is an `agent` `mode_switch` event and an INFO log with peer pid/uid and old → new mode. The HTTP endpoint stays read-only. |
 | A per-rule mode bug silently enforces an audit rule | The kernel stores one policy bitmask (`POLICY_MASK`); a verdict requires `CONFIG.mode == enforce` **and** `rule.policy_bits & POLICY_MASK != 0` **and** the safety rails. Selector-audit rules carry no bits, so they cannot be promoted by a later policy switch. A missing/zero mask fails open (audit), never closed. vm-test `modes` proves one audit and one enforce policy in the same run: the enforce rule returns EPERM, the audit rule only reports `would_block`. |
 | Cgroup egress/device enforcement (no BPF LSM) | `cgroup/connect4/6`, `sendmsg4/6` and `cgroup/dev` attach only to an **explicit absolute cgroup path**; there is no whole-host default. Every program fails open (missing rule match, failed read, audit mode or break-glass allows). Attached as `bpf_link` (kernel ≥ 5.7), so the kernel detaches them when the agent dies; nothing is pinned. Device programs coexist with the runtime's own program (link multi semantics); a deny from any program wins. On 5.15 the `cgroup/dev` verifier rejects task helpers, so the device program gates on global mode + break-glass only and emits a minimal event header; its explicit cgroup scope is the containment. Kernel 6.18 accepts the device link but does not invoke it (counter stays 0); vm-test SKIPs the device half with that reason and the operator sees `oxmoat_cgroup_device_total 0`. vm-test `cgroup-enforcement` proves deny + detach-without-LSM on the `-nolsm` kernels. |
-| Compat (32-bit) syscalls bypass number-based rules | Oxmoat supports 64-bit workloads only, so any compat syscall is anomalous by definition. The kernel detects `TIF_32BIT`/`TIF_IA32` and emits one rate-limited `compat_syscall` event (raw number, no table). The built-in `builtin-no-32bit` rule resolves like every other rule (agent ∧ policy masks); in enforce mode the syscall LSM/fmod_ret shells deny it with the same rails and break-glass. On a kernel whose only rung is the native-wrapper override the guard is downgraded to alert-only with a WARN. `doctor` reports `compat_syscalls`; CI `32-bit syscall guard` proves the block (enforce) and alert (audit). |
+| Compat (32-bit) syscalls bypass number-based rules | Oxmoat supports 64-bit workloads only, so any compat syscall is anomalous by definition. The kernel detects `thread_info.status & TS_COMPAT` (x86_64) or `thread_info.flags & TIF_32BIT` (aarch64) with CO-RE and emits one rate-limited `compat_syscall` event (raw number, no table). The built-in `builtin-no-32bit` rule resolves like every other rule (agent ∧ policy masks); in enforce mode `sys_enter` sends `SIGKILL` on the first compat syscall with the same rails and break-glass, and an attached LSM/fmod_ret shell also denies the current operation. A kernel whose only rung is the native-wrapper override still kills the task, but the current syscall may complete. `doctor` reports `compat_syscalls` and `compat_guard`; CI `32-bit syscall guard` proves `int 0x80` → SIGKILL/action `killed` (enforce) and alert only (audit). |
 | Drift/escape/ports make the agent noisy or grow memory | All three are user-space observers on Bounded data: drift keeps a 4096-entry dedup and a fixed-size baseline; the port inventory is rebuilt from `/proc` with bounded entries; escape detection is a pure function of the event. None can block or kill by itself; they emit events/metrics only. vm-test `benign` runs them with the enforcing policy and requires zero false positives. |
 | Corrupt baseline file | `oxmoat-core::baseline` validates the version, absolute exe paths, field set (`deny_unknown_fields`) and caps the entry set by the file itself; a bad file refuses startup with the YAML error. Fuzz target `baseline` and proptest round-trip cover arbitrary text. |
 
@@ -89,27 +98,28 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | the test suite itself cannot damage the host | `testbed/vm-test.sh` refuses to run if real `/etc/kubernetes/pki` exists, deletes only `mktemp` dirs under `/tmp/oxmoat-*` via `safe_rm_rf` (no mounts below, `--one-file-system`), never bind-mounts host system directories |
 
 Verifier report on the 6.8 baseline (`sudo oxmoat doctor --load-all`,
-52 program variants — the main object including the five cgroup programs, plus 11
-`fmod_ret` shells — all loaded and unloaded without attaching):
+52 program variants — the Rust main object including the five cgroup programs, the 11
+`fmod_ret` shells, and 22 CO-RE C programs (exec, all file hooks, both `sys_enter`
+transports) — all loaded and unloaded without attaching):
 
 | Metric | Value | Limit |
 |---|---|---|
 | program variants loaded | 52 (0 skipped, 0 failed) | — |
-| max verifier-processed instructions | 255,108 (`file_open_lsm`, 25.5 %) | 1,000,000 (target ≤ 500,000) |
+| max verifier-processed instructions | 258,393 (`fmod:file_open_fmod`, 25.8 %) | 1,000,000 (target ≤ 500,000) |
 | max stack use (object instruction scan) | 200 B | 512 B |
-| max jited size | 15,480 B | — |
-| max translated (xlated) size | 20,152 B | — |
+| max jited size | 19,360 B | — |
+| max translated (xlated) size | 30,200 B | — |
 
-Matrix (`testbed/matrix/run-targets.sh`, static binary, M12 `doctor --load-all`; counts
-include the five cgroup programs): Ubuntu 22.04
-5.15 21 loaded / 21 skipped / 0 failed (no `verified_insns` before 5.16); Debian 12 6.1 21/21/0,
-max 474,510 (47.5 %); Ubuntu 24.04 6.8 52/0/0, max 258,401 (25.8 %); the same kernel without
-`lsm=bpf` 41/11/0, max 258,393; Rocky 10 6.12 52/0/0, max 354,264 (35.4 %); Amazon Linux 2023
-6.18 52/0/0, max 386,753 (38.7 %, podman/sshpass absent in the image); Ubuntu 26.04 7.0 41/11/0,
-max 390,060 (39.0 %). Every target is at most 45.8 % of the 1M-instruction budget Kernels before 5.16 do not expose `verified_insns`, so 5.15
-reports no count. Rocky 9 5.14 (below the supported floor, run as an extra) is 16/21/0 with max
-176,129 and 24 PASS / 22 SKIP / 0 FAIL. Every SKIP names the missing capability; there are no
-unexpected load failures. The dev VM's 6.8 runs all 46 scenarios with both binaries (46/0/0).
+Matrix (`testbed/matrix/run-targets.sh`, static binary, M13 part 2 `doctor --load-all`; counts
+include the five cgroup programs and the CO-RE C programs): Ubuntu 22.04 5.15
+21 loaded / 21 skipped / 0 failed (no `verified_insns` before 5.16; C kprobe/tp load), full
+vm-test 34/22/0; Debian 12 6.1 21/21/0, max 195,853 (19.6 %), full vm-test 34/22/0;
+Ubuntu 24.04 6.8 52/0/0, max 258,393 (25.8 %); the same kernel without `lsm=bpf` 41/11/0,
+max 258,393; Rocky 10 6.12 51/1/0, max 354,124 (35.4 %); Amazon Linux 2023 6.18 52/0/0,
+max 386,470 (38.6 %); Ubuntu 26.04 7.0 41/11/0, max 389,920 (39.0 %). Every target is at
+most 39.0 % of the 1M-instruction budget. Kernels before 5.16 do not expose `verified_insns`,
+so 5.15 reports no count. Every SKIP names the missing capability; there are no unexpected
+load failures. The dev VM's 6.8 runs the full suite with both release and static binaries (56/0/0 each).
 
 The instruction count comes from `bpf_prog_info.verified_insns` (kernel ≥5.16);
 `oxmoat-core::verifier` also parses the verifier log's `processed N insns

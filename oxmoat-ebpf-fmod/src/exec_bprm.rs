@@ -1,5 +1,5 @@
-//! Shared exec-enforcement logic (DESIGN §16): the LSM and fmod_ret shells
-//! call the same decision function.
+//! Exec-enforcement logic for the fmod_ret shell (DESIGN §16). The main
+//! object's exec programs moved to the CO-RE C object (DESIGN §25).
 
 use core::ffi::c_void;
 

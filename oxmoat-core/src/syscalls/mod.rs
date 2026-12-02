@@ -22,6 +22,39 @@ pub enum Arch {
     Aarch64,
 }
 
+/// x86_64 `TS_COMPAT` (`arch/x86/include/asm/thread_info.h`).
+///
+/// Set on every compat entry path (`int 0x80` from 32- and 64-bit code,
+/// `IA32_EMULATION`), cleared on native 64-bit entry. This is the only
+/// correct compat marker on current x86 kernels.
+pub const TS_COMPAT: u32 = oxmoat_common::compat::X86_TS_COMPAT;
+
+/// aarch64 `TIF_32BIT` (`arch/arm64/include/asm/thread_info.h`).
+pub const TIF_32BIT: u32 = oxmoat_common::compat::AARCH64_TIF_32BIT;
+
+/// `task_struct.thread_info` member that carries the compat marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompatField {
+    /// aarch64: `thread_info.flags`.
+    Flags,
+    /// x86_64: `thread_info.status`.
+    Status,
+}
+
+/// Whether a task is a compat task, given both `thread_info` fields.
+///
+/// Pure and testable: the arch selects exactly one field, so an unrelated
+/// bit in the other field (x86 `flags` bit 17 = `TIF_NOTIFY_SIGNAL`) can
+/// never be mistaken for compat.
+#[must_use]
+pub const fn is_compat_thread_info(arch: Arch, flags: u32, status: u32) -> bool {
+    let value = match arch.compat_field() {
+        CompatField::Flags => flags,
+        CompatField::Status => status,
+    };
+    value & arch.compat_bit() != 0
+}
+
 impl Arch {
     pub const ALL: [Arch; 2] = [Arch::X86_64, Arch::Aarch64];
 
@@ -60,16 +93,32 @@ impl Arch {
             .map(|(_, nr)| *nr)
     }
 
-    /// Runtime `TIF_32BIT`/`TIF_IA32` bit in `task_struct.thread_info.flags`
-    /// used to detect compat tasks (DESIGN §23.2). The guard is blunt: there
-    /// is no per-number compat model.
+    /// Which `task_struct.thread_info` field carries the compat marker.
+    ///
+    /// x86 removed `TIF_IA32` in Linux 5.11; bit 17 of `thread_info.flags`
+    /// there is `TIF_NOTIFY_SIGNAL`, set by io_uring and other task work on
+    /// ordinary 64-bit tasks. A syscall is 32-bit iff `thread_info.status`
+    /// has `TS_COMPAT`, which every compat entry path sets (including
+    /// `int 0x80` from 64-bit code). aarch64 keeps `TIF_32BIT` in
+    /// `thread_info.flags` on every supported kernel.
     #[must_use]
-    pub const fn compat_tif_flag(self) -> u32 {
+    pub const fn compat_field(self) -> CompatField {
         match self {
-            // include/linux/thread_info.h: TIF_IA32 = 17 on x86, TIF_32BIT = 22
-            // on arm64.
-            Self::X86_64 => 1 << 17,
-            Self::Aarch64 => 1 << 22,
+            // arch/x86/include/asm/thread_info.h (struct thread_info.status).
+            Self::X86_64 => CompatField::Status,
+            // arch/arm64/include/asm/thread_info.h (struct thread_info.flags).
+            Self::Aarch64 => CompatField::Flags,
+        }
+    }
+
+    /// The compat bit in [`Arch::compat_field`].
+    #[must_use]
+    pub const fn compat_bit(self) -> u32 {
+        match self {
+            // arch/x86/include/asm/thread_info.h: TS_COMPAT = 0x0002.
+            Self::X86_64 => TS_COMPAT,
+            // arch/arm64/include/asm/thread_info.h: TIF_32BIT = 22.
+            Self::Aarch64 => TIF_32BIT,
         }
     }
 
@@ -440,9 +489,27 @@ mod tests {
     }
 
     #[test]
-    fn compat_tif_flag_is_per_arch() {
-        assert_eq!(Arch::X86_64.compat_tif_flag(), 1 << 17);
-        assert_eq!(Arch::Aarch64.compat_tif_flag(), 1 << 22);
+    fn compat_uses_status_on_x86_and_flags_on_aarch64() {
+        assert_eq!(Arch::X86_64.compat_field(), CompatField::Status);
+        assert_eq!(Arch::X86_64.compat_bit(), TS_COMPAT);
+        assert_eq!(Arch::Aarch64.compat_field(), CompatField::Flags);
+        assert_eq!(Arch::Aarch64.compat_bit(), TIF_32BIT);
+        assert_eq!(TS_COMPAT, 0x0002);
+        assert_eq!(TIF_32BIT, 1 << 22);
+    }
+
+    #[test]
+    fn x86_flags_bit_17_is_not_compat() {
+        // TIF_NOTIFY_SIGNAL (bit 17) on a 64-bit x86 task. The old guard
+        // mistook this for TIF_IA32 and killed ordinary processes.
+        assert!(!is_compat_thread_info(Arch::X86_64, 1 << 17, 0));
+        assert!(!is_compat_thread_info(Arch::X86_64, !TS_COMPAT, 0));
+        // TS_COMPAT is read from thread_info.status, not flags.
+        assert!(is_compat_thread_info(Arch::X86_64, 0, TS_COMPAT));
+        assert!(is_compat_thread_info(Arch::X86_64, 1 << 17, TS_COMPAT));
+        // aarch64 uses flags; bit 17 there is unrelated.
+        assert!(is_compat_thread_info(Arch::Aarch64, TIF_32BIT, 0));
+        assert!(!is_compat_thread_info(Arch::Aarch64, 1 << 17, TS_COMPAT));
     }
 
     #[test]

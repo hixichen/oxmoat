@@ -161,11 +161,10 @@ fn assert_daemonset_invariants(daemonset: &Value) {
                 "refusing to mount host directory {source} into the agent"
             );
             assert!(!source.starts_with("/oxmoat"));
-            if path == "/sys/fs/bpf" {
-                assert!(!read_only, "/sys/fs/bpf is the only writable host mount");
-            } else {
-                assert!(read_only, "host mount {path} must be read-only");
-            }
+            assert!(
+                read_only,
+                "host mount {path} must be read-only (the agent never writes bpffs)"
+            );
         } else {
             assert!(read_only, "non-host mount {path} must be read-only");
         }

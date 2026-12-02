@@ -99,6 +99,37 @@ helm_golden() {
 }
 verifier() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/verifier-report.sh; }
 matrix() { ./testbed/check-matrix.sh; }
+# Static analysis and both-arch compile of the CO-RE C programs. The agent
+# build compiles only the target arch; this catches x86/BTFHub breakage on an
+# aarch64 host and fails on any analyzer finding (DESIGN §25.2).
+c_analyze() {
+  local cc="${CLANG:-clang}" root="oxmoat-ebpf-c" src arch
+  local out
+  out="$(mktemp -d /tmp/oxmoat-c-analyze.XXXXXX)"
+  local rc=0
+  for arch in __TARGET_ARCH_arm64 __TARGET_ARCH_x86; do
+    for src in "$root"/src/*.bpf.c; do
+      echo "-- compile $src ($arch)"
+      "$cc" -target bpf -O2 -g -Wall -Wextra -Wshadow -Wpointer-arith -Wundef -Werror \
+        "-D$arch" -I "$root/include" -c "$src" -o "$out/$(basename "$src").$arch.o" || rc=1
+    done
+  done
+  for src in "$root"/src/*.bpf.c; do
+    echo "-- analyze $src"
+    if ! "$cc" --analyze -target bpf -Wall -Wextra -Wshadow -Wpointer-arith -Wundef \
+        -D__TARGET_ARCH_arm64 -I "$root/include" \
+        -Xanalyzer -analyzer-output=text "$src" >"$out/analyze.log" 2>&1; then
+      cat "$out/analyze.log"
+      rc=1
+    elif grep -q 'warning:' "$out/analyze.log"; then
+      cat "$out/analyze.log"
+      rc=1
+    fi
+  done
+  rm -rf "$out"
+  return "$rc"
+}
+
 coverage() {
   if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
     echo "SKIP: cargo-llvm-cov is not installed (rustup component add llvm-tools-preview; cargo install cargo-llvm-cov)"
@@ -120,6 +151,7 @@ run_step release-build release_build
 run_step static-build static_build
 run_step helm-lint helm_lint
 run_step helm-golden helm_golden
+run_step c-analyze c_analyze
 run_step verifier verifier
 run_step matrix matrix
 if [ "$SKIP_COVERAGE" != 1 ]; then

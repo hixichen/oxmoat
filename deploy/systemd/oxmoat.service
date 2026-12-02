@@ -31,6 +31,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateDevices=yes
+# The agent never writes bpffs: the Rust and CO-RE C programs are one
+# statically linked object, so they share maps natively (DESIGN §25.3).
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -49,7 +51,6 @@ UMask=0077
 # the journal. If the policy also uses `file: /var/log/oxmoat/events.jsonl`,
 # LogsDirectory creates it writable under ProtectSystem=strict.
 LogsDirectory=oxmoat
-ReadWritePaths=/sys/fs/bpf
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=oxmoat

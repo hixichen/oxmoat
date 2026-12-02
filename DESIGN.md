@@ -202,6 +202,13 @@ pub struct EventHeader {
 > section itself to extract member bit offsets. That keeps resolution
 > unit-testable on macOS with a synthetic blob. Hand-maintained `vmlinux.rs`
 > bindings are not used.
+>
+> **M13 note.** The exec, file and syscall programs no longer use these offsets:
+> they are compiled in C with real CO-RE relocations (`oxmoat-ebpf-c`, DESIGN
+> §25) and the loader resolves each field access against the kernel BTF.
+> `KernelOffsets` remains for the `fmod_ret` shells and the kprobe override
+> probe; `TpOffsets` carries only the fork/exit record fields. Both paths feed
+> from the same BTF blob, so `--btf <file>` switches them together.
 
 ### 5.2 G1 — Syscall monitoring
 - Program: `raw_tracepoint/sys_enter` (args: `pt_regs*`, syscall nr).
@@ -220,8 +227,8 @@ pub struct EventHeader {
 **Implementation note (M3).** `raw_tp/sys_enter` reads the six arguments from
 `struct pt_regs` using the register offsets of `CONFIG.arch` (the BPF target cannot know its
 host architecture; the loader writes the compiled policy's arch). The
-`tp/raw_syscalls/sys_enter` fallback reads `id`/`args[6]` at the offsets parsed from this
-kernel's format file (`TP_OFFSETS.sys_enter_*`). The token bucket is 100 events/s with a burst
+`tp/raw_syscalls/sys_enter` fallback reads `id`/`args[6]` with CO-RE relocations on the
+trace record (no `TP_OFFSETS`). The token bucket is 100 events/s with a burst
 of 100 per tgid; drops increment the `SYSCALL_RATE_LIMITED` `STATS` counter, reported in the
 periodic `agent` event as `syscall_rate_limited=`. Every program (file, exec, syscall) drops
 records whose tgid equals `CONFIG.agent_tgid`, so the agent's own fswatch rescans and map
@@ -246,6 +253,9 @@ Safety rails (mandatory):
   Kernel threads are detected with the `PF_KTHREAD` bit in `task_struct.flags` (BTF-resolved).
 - A `BREAK_GLASS` flag in CONFIG disables all enforcement instantly; set on SIGUSR1 and on agent exit.
 - On agent exit, programs detach (no pinning by default) → enforcement stops.
+
+Every verdict is computed from the policy and the safety rails alone, before the event record is
+reserved: a full ring buffer or a rate-limited event drops the record, never the block/kill.
 
 **Implementation note (M4).** The LSM verdict path is implemented for the file hooks
 (`file_open`, `inode_create`, `inode_unlink`, `inode_rename`, `path_chmod`, `inode_setattr`),
@@ -311,6 +321,15 @@ operations lost coverage (rule-level, using the attached hook set) and honors
   share an argument list: on 6.8 the former takes `struct mnt_idmap *` first while the latter
   does not. The loader resolves both arities from BTF and loads the matching `*_idmap` program
   variant, so context accesses keep verifier-legal constant offsets.
+- **container path walk bounds (M13 part 3).** The in-kernel walk follows `d_parent` from the
+  object to the root of the **filesystem**, not the mount: a file under a bind mount reports its
+  fs-relative path (a bind of `/usr/bin` at `/mnt` reports `/usr/bin/file`, not `/mnt/file`), so an
+  in-container prefix rule evaluates the underlying dentry path. The walk stops after 8 components
+  or a 64-byte component (`OXMOAT_MAX_PATH_COMPONENTS` / `OXMOAT_MAX_COMPONENT_BYTES`). A path
+  beyond either bound is not a silent miss: the hook emits a rate-limited `path_truncated` file
+  event (`op = path_truncated`, rule-less) and increments `STATS.PATH_TRUNCATED`
+  (`oxmoat_kernel_path_truncated_total`). Prefix matching keeps its documented semantics: an
+  incomplete path matches no rule and blocks nothing. This is observability, not a verdict.
 - **name-carrying events.** `inode_create`, `inode_unlink`, and `inode_rename` carry the
   dentry's `d_name` (name, length and pointer offsets from BTF, bounded copy) in `FileEvent.path`
   and the **parent directory** `(dev, ino)` in `FileEvent.{dev,ino}`; user space joins the two
@@ -616,7 +635,7 @@ Every feature ships with tests at **every layer that applies**, listed in
 `testbed/TEST-MATRIX.md` (feature → test IDs). A feature without a matrix row is not done;
 `testbed/check-matrix.sh` fails CI if a `DESIGN.md` feature ID has no test ID.
 
-Feature IDs: G1 G2 G3 G4 G5 G6 C1 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 (checked by `testbed/check-matrix.sh`).
+Feature IDs: G1 G2 G3 G4 G5 G6 C1 C2 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 (checked by `testbed/check-matrix.sh`).
 
 | Layer | What | Tooling | Gate |
 |---|---|---|---|
@@ -705,6 +724,16 @@ absence of collateral blocks; `verify.sh` runs the whole table with both binarie
     egress/device enforcement (§24.3, VM scenario on LSM-less kernels), exec-session
     `session_id`, `testbed/preflight.sh` compared against `doctor` on every target, and the
     opt-in Tetragon benchmark (`testbed/compare-tetragon.sh`). Numbers: §11.1 and MEMORY.md.
+15. **M13 real CO-RE in C (done)**: the §24.5 trigger fired (44 hand-plumbed offset
+    fields), so every struct-walking program outside the fmod_ret shells is written in C
+    (`oxmoat-ebpf-c/`) and built by clang with field relocations: the exec ladder and
+    `sched_process_exec`, all file hooks (path walk, dentry/inode attribution, container
+    prefixes) and both `sys_enter` transports. The Rust and C objects are statically
+    linked into one ELF by `bpftool gen object`, so maps are shared natively and nothing
+    is ever pinned. Adds `--btf` and verifies with `doctor --load-all`. Vendored libbpf
+    v1.4.0 headers, per-arch reference `vmlinux.h`, ABI drift test, build/CI/container
+    clang+bpftool prerequisites. `fmod_ret` shells stay in Rust (§25). Numbers: §25.5,
+    §19.1, MEMORY.md.
 
 ---
 
@@ -801,6 +830,9 @@ Rules:
   `STATS` map used on the hot path. `bpf_d_path` is therefore only used by the LSM variant of
   `path_chmod`; fentry/kprobe variants (and all other hooks) emit `(dev, ino)` and user space
   fills the path from the watched-inode map (§14.2 "path strings" ladder).
+- **Implementation note (M13).** The exec variants live in a second object
+  (`oxmoat-ebpf-c`, §25) loaded by the same aya loader. Programs are still loaded
+  individually and only when planned; a missing CO-RE object degrades exec with a WARN.
 - Ring buffer vs perf array is chosen at **load time**: both maps are declared, a
   `CONFIG.transport` flag selects which one `emit()` writes, and the loader shrinks the unused
   map to its minimum size (on kernels without ringbuf the loader rewrites the RINGBUF map
@@ -1137,19 +1169,18 @@ those lines are duplicates and were removed from `kernels.txt`. The previous mai
 | 6.8 | 36 | — | max 870,776 processed instructions (87 % of the budget). |
 | 7.0 | 35 | `inode_rename_lsm` | exceeded 1,000,000 processed instructions (E2BIG): the container path walk, prefix hashing and 64-rule loop were inlined twice (old and new dentry). |
 
-**After M10** (`doctor --load-all`, static binary, `testbed/matrix/run-targets.sh`; the 47
-programs include the 11 fmod_ret shells):
+**After M13 part 2** (`doctor --load-all`, static binary, `testbed/matrix/run-targets.sh`;
+the 52 programs on a full kernel include the 11 fmod_ret shells and the CO-RE C programs):
 
-| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL (M12) |
+| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL |
 |---|---|---|---|
-| Ubuntu 22.04 5.15 | 21 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 33 / 21 / 0 |
-| Debian 12 6.1 | 21 / 21 / 0 | 474,510 (47.5 %) | 33 / 21 / 0 |
-| Ubuntu 24.04 6.8 (`lsm=bpf`) | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
-| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 41 / 11 / 0 | 258,393 (25.8 %) | 43 / 11 / 0 |
-| Rocky 10 6.12 | 52 / 0 / 0 | 354,264 (35.4 %) | 51 / 3 / 0 |
-| Amazon Linux 2023 6.18 | 52 / 0 / 0 | 386,753 (38.7 %) | 52 / 2 / 0 (no podman/sshpass; device SKIP) |
-| Ubuntu 26.04 7.0 | 41 / 11 / 0 | 390,060 (39.0 %) | 43 / 11 / 0 |
-| 6.8 dev VM | 52 / 0 / 0 | 258,401 (25.8 %) | full suite with release + static (54/0/0 each) |
+| Ubuntu 22.04 5.15 | 21 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16); C kprobe/tp load, LSM/fentry skipped | 34 / 22 / 0 (full suite) |
+| Debian 12 6.1 | 21 / 21 / 0 | 195,853 (19.6 %); C kprobe/tp load | 34 / 22 / 0 (full suite) |
+| Ubuntu 24.04 6.8 (`lsm=bpf`) | 52 / 0 / 0 | 258,393 (25.8 %) | 56 / 0 / 0 (full suite, release and static) |
+| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 41 / 11 / 0 | 258,393 (25.8 %) | load-all only in this pass |
+| Rocky 10 6.12 | 51 / 1 / 0 | 354,124 (35.4 %) | load-all only in this pass |
+| Amazon Linux 2023 6.18 | 52 / 0 / 0 | 386,470 (38.6 %) | load-all only in this pass |
+| Ubuntu 26.04 7.0 | 41 / 11 / 0 | 389,920 (39.0 %) | load-all only in this pass |
 
 **Task 0 carried over (M11):** the pre-M10 Debian 12 (6.1) verifier cost was
 `inode_setattr_lsm/_fmod` 641,618 (64 %), `file_open_lsm/_fmod` 633,243 (63 %),
@@ -1157,9 +1188,8 @@ programs include the 11 fmod_ret shells):
 shape (static subprograms, no global subprograms with pointers, the 12-prefix
 container loop, the scratch inode key) already fixed that; M11 adds only the
 `POLICY_MASK` lookup and a 64-bit policy-bit field in each rule. M12's cgroup programs and the
-64-bit per-rule policy field raised the worst case; after moving `claim` and the verdict helpers
-out of line, Debian is **474,510 (47.5 %)** and every target is ≤ **47.5 %**, under
-the 50 % target. The per-program table is in each target's `load-all.txt`.
+64-bit per-rule policy field raised the worst case; after moving the file/syscall walkers to C, the worst target is
+**389,920 (39.0 %)** and every target is ≤ **39.0 %**, under the 50 % target. The per-program table is in each target's `load-all.txt`.
 
 The 21 skips on 5.15/5.14 and Debian 6.1 are predicted by the try-attach probe: all LSM, fentry
 and fmod_ret variants (no arm64 trampolines before 6.0, and Debian's 6.1 returns ENOTSUPP). The
@@ -1336,32 +1366,58 @@ reports `byte_order` only as that refusal. Status per item:
    A 64-bit kernel with `CONFIG_COMPAT` still accepts 32-bit syscalls
    (`int 0x80`, AArch32 tasks), which was a way to dodge number-based rules.
    Oxmoat supports 64-bit workloads only, so any compat syscall is anomalous:
-   - The kernel reads the BTF-resolved `task_struct.thread_info.flags` and tests
-     `TIF_32BIT` (arm64, bit 22) or `TIF_IA32` (x86, bit 17). No compat names,
-     numbers, `COMPAT_OFFSET` or second map half exist.
-   - The `sys_enter` tracepoint emits **one** event kind, `compat_syscall`,
-     carrying the raw number, `arch` and the usual pid/cgroup/container
-     fields. It is rate-limited per task like every noisy syscall event.
+   - The kernel reads the arch's compat marker with real CO-RE:
+     x86_64 `task_struct.thread_info.status & TS_COMPAT` (`0x0002`,
+     `arch/x86/include/asm/thread_info.h`), aarch64
+     `thread_info.flags & TIF_32BIT` (bit 22,
+     `arch/arm64/include/asm/thread_info.h`). x86 removed `TIF_IA32` in Linux
+     5.11; bit 17 of `thread_info.flags` is `TIF_NOTIFY_SIGNAL` there (io_uring
+     task work and others set it on ordinary 64-bit tasks) and is **never**
+     consulted. `TS_COMPAT` is set on every compat entry path, including
+     `int 0x80` from 64-bit code, so this catches the classic bypass; `pt_regs`
+     is not used because a compat task can enter from a 64-bit task. The C read
+     is wrapped in `bpf_core_field_exists`, which relocates to a constant so
+     the verifier's dead-code elimination drops the guarded load; a kernel
+     whose BTF lacks the field therefore loads the program with detection
+     disabled and `doctor` emits a WARN — never a guessed bit and never a load
+     failure.
+   - The `sys_enter` program (raw tracepoint or tracepoint fallback) detects
+     compat from the same field and emits **one** event kind,
+     `compat_syscall`, carrying the raw number, `arch` and the usual
+     pid/cgroup/container fields. It is rate-limited per task like every noisy
+     syscall event. The tracepoint is attached whenever the guard enforces,
+     even when the policy has no syscall rules.
    - One built-in rule, `builtin-no-32bit` (action `block`, scope `all`), gives
      the event a rule and a mode. Its mode resolves exactly like every other
      rule: agent mode ∧ policy mask ∧ selector. It is audit unless the agent
      and at least one policy are in enforce mode.
-   - In enforce mode the kernel denies the syscall where a syscall enforcement
-     hook exists: the ptrace/bpf/mount LSM or `fmod_ret` shells
-     (`COMPAT_ENFORCE[0]`, same safety rails, break-glass and policy mask). The
-     per-rule override rung attaches to the native wrappers
+   - The compat verdict is executed **before** any rate limiting, scope-for-events lookup or ring
+     buffer reservation (`oxs_compat_enforce`), so a task that drains its per-tgid event bucket with
+     native syscalls cannot make `int 0x80` invisible; the rate limiter gates only the event record.
+     The same rule applies to native syscall rules: `ENFORCE[nr]` is authoritative even when
+     `SYSCALL_FILTER[nr]` is `ignore`, and the verdict runs before the event is reserved. A full
+     ring buffer drops the record but never the block/kill.
+   - In enforce mode, `sys_enter` sends `SIGKILL` on the first 32-bit syscall
+     of the task, after the mandatory rails (never host pid 1, the agent's
+     tgid or a kernel thread) and break-glass. The event says
+     `action: killed`; `STATS.KILLED` counts it. The syscall LSM or `fmod_ret`
+     shells additionally deny the current operation (`COMPAT_ENFORCE[0]`, same
+     rails, break-glass and policy mask) when one is attached. The per-rule
+     override rung attaches to the native wrappers
      (`__x64_sys_*`/`__arm64_sys_*`), which a compat task never enters, so on a
-     kernel with only that rung the loader downgrades the guard to alert-only
-     with a WARN.
-   - `doctor` reports `compat_syscalls: present|absent` as a warning-level note:
-     "kernel accepts 32-bit syscalls; Oxmoat blocks/alerts them, does not model
-     them". `testbed/x86_64-compat.sh` proves the block (enforce) and the alert
-     (audit) on the x86_64 CI runner.
-   - A policy that still sets `compat:` fails validation with
-     "32-bit compat is not supported; see DESIGN §23".
+     kernel with only that rung the task is still killed, but the current
+     syscall may complete; the loader warns and reports the method as `kill`.
+   - `doctor` reports `compat_syscalls: present|absent` (warning-level note:
+     "kernel accepts 32-bit syscalls; Oxmoat blocks/kills/alerts them, does not
+     model them") and `compat_guard` (the BTF field this arch needs is
+     resolved). `testbed/x86_64-compat.sh` proves the kill (`int 0x80` →
+     SIGKILL, action `killed`) on the x86_64 CI runner and the alert in audit
+     mode.
    Tests: `compile::tests::compat_option_is_rejected`,
    `compile::tests::compat_guard_is_a_builtin_block_rule`,
-   `syscalls::tests::compat_tif_flag_is_per_arch`, vm-test `syscall-*`, CI
+   `syscalls::tests::compat_uses_status_on_x86_and_flags_on_aarch64`,
+   `syscalls::tests::x86_flags_bit_17_is_not_compat`, vm-test `compat-noise`
+   (io_uring task work) and `kill`, CI
    `32-bit syscall guard`.
 3. **No trampolines before arm64 6.0 — done (probe/gating).** Unchanged from
    M8.5: the probe predicts, the attach probe proves, the plan degrades,
@@ -1494,12 +1550,22 @@ container cgroup / pod label resolved from the cgroup path; Tetragon has no equi
 
 ### 24.5 Points reviewed and not adopted
 - **"Write the kernel side in C (Aya's Rust CO-RE is weak)."** True that Rust eBPF lacks clang's
-  `preserve_access_index` relocations; Oxmoat compensates by resolving every kernel field offset from
+  `preserve_access_index` relocations; Oxmoat compensated by resolving every kernel field offset from
   the running kernel's BTF in user space and passing it through `CONFIG`/`TP_OFFSETS` (DESIGN §2, §5.1),
   verified on 6.8 aarch64 with and without LSM. Rewriting working, tested programs is not justified.
   **Re-open trigger:** if a program needs relocation features we cannot emulate (field-existence checks,
   type-dependent layouts across kernel versions) or the offset plumbing exceeds ~40 fields, write *that*
   program in C (`clang -target bpf`, embedded and loaded by Aya, which loads C objects unchanged).
+  **Trigger fired in M13**: 44 hand-plumbed offset fields (34 `KernelOffsets` + 8 `TpOffsets` +
+  2 scalar offsets in `Config`), and the exec path needed `bpf_core_field_exists` for
+  `linux_binprm.interp`. The exec LSM/fentry/kprobe/tracepoint programs
+  and, in M13 part 2, all file hooks and both `sys_enter` transports now live in
+  `oxmoat-ebpf-c/` with real CO-RE (§25); `TpOffsets.exec_filename_loc`,
+  `sys_enter_id` and `sys_enter_args` are gone. The `fmod_ret` shells and the
+  kprobe override probe still use offsets. **Next trigger:** moving the
+  `fmod_ret` shells to C (needs a raw-loader path for `BPF_MODIFY_RETURN`), or
+  another ~10 plumbed fields; it needs its own
+  matrix run because the verifier budget, not the relocation model, is the risk.
 - **"v1 = egress + device only; no policy engine."** Narrow scope is right for a single-purpose
   deployment, but this project's requirements include syscall/file/PKI/sshd/container monitoring and
   Tetragon-compatible policies. We keep the scope, but the §24.4 profile ships only the narrow set, and
@@ -1513,3 +1579,173 @@ container cgroup / pod label resolved from the cgroup path; Tetragon has no equi
 Owning a kernel component across several vendors' kernels. Mitigations already in the plan: probe +
 ladder (§14/§16), fail-open verdicts, audit-first rollout, and the kernel/arch CI matrix (§12.1 L11,
 §23) — which must include the actual vendor kernels before a production rollout.
+
+---
+
+## 25. Real CO-RE in C for the struct-walking programs (M13)
+
+### 25.1 Decision and trigger
+
+§24.5's re-open trigger fired: 44 hand-plumbed offset fields (`KernelOffsets` 34,
+`TpOffsets` 8, plus 2 scalar offsets in `Config`) covered every kernel-field access, and
+the exec path alone needed `task_struct`,
+`nsproxy`, `mnt_namespace`, `pid`/`upid`/`pid_namespace`, `linux_binprm` and the
+`sched_process_exec` trace record. Every access cost a map load plus a bounds-checked
+`bpf_probe_read_kernel`, the verifier had to explore a branchy offset chain, and no
+load-time dead-code elimination was possible.
+
+M13 writes **the struct walkers in C**, compiled by clang with
+`preserve_access_index`/`BPF_CORE_READ`. The object carries BTF relocations that the loader
+resolves against the running kernel's BTF; there are no runtime offsets and no offset map
+for these programs. This is the same model Tetragon/libbpf use. M13 part 2 finished the
+migration: the file ladder and both syscall transports moved from `KernelOffsets` /
+`TpOffsets` to CO-RE, and the remaining offset fields are exactly those the Rust
+`fmod_ret` shells (and the kprobe override probe) still read.
+
+Scope (user decision "option 2"):
+
+| Moved to C (CO-RE) | Stays in Rust (offsets) |
+|---|---|
+| `bprm_check_security` / `security_bprm_check` LSM/fentry/kprobe | `fmod_ret` shells (§16: Aya has no fmod_ret type) |
+| `tp/sched/sched_process_exec` | fork/exit tracepoints (`TP_OFFSETS`, record-only) |
+| all six file hooks × LSM/fentry/kprobe (path walk, inode/parent, container prefixes) | the kprobe override probe (`syscall_block_kprobe`, `pt_regs` + task flags) |
+| `raw_tp/sys_enter` and `tracepoint/raw_syscalls/sys_enter` (filter, rate, scope, args, compat, kill) | |
+
+`fmod_ret` stays in Rust by decision: aya 0.16 has no fmod_ret program type and the raw
+loader in `oxmoat/src/fmod.rs` reuses the Rust object. Its shells keep the
+`KernelOffsets` fields they need. `TpOffsets.exec_filename_loc`, `sys_enter_id` and
+`sys_enter_args` were deleted because the C programs read the trace records with CO-RE
+relocations.
+
+`fmod_ret` stays in Rust by decision: aya 0.16 has no fmod_ret program type and the raw
+loader in `oxmoat/src/fmod.rs` reuses the Rust object. Its `bprm_check_fmod` shell keeps the
+`KernelOffsets` fields it needs. `TpOffsets.exec_filename_loc` was deleted because the C
+tracepoint reads `__data_loc_filename` with a CO-RE reliable relocation.
+
+### 25.2 Object, toolchain and headers
+
+```
+oxmoat-ebpf-c/
+├── src/exec.bpf.c              # exec ladder + sched_process_exec
+├── src/file.bpf.c              # six file hooks × three attach methods
+├── src/syscall.bpf.c           # raw_tp and tracepoint sys_enter
+├── include/oxmoat_abi.h        # checked-in shared ABI (static asserts)
+├── include/aya_shared_maps.h   # weak map definitions merged by bpftool
+├── include/bpf/*.h             # vendored libbpf v1.4.0 headers + bpf_helper_defs.h
+├── include/vmlinux_aarch64.h   # reference BTF (6.8 aarch64)
+├── include/vmlinux_x86_64.h    # reference BTF (5.11 x86_64)
+├── LICENSE-libbpf*             # LGPL-2.1 OR BSD-2-Clause
+└── scripts/gen-vmlinux.sh
+```
+
+- `oxmoat/build.rs` compiles each `src/*.bpf.c` with
+  `clang -target bpf -O2 -g -Wall -Werror -D__TARGET_ARCH_{x86,arm64}` and then links the
+  Rust object with every C object using `bpftool gen object`. `-g` is mandatory:
+  the relocations live in `.BTF.ext`. A missing clang fails the Linux build with a clear
+  error; a non-Linux host build writes an empty placeholder because the Linux-only loader
+  is `cfg(target_os = "linux")`.
+- The BPF target arch follows the **agent target** (`CARGO_CFG_TARGET_ARCH`), so the
+  static-musl x86_64 and aarch64 builds each get their own object.
+- One reference `vmlinux.h` per arch is committed. CO-RE makes *offsets* portable, but the
+  C compiler still needs the target's field **names and types** (notably
+  `struct pt_regs` and `trace_event_raw_sched_process_exec`); hence one header per arch.
+  `scripts/gen-vmlinux.sh` regenerates it from a reference kernel or BTF blob.
+- libbpf headers are pinned at v1.4.0, with both upstream license files. The generated
+  headers are unchanged upstream files.
+
+### 25.3 Map sharing and attachment
+
+The Rust object still creates every map. The C programs reference the same
+kernel maps by name, with no filesystem round trip:
+
+1. `oxmoat/build.rs` compiles each `oxmoat-ebpf-c/src/*.bpf.c` with clang, then
+   statically links the Rust object and every C object into one BPF ELF:
+   `bpftool gen object oxmoat-ebpf-merged rust.o exec.bpf.o file.bpf.o
+   syscall.bpf.o` (libbpf's static linker). The C map definitions are weak and
+   carry aya 0.16's generated BTF map type names
+   (`oxmoat-ebpf-c/include/aya_shared_maps.h`); the linker merges them with the
+   Rust strong definitions and fails the build — never silently splits a map —
+   if the shapes or names diverge.
+2. The loader loads that single object with Aya. CO-RE relocations apply to the
+   C programs and both halves share maps natively; the agent never writes
+   bpffs.
+3. Nothing is pinned, so a SIGKILL cannot leave a pin behind. The systemd unit
+   keeps `ProtectKernelTunables=yes`.
+
+The four exec programs still attach through the existing `AttachPlan` ladder:
+The four programs attach through the existing `AttachPlan` ladder: tracepoint first for
+observe, `lsm → fentry → kprobe` for enforcement. Their names are
+`oxmoat_exec_tp`, `oxmoat_exec_lsm`, `oxmoat_exec_fentry`, `oxmoat_exec_kprobe`.
+
+### 25.4 Relocations and ABI
+
+The programs use these CO-RE relocation kinds, all supported by `aya-obj` 0.6:
+
+| Kind | Where |
+|---|---|
+| `BPF_CORE_FIELD_BYTE_OFFSET` | every `task_struct`, `nsproxy`, `mnt_namespace`, `pid`, `upid`, `pid_namespace`, `linux_binprm`, `pt_regs` and trace-record field |
+| `BPF_CORE_FIELD_EXISTS` | `linux_binprm.interp` (guarded) |
+| `BPF_CORE_TYPE_SIZE` / `FIELD_BYTE_SIZE` / enum relocations | not used (verified available) |
+
+The shared structs (`EventHeader`, `ExecEvent`, `Config`) are defined in
+`oxmoat-ebpf-c/include/oxmoat_abi.h`. `oxmoat-common/tests/abi.rs` embeds that header,
+generates a C file whose `_Static_assert`s are derived from Rust `size_of`/`offset_of!`,
+and compiles it with the host C compiler — a layout change on either side fails the test.
+
+`--btf <file>` now feeds aya's relocation step (`EbpfLoader::btf`) and the remaining
+Rust offset resolver (`btf::resolve_file`) instead of `/sys/kernel/btf/vmlinux`, so a
+BTFHub-style external blob works for both halves of the object.
+
+### 25.5 Measured
+
+Kernel 6.8 aarch64 dev VM:
+- `doctor --load-all`: C programs load with 480–629 processed instructions (vs 258k for
+  the largest Rust file hook), max stack 48 B, no failures.
+- The exec event carries the same `ppid`, `pid_ns`, `mnt_ns`, `cgroup_id`, `comm`,
+  `filename` and `vpid` as before, for all four attach methods; a new pid namespace
+  produces `flags = FROM_OUTSIDE` and `vpid = 1` (container start), as §5.7 requires.
+- The kernel matrix (`testbed/matrix/run-targets.sh`, all seven targets, 0 FAIL) is the
+  authority that the relocations resolve from 5.15 to 7.0. The C programs load on every
+  target (`doctor --load-all`: 490–681 processed instructions); the LSM/fentry variants are
+  probe-skipped only where arm64 has no BPF trampolines or `lsm=bpf` is absent. Debian 12
+  (6.1) loads the kprobe and tracepoint variants (1,005 / 947 instructions) and the suite
+  runs exec through them. See §19.1 for the table.
+- `--btf /sys/kernel/btf/vmlinux` (copied to a file) was exercised end to end: both the
+  Rust offset resolver and the C relocation step read the external blob and exec events
+  still arrive.
+- The statically linked object loads every program (`doctor --load-all`: 53 loaded, 0
+  failed; max 258,393 processed instructions, 25.8 % of the 1M limit; max stack 200 B).
+- `vm-test no-pin` starts the agent and asserts no `/sys/fs/bpf/oxmoat*` exists, then
+  SIGKILLs it and asserts the same; the systemd scenario runs with
+  `ProtectKernelTunables=yes`.
+- `testbed/verify.sh` (dev VM, 6.8): all steps PASS; the full vm-test suite is
+  56 PASS / 0 SKIP / 0 FAIL with both the release and the static binary.
+
+### 25.6 Kernel-side tests and static analysis (M13 part 3)
+
+- `oxmoat selftest bpf` loads the merged object and drives the syscall decision body
+  (`sys_enter_selftest`, sharing `oxs_enter_common` with the attached entry points) through
+  `BPF_PROG_TEST_RUN` with crafted raw-tracepoint contexts. It asserts filter
+  ignore/observe, scope host/containers, the safety rails (agent tgid, audit, break-glass), argument
+  matching (`eq`/`ne`/`mask`, out-of-range index), rate-limit exhaustion and refill, and the compat
+  path. `BPF_PROG_TEST_RUN` has no kernel `pt_regs`; the selftest entry takes the six syscall
+  arguments inline in `args[2..7]`, while the attached `sys_enter_raw` reads only the two slots the
+  kernel passes (a larger maximum context offset is rejected at attach). The
+  compat cases issue the test-run syscall through `int $0x80`, so the program sees the real
+  `TS_COMPAT` bit; kill cases run in forked children (inherit the program fd) and the parent asserts
+  SIGKILL. vm-test runs this harness on every target (`bpf-selftest`).
+- The C sources compile for **both** reference arches (`-D__TARGET_ARCH_x86` and `_arm64`) with
+  `-Wextra -Wshadow -Wpointer-arith -Wundef -Werror`, and `testbed/verify.sh` step `c-analyze` runs
+  `clang --analyze` over every `*.bpf.c`, failing on any finding. The agent build uses the same
+  warning set.
+- A five-minute mixed load in enforce mode with a policy that matches nothing (`testbed/vm-test.sh`
+  scenario `stress`, `OXMOAT_STRESS=1`) asserts zero blocks/kills, zero compat events, stable RSS
+  and no dropped events.
+
+Remaining offset plumbing after M13 part 2: 35 `KernelOffsets` fields + 5 `TpOffsets`
+fields, all used by the fmod_ret shells (file decisions, exec attribution, the compat
+verdict) and the kprobe override probe. The main object's file hooks and both `sys_enter`
+transports are C CO-RE (`file.bpf.c`, `syscall.bpf.c`); `TpOffsets.sys_enter_id` /
+`sys_enter_args` are gone. §24.5 records the next trigger: moving the fmod_ret shells
+themselves to C requires a raw-loader path for `BPF_MODIFY_RETURN` in C; that is a
+separate change because it needs its own matrix run.

@@ -41,6 +41,11 @@ pub mod consts {
     /// `CONTAINER_PATH_RULES: Array<PathRule>[64]`.
     pub const CONTAINER_PATH_RULES_MAX: u32 = 12;
 
+    /// Dentry-walk bound: components per path and bytes per component
+    /// (DESIGN §5.4). Deeper/longer paths are reported, never blocked.
+    pub const MAX_PATH_COMPONENTS: usize = 8;
+    pub const MAX_COMPONENT_BYTES: usize = 64;
+
     pub const COMM_LEN: usize = 16;
     pub const FILENAME_BYTES: usize = 256;
     pub const PATH_BYTES: usize = 256;
@@ -117,6 +122,8 @@ pub mod stats {
     pub const CGROUP_DEVICE: u32 = 9;
     /// One cgroup decision that denied the operation.
     pub const CGROUP_DENIED: u32 = 10;
+    /// One in-container path that the dentry walk could not complete.
+    pub const PATH_TRUNCATED: u32 = 11;
 }
 
 /// `SYSCALL_FILTER` values: ignore / observe / enforce-candidate.
@@ -158,6 +165,9 @@ pub mod file_event_op {
     pub const CHOWN: u32 = 6;
     pub const CREATE: u32 = 7;
     pub const TRUNCATE: u32 = 8;
+    /// Diagnostic: the dentry walk hit its component/length bound, so an
+    /// in-container prefix rule could not be evaluated (DESIGN §5.4).
+    pub const PATH_TRUNCATED: u32 = 9;
 }
 
 /// `struct iattr.ia_valid` bits (`include/linux/fs.h`), used by the
@@ -385,6 +395,18 @@ pub mod arch_kind {
     pub const AARCH64: u8 = 1;
 }
 
+/// 32-bit compat markers (DESIGN §23.2).
+pub mod compat {
+    /// x86_64 `TS_COMPAT` in `task_struct.thread_info.status`
+    /// (`arch/x86/include/asm/thread_info.h`). x86 removed `TIF_IA32` in
+    /// Linux 5.11; bit 17 of `thread_info.flags` is `TIF_NOTIFY_SIGNAL` there
+    /// and must never be used as a compat marker.
+    pub const X86_TS_COMPAT: u32 = 0x0002;
+    /// aarch64 `TIF_32BIT` in `task_struct.thread_info.flags`
+    /// (`arch/arm64/include/asm/thread_info.h`).
+    pub const AARCH64_TIF_32BIT: u32 = 1 << 22;
+}
+
 /// Whether `tgid` is the agent's own thread group. `0` means "not configured"
 /// and matches nothing, so a missing CONFIG can never mute every event.
 #[must_use]
@@ -449,6 +471,9 @@ impl EventKind {
 pub enum Action {
     Observed = 0,
     Blocked = 1,
+    /// The operation was allowed through but the task was sent `SIGKILL`
+    /// (the built-in 32-bit guard, DESIGN §23.2).
+    Killed = 2,
 }
 
 /// Enforcement mode stored in `Config.mode`.
@@ -731,9 +756,10 @@ pub struct Config {
     /// The policy has at least one in-container path rule. `0` skips the
     /// per-open path walk in the container hooks (DESIGN §11 hot path).
     pub has_container_rules: u8,
-    /// `TIF_32BIT`/`TIF_IA32` bit in `task_struct.thread_info.flags` for this
-    /// arch; `0` disables compat detection (DESIGN §23.2). Set whenever the
-    /// BTF offset is resolved, independent of the policy.
+    /// Compat bit for this arch: x86_64 `TS_COMPAT` (`thread_info.status`),
+    /// aarch64 `TIF_32BIT` (`thread_info.flags`); `0` disables compat
+    /// detection (DESIGN §23.2). Set whenever the relevant BTF offset is
+    /// resolved, independent of the policy.
     pub compat_flag: u32,
     /// Byte offset of `struct pt_regs.syscallno` (aarch64 kprobe context).
     /// `0` when unresolved; the kernel helper then uses the ABI constant.
@@ -759,8 +785,12 @@ pub struct KernelOffsets {
     pub task_mm: u32,
     pub task_comm: u32,
     pub task_flags: u32,
-    /// `task_struct.thread_info.flags` (compat-task detection, DESIGN §23.2).
+    /// `task_struct.thread_info.flags` (aarch64 `TIF_32BIT`, DESIGN §23.2).
     pub task_thread_info_flags: u32,
+    /// `task_struct.thread_info.status` (x86_64 `TS_COMPAT`, DESIGN §23.2).
+    /// Absent on aarch64; the loader disables the guard there if its own
+    /// field is missing, never guessing.
+    pub task_thread_info_status: u32,
     /// `linux_binprm.interp` (binfmt_misc interpreter path, DESIGN §23.7).
     pub bprm_interp: u32,
     // nsproxy
@@ -813,6 +843,7 @@ impl KernelOffsets {
             task_comm: Self::MISSING,
             task_flags: Self::MISSING,
             task_thread_info_flags: Self::MISSING,
+            task_thread_info_status: Self::MISSING,
             bprm_interp: Self::MISSING,
             nsproxy_mnt_ns: Self::MISSING,
             nsproxy_pid_ns_for_children: Self::MISSING,
@@ -859,8 +890,6 @@ impl Default for KernelOffsets {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TpOffsets {
-    /// `sched_process_exec`: `__data_loc char filename[]`.
-    pub exec_filename_loc: u32,
     /// `sched_process_fork`: static `char parent_comm[16]` (0 for data_loc).
     pub fork_parent_comm: u32,
     pub fork_parent_pid: u32,
@@ -869,10 +898,6 @@ pub struct TpOffsets {
     /// `sched_process_fork`: `__data_loc char child_comm[]` (newer kernels).
     pub fork_child_comm_loc: u32,
     pub fork_child_pid: u32,
-    /// `raw_syscalls/sys_enter`: `long id`.
-    pub sys_enter_id: u32,
-    /// `raw_syscalls/sys_enter`: `unsigned long args[6]`.
-    pub sys_enter_args: u32,
 }
 
 /// `FileEvent.rule_id` high bit: the low bits are an index into
@@ -1118,8 +1143,8 @@ const _: () = {
     assert!(size_of::<ForkEvent>() == 96);
     assert!(size_of::<ExitEvent>() == 72);
     assert!(size_of::<Config>() == 184);
-    assert!(size_of::<KernelOffsets>() == 136);
-    assert!(size_of::<TpOffsets>() == 32);
+    assert!(size_of::<KernelOffsets>() == 140);
+    assert!(size_of::<TpOffsets>() == 20);
     assert!(size_of::<InodeKey>() == 16);
     assert!(size_of::<WatchRule>() == 24);
     assert!(size_of::<ArgMatch>() == 16);

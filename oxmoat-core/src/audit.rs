@@ -118,10 +118,13 @@ pub fn report(text: &str) -> Result<Report, AuditError> {
         if event.would_block {
             entry.would_block += 1;
         }
-        if event.action == crate::event::Action::Blocked {
+        if matches!(
+            event.action,
+            crate::event::Action::Blocked | crate::event::Action::Killed
+        ) {
             entry.blocked += 1;
         }
-        if !event.would_block && event.action != crate::event::Action::Blocked {
+        if !event.would_block && event.action == crate::event::Action::Observed {
             continue;
         }
         if let Some(exe) = event

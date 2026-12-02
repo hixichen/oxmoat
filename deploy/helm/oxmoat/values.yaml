@@ -138,7 +138,8 @@ nodeSelector:
 tolerations:
   - operator: Exists
 
-# Host paths mounted read-only, except /sys/fs/bpf (writable map pins).
+# Every host path is mounted read-only. The agent never writes bpffs: the
+# Rust and CO-RE C programs are one statically linked object (DESIGN §25.3).
 hostMounts:
   - name: btf
     mountPath: /sys/kernel/btf
@@ -163,7 +164,7 @@ hostMounts:
   - name: bpf
     mountPath: /sys/fs/bpf
     hostPath: /sys/fs/bpf
-    readOnly: false
+    readOnly: true
     type: DirectoryOrCreate
   - name: kube
     mountPath: /etc/kubernetes

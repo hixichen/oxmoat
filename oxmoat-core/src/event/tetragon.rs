@@ -114,6 +114,9 @@ fn process_value(process: &Process) -> Value {
 }
 
 fn action_name(event: &Event) -> &'static str {
+    if event.action == Action::Killed {
+        return "KPROBE_ACTION_SIGKILL";
+    }
     if event.action == Action::Blocked
         || (matches!(event.kind, EventKind::Syscall | EventKind::CompatSyscall)
             && event.rule.is_some()

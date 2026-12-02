@@ -41,7 +41,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # only, so `jq_e 'select(...)' events.jsonl` fails whenever the final event does not match.
 # Succeed when ANY output is neither false nor null (jq 1.7 semantics for select filters).
 # No `grep -q`: an early exit would SIGPIPE jq and fail the pipeline under pipefail.
-jq_e() { command jq -c "$@" | grep -vxE 'false|null' >/dev/null; }
+jq_e() {
+  local out
+  # The agent appends while these assertions run; a partially written last
+  # line makes jq exit non-zero *after* emitting the complete matches. Judge
+  # the emitted records, not jq's trailing error (empty output still fails).
+  out="$(command jq -c "$@" 2>/dev/null || true)"
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out" | grep -vxE 'false|null' >/dev/null
+}
 cd "$ROOT"
 
 for tool in jq unshare nsenter pgrep python3 timeout file; do
@@ -118,7 +126,50 @@ safe_rm_rf() {
   $SUDO rm -rf --one-file-system -- "$path"
 }
 
+# Fail if the agent left a bpffs pin. The CO-RE C programs are statically
+# linked with the Rust programs (DESIGN §25.3), so the agent must never write
+# /sys/fs/bpf, not even transiently.
+assert_no_bpf_pins() {
+  local name="$1" events="$2" pins
+  pins="$(ls -d /sys/fs/bpf/oxmoat* 2>/dev/null || true)"
+  [ -z "$pins" ] || fail_scenario "$name" "bpffs pin left behind: $pins" "$events"
+}
+
+# Per-architecture syscall numbers. The suite runs on aarch64 VMs and on the
+# x86_64 CI runner; a raw number in a scenario is a latent cross-arch bug
+# (280 is bpf on aarch64 but utimensat on x86_64). Route every number here.
+syscall_nr() {
+  local name="$1" machine
+  machine="$(uname -m)"
+  case "$name:$machine" in
+    bpf:x86_64) echo 321 ;;
+    bpf:aarch64 | bpf:arm64) echo 280 ;;
+    io_uring_setup:x86_64 | io_uring_setup:aarch64 | io_uring_setup:arm64) echo 425 ;;
+    *)
+      echo "unknown syscall '$name' for $machine" >&2
+      return 1
+      ;;
+  esac
+}
+
 cleanup() {
+  # A forked watchdog subshell inherits this EXIT trap. When run_timed stops
+  # its timer, that subshell must not run the global cleanup: it would delete
+  # CAPS_LOG and stop the real watchdog mid-suite, silently turning every
+  # later capability check into a SKIP. Only the main shell owns this state.
+  if [ "${BASHPID:-$$}" != "$$" ]; then
+    # `exit`, not `return`: bash can resume the EXIT trap after a `return`
+    # when the subshell still has an unreaped child (the killed timer sleep).
+    exit 0
+  fi
+  # A scenario that fails exits through here without returning to run_timed:
+  # stop its watchdog so it cannot hold stdout open for the full deadline.
+  if [ -n "${SCENARIO_TIMER:-}" ]; then
+    # The watchdog is a setsid group leader; SIGKILL wipes timeout+sh+sleep
+    # without running any trap.
+    kill -KILL -- "-$SCENARIO_TIMER" 2>/dev/null || kill -KILL "$SCENARIO_TIMER" 2>/dev/null || true
+    SCENARIO_TIMER=""
+  fi
   if [ -n "${SERVER_PID:-}" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
@@ -131,7 +182,7 @@ cleanup() {
     CGROUP_DIR=""
   fi
   if [ -n "${WATCHDOG_PID:-}" ]; then
-    kill "$WATCHDOG_PID" 2>/dev/null || true
+    kill -KILL -- "-$WATCHDOG_PID" 2>/dev/null || kill -KILL "$WATCHDOG_PID" 2>/dev/null || true
     WATCHDOG_PID=""
   fi
   if [ "${UNIT_INSTALLED:-0}" = 1 ]; then
@@ -198,7 +249,8 @@ cleanup() {
     /tmp/oxmoat-systemd.* /tmp/oxmoat-container.* /tmp/oxmoat-install.* \
     /tmp/oxmoat-health.* /tmp/oxmoat-memory.* /tmp/oxmoat-degraded.* \
     /tmp/oxmoat-coverage.* /tmp/oxmoat-matrix.* \
-    /tmp/oxmoat-modes.* /tmp/oxmoat-drift.* /tmp/oxmoat-escape.* /tmp/oxmoat-ports.* /tmp/oxmoat-fault-m11.*; do
+    /tmp/oxmoat-modes.* /tmp/oxmoat-drift.* /tmp/oxmoat-escape.* /tmp/oxmoat-ports.* /tmp/oxmoat-fault-m11.* \
+    /tmp/oxmoat-nopin.* /tmp/oxmoat-compat.*; do
     [ -d "$dir" ] || continue
     safe_rm_rf "$dir" 2>/dev/null || true
   done
@@ -206,6 +258,7 @@ cleanup() {
   $SUDO rmdir /var/log/oxmoat 2>/dev/null || true
   $SUDO rm -f /etc/kubernetes/pki/ca.key /etc/kubernetes/pki/old.key \
     /etc/kubernetes/pki/new.key /etc/kubernetes/pki/ca.key.new \
+    /etc/kubernetes/pki/reimported.key /etc/kubernetes/oxmoat-moved.* \
     /usr/local/bin/kube-apiserver /usr/local/bin/oxmoat-allow-cat 2>/dev/null || true
   $SUDO rmdir /etc/kubernetes/pki 2>/dev/null || true
   if [ "${KUBE_ROOT_CREATED:-0}" = 1 ]; then
@@ -236,13 +289,15 @@ trap 'exit 143' TERM
 # whole suite; CI adds its own outer `timeout` as a second line of defence.
 WATCHDOG_SECS="${OXMOAT_VMTEST_WATCHDOG:-3600}"
 if [ "$WATCHDOG_SECS" -gt 0 ]; then
-  (
-    sleep "$WATCHDOG_SECS"
-    echo "FAIL: global vm-test watchdog (${WATCHDOG_SECS}s) expired" >&2
-    kill -TERM $$ 2>/dev/null || true
-    sleep 10
-    kill -KILL $$ 2>/dev/null || true
-  ) &
+  # A shell subshell would inherit the EXIT trap; when it is killed while
+  # waiting for a child, bash can still run the global cleanup mid-suite
+  # (deleting the capability cache and stopping the real watchdog). Use a
+  # fresh `sh` under `timeout` in its own process group instead: no inherited
+  # traps, and the group is killed with SIGKILL when the suite ends.
+  setsid timeout "$WATCHDOG_SECS" sh -c '
+    trap "echo \"FAIL: global vm-test watchdog (${0}s) expired\" >&2; kill -TERM \"$1\" 2>/dev/null" TERM
+    sleep infinity
+  ' "$WATCHDOG_SECS" "$$" >&2 &
   WATCHDOG_PID=$!
 fi
 
@@ -268,6 +323,13 @@ file "$BIN" | sed 's/^/    /'
 CAPS_LOG="$(mktemp "/tmp/oxmoat-smoke.caps.XXXXXX")"
 $SUDO "$BIN" doctor >"$CAPS_LOG" 2>&1 || true
 cap_ok() {
+  if [ ! -r "$CAPS_LOG" ]; then
+    # Something removed the cache; re-probe rather than silently reporting
+    # every feature as missing (which would turn scenarios into false SKIPs).
+    echo "==> capability cache lost; re-probing doctor" >&2
+    CAPS_LOG="$(mktemp "/tmp/oxmoat-smoke.caps.XXXXXX")"
+    $SUDO "$BIN" doctor >"$CAPS_LOG" 2>&1 || true
+  fi
   grep -qE "^\[ok\][[:space:]]+$1([[:space:]]|$)" "$CAPS_LOG"
 }
 caps_have() {
@@ -385,6 +447,29 @@ run_scenario() {
   NSPID=""
   UNSHARE_PID=""
 
+  # Exec through a `#!` interpreter: the event carries the script path.
+  local script="$work/script.$$"
+  printf '#!/bin/sh\nexit 0\n' >"$script"
+  chmod 755 "$script"
+  "$script"
+
+  # binfmt_misc, when the VM has it mounted: an extension handler whose
+  # interpreter is /bin/true, so the exec event names the fake file. The
+  # handler is unregistered immediately (never an ELF magic handler, which
+  # would shadow every binary in the VM).
+  BINFMT=0
+  local fake="$work/fake.oxm" binfmt_dir="/proc/sys/fs/binfmt_misc"
+  printf 'not a binary\n' >"$fake"
+  chmod 755 "$fake"
+  if [ -r "$binfmt_dir/status" ] && grep -q enabled "$binfmt_dir/status"; then
+    if echo ':oxmoat-vmtest:E::oxm::/bin/true:' \
+        | $SUDO tee "$binfmt_dir/register" >/dev/null 2>&1; then
+      BINFMT=1
+      "$fake" >/dev/null 2>&1 || true
+      echo -1 | $SUDO tee "$binfmt_dir/oxmoat-vmtest" >/dev/null 2>&1 || true
+    fi
+  fi
+
   sleep 1
   echo "==> [$name] stopping agent"
   stop_agent
@@ -427,6 +512,21 @@ run_scenario() {
     cat "$events" >&2
     exit 1
   }
+
+  jq_e --arg script "$script" 'select(.kind == "exec" and .exec.filename == $script)' \
+    "$events" >/dev/null || {
+    echo "[$name] FAIL: no exec event for the #! script" >&2
+    cat "$events" >&2
+    exit 1
+  }
+  if [ "$BINFMT" -eq 1 ]; then
+    jq_e --arg fake "$fake" 'select(.kind == "exec" and .exec.filename == $fake)' \
+      "$events" >/dev/null || {
+      echo "[$name] FAIL: no exec event for the binfmt_misc file" >&2
+      cat "$events" >&2
+      exit 1
+    }
+  fi
 
   jq_e 'select(.kind == "agent" and .rule == "capabilities")' "$events" >/dev/null || {
     echo "[$name] FAIL: no capabilities agent event" >&2
@@ -542,19 +642,23 @@ run_timed() {
   # Per-scenario watchdog: a scenario that blocks without a deadline fails with
   # its own name instead of consuming the whole CI job.
   local limit="${OXMOAT_SCENARIO_TIMEOUT:-300}" timer=""
+  [ "$name" = stress ] && limit="${OXMOAT_STRESS_TIMEOUT:-420}"
   if [ "$limit" -gt 0 ]; then
-    (
-      sleep "$limit"
-      echo "FAIL: [$name] exceeded the ${limit}s scenario deadline" >&2
-      kill -TERM $$ 2>/dev/null || true
-    ) </dev/null >&2 &
+    # Fresh `sh` under `timeout` in its own process group (see the global
+    # watchdog): no inherited EXIT trap, and SIGKILL cleans up the group.
+    setsid timeout "$limit" sh -c '
+      trap "echo \"FAIL: [$1] exceeded the ${0}s scenario deadline\" >&2; kill -TERM \"$2\" 2>/dev/null" TERM
+      sleep infinity
+    ' "$limit" "$name" "$$" </dev/null >&2 &
     timer=$!
+    SCENARIO_TIMER="$timer"
   fi
   "$@"
   local rc=$?
   if [ -n "$timer" ]; then
-    kill "$timer" 2>/dev/null || true
+    kill -KILL -- "-$timer" 2>/dev/null || kill -KILL "$timer" 2>/dev/null || true
     wait "$timer" 2>/dev/null || true
+    SCENARIO_TIMER=""
   fi
   local elapsed=$(( $(date +%s) - SCENARIO_START ))
   echo "==> [$name] finished in ${elapsed}s (rc=$rc)"
@@ -635,6 +739,13 @@ $SUDO cp "$(command -v python3)" "$kube_exe"
   $SUDO chown 1:1 "$pki/ca.key"
   $SUDO touch "$pki/new.key"
   $SUDO rm -f "$pki/old.key"
+  # Rename across directories out of and back into the watched tree; the
+  # destination does not exist yet (negative dentry -> parent-inode fallback).
+  # Same filesystem (the parent directory): /tmp may be tmpfs on AL2023 and
+  # Ubuntu 26, where mv would copy+unlink instead of rename.
+  $SUDO mv "$pki/new.key" "$pki/../oxmoat-moved.$$"
+  $SUDO mv "$pki/../oxmoat-moved.$$" "$pki/reimported.key"
+  $SUDO rm -f "$pki/reimported.key"
   # Same mode: still one chmod through the built-in ssh-config rule.
   local ssh_mode
   ssh_mode="$(stat -c %a /etc/ssh/sshd_config)"
@@ -643,7 +754,35 @@ $SUDO cp "$(command -v python3)" "$kube_exe"
   echo "==> [$name] stopping agent"
   stop_agent
 
-  $SUDO rm -f "$pki/ca.key" "$pki/old.key" "$pki/new.key" "$pki/ca.key.new"
+  # The right `inode_setattr` variant follows the kernel's actual argument
+  # layout, which the loader resolves from BTF (Debian 12's 6.1 backports the
+  # 6.3 `mnt_idmap` argument). Compare the attached program with that layout;
+  # the BPF LSM trampoline never carries the idmap argument.
+  local kvariant lsm_base probe_base expect_idmap actual_idmap is_lsm
+  kvariant="$(grep -o '"variant":"inode_setattr_[a-z_]*"' "$log" | tail -1 || true)"
+  [ -n "$kvariant" ] \
+    || fail_scenario "$name" "no inode_setattr variant was reported in the log" "$events"
+  lsm_base="$(grep -o '"setattr_lsm_base":[0-9]*' "$log" | tail -1 | cut -d: -f2)"
+  probe_base="$(grep -o '"setattr_probe_base":[0-9]*' "$log" | tail -1 | cut -d: -f2)"
+  [ -n "$lsm_base" ] && [ -n "$probe_base" ] \
+    || fail_scenario "$name" "no inode_setattr argument layout was reported in the log" "$events"
+  expect_idmap=0 actual_idmap=0 is_lsm=0
+  case "$kvariant" in
+    *_lsm\") is_lsm=1 ;;
+  esac
+  if [ "$is_lsm" -eq 1 ]; then
+    expect_idmap="$lsm_base"
+  else
+    expect_idmap="$probe_base"
+  fi
+  case "$kvariant" in
+    *_idmap\") actual_idmap=1 ;;
+  esac
+  [ "$actual_idmap" -eq "$expect_idmap" ] \
+    || fail_scenario "$name" "attached $kvariant but BTF resolved lsm=$lsm_base probe=$probe_base (expected idmap=$expect_idmap)" "$events"
+
+  $SUDO rm -f "$pki/ca.key" "$pki/old.key" "$pki/new.key" "$pki/ca.key.new" \
+    "$pki/reimported.key" "$pki/../oxmoat-moved.$$"
   $SUDO rmdir "$pki" 2>/dev/null || true
   $SUDO rm -f "$kube_exe"
 
@@ -704,6 +843,12 @@ $SUDO cp "$(command -v python3)" "$kube_exe"
   jq_e --arg new "$rename_new" 'select(.kind == "file" and .op == "rename"
       and .path == $new)' "$events" >/dev/null \
     || fail_scenario "$name" "rename event does not carry the destination path" "$events"
+  jq_e --arg old "$pki/new.key" 'select(.kind == "file" and .op == "rename"
+      and .path == $old)' "$events" >/dev/null \
+    || fail_scenario "$name" "no rename event for a move out of the watched dir" "$events"
+  jq_e --arg new "$pki/reimported.key" 'select(.kind == "file" and .op == "rename"
+      and .path == $new)' "$events" >/dev/null \
+    || fail_scenario "$name" "no rename event for a move into the watched dir (negative dentry)" "$events"
 
   jq_e 'select(.kind == "agent" and ((.message // "") | test("watch_matches=[1-9]")))' \
     "$events" >/dev/null \
@@ -729,6 +874,131 @@ $SUDO cp "$(command -v python3)" "$kube_exe"
     || fail_scenario "$name" "file events do not carry source=$expected_source" "$events"
 
   echo "==> [$name] PASS (events: $events)"
+}
+
+
+# M13 part 3: drive sys_enter_raw with BPF_PROG_TEST_RUN. The harness asserts
+# filter/scope/rails/arg matching/rate limiting and compat kill decisions;
+# kills run in forked children (DESIGN §19).
+run_bpf_selftest_scenario() {
+  local name="bpf-selftest"
+  skip_unless "$name" raw_tp || return 0
+  local out rc=0
+  out="$(mktemp "/tmp/oxmoat-bpf-selftest.XXXXXX")"
+  echo "==> [$name] running oxmoat selftest bpf"
+  $SUDO "$BIN" selftest bpf >"$out" 2>&1 || rc=$?
+  sed 's/^/    /' "$out"
+  if [ "$rc" -ne 0 ] || grep -q '^FAIL' "$out"; then
+    fail_scenario "$name" "bpf selftest failed (rc=$rc)" "$out"
+  fi
+  safe_rm_rf "$out"
+  echo "==> [$name] PASS"
+}
+
+# Five minutes of mixed load with every C program attached in enforce mode and
+# a policy that matches nothing: zero blocks/kills are allowed (DESIGN §19).
+# Gated by OXMOAT_STRESS=1 so the normal matrix stays fast.
+run_stress_scenario() {
+  local name="stress"
+  if [ "${OXMOAT_STRESS:-0}" != 1 ]; then
+    echo "==> [$name] SKIP: set OXMOAT_STRESS=1 to run the 5-minute no-false-positive load"
+    return 0
+  fi
+  skip_unless "$name" syscalls || return 0
+  local work events log base rss_start rss_end
+  work="$(mktemp -d "/tmp/oxmoat-stress-run.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  base="$(mktemp -d "/tmp/oxmoat-stress.XXXXXX")"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-stress-no-match.yaml --mode enforce --log-level info --log-format json
+  rss_start="$(awk '/VmRSS:/ {print $2}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
+
+  python3 - "$base" 300 <<'PY' || true
+import multiprocessing as mp
+import os
+import subprocess
+import sys
+import time
+
+base = sys.argv[1]
+seconds = int(sys.argv[2])
+deadline = time.time() + seconds
+
+def file_worker(_):
+    i = 0
+    while time.time() < deadline:
+        path = os.path.join(base, f"f{i % 64}")
+        try:
+            with open(path, "w") as handle:
+                handle.write("x" * 4096)
+            os.rename(path, path + ".r")
+            os.unlink(path + ".r")
+        except OSError:
+            pass
+        i += 1
+        time.sleep(0.001)
+
+def exec_worker(_):
+    # Every exec is one record; 20/s for five minutes is enough load without
+    # producing millions of JSON lines (which would OOM the assertions).
+    while time.time() < deadline:
+        subprocess.run(["/bin/true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.05)
+
+def ioctl_worker(_):
+    import fcntl
+    while time.time() < deadline:
+        try:
+            fd = os.open("/dev/null", os.O_RDONLY)
+            try:
+                fcntl.ioctl(fd, 0x5401, b"\x00" * 4)  # TIOCGWINSZ -> ENOTTY
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+workers = [
+    mp.Process(target=file_worker, args=(0,)),
+    mp.Process(target=file_worker, args=(1,)),
+    mp.Process(target=exec_worker, args=(0,)),
+    mp.Process(target=ioctl_worker, args=(0,)),
+]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join(timeout=seconds + 30)
+PY
+  sleep 2
+  rss_end="$(awk '/VmRSS:/ {print $2}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
+  stop_agent
+
+  local blocked kills compat errors dropped
+  blocked="$(jq -s '[.[] | select(.action == "blocked" or .action == "killed")] | length' "$events")"
+  [ "$blocked" -eq 0 ] || fail_scenario "$name" "$blocked blocked/killed events under a non-matching policy" "$events"
+  compat="$(jq -s '[.[] | select(.kind == "compat_syscall")] | length' "$events")"
+  [ "$compat" -eq 0 ] || fail_scenario "$name" "$compat compat_syscall events from 64-bit workers" "$events"
+  kills="$(jq -s '[.[] | select(.kind == "agent" and ((.message // "") | test("killed=[1-9]"))) ] | length' "$events")"
+  [ "$kills" -eq 0 ] || fail_scenario "$name" "kernel killed counter is non-zero" "$events"
+  errors="$(grep -c '"level":"ERROR"' "$log" || true)"
+  [ "$errors" -eq 0 ] || fail_scenario "$name" "$errors ERROR log lines during the stress run" "$events"
+  # The last agent record is `stopped`, whose message has no `kernel_drops=`;
+  # select the periodic stats records. `|| true` keeps pipefail+set -e from
+  # exiting the suite when a short run produced no stats record.
+  dropped="$(jq -sr '[.[] | select(.kind == "agent") | (.message // "")
+      | select(test("kernel_drops="))] | last // ""' "$events" \
+    | grep -o 'kernel_drops=[0-9]*' | tail -1 | cut -d= -f2 || true)"
+  [ "${dropped:-0}" -eq 0 ] || fail_scenario "$name" "kernel dropped ${dropped:-?} events" "$events"
+  if [ "$rss_start" -gt 0 ] && [ "$rss_end" -gt $((rss_start + 32768)) ]; then
+    fail_scenario "$name" "agent RSS grew from ${rss_start}kB to ${rss_end}kB" "$events"
+  fi
+  echo "==> [$name] PASS (rss ${rss_start}kB -> ${rss_end}kB, events: $events)"
+  safe_rm_rf "$base" || true
 }
 
 # Syscall monitoring: names, decoded arguments, and the per-tgid rate limit.
@@ -814,7 +1084,8 @@ PYMOUNT
 # tmpfs populated with *copies* of a shell, cat and their libraries; the host
 # filesystem is never bind-mounted into it.
 run_container_paths_scenario() {
-  local name="container-paths"
+  local name="$1" mode="$2"
+  shift 2
   skip_unless "$name" lsm || return 0
   local work events log host_marker="/usr/local/bin/oxmoat-host-write-$$"
   work="$(mktemp -d "/tmp/oxmoat-croot-run.XXXXXX")"
@@ -826,7 +1097,7 @@ run_container_paths_scenario() {
   chmod 666 "$events" "$log"
 
   $SUDO mount -t tmpfs tmpfs "$CROOT"
-  $SUDO mkdir -p "$CROOT/bin" "$CROOT/usr/bin" \
+  $SUDO mkdir -p "$CROOT/bin" "$CROOT/usr/bin" "$CROOT/mnt" \
     "$CROOT/var/run/secrets/kubernetes.io/serviceaccount"
   $SUDO cp -L /bin/sh "$CROOT/bin/sh"
   $SUDO cp -L /bin/cat "$CROOT/bin/cat"
@@ -837,13 +1108,26 @@ run_container_paths_scenario() {
     $SUDO cp -L "$lib" "$CROOT$lib"
   done
   echo token | $SUDO tee "$CROOT/var/run/secrets/kubernetes.io/serviceaccount/token" >/dev/null
+  # A bind mount inside the same filesystem does not create dentries: the
+  # dentry walk below reports the fs-relative path (/usr/bin/bind-probe), not
+  # the mount point (/mnt/bind-probe). DESIGN §5.4 records this limitation.
+  $SUDO mount --bind "$CROOT/usr/bin" "$CROOT/mnt"
+  # The chroot only ships sh and cat; create the deep tree from outside and
+  # pass the 100-byte component in, so the in-container shell needs no tools.
+  $SUDO mkdir -p "$CROOT/usr/bin/d1/d2/d3/d4/d5/d6/d7/d8"
+  local long_name
+  long_name="$(awk 'BEGIN{for(i=0;i<100;i++)printf "a"}')"
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-container-paths.yaml --log-level info --log-format json
+    --policy policies/test-container-paths.yaml --mode "$mode" --log-level info --log-format json
 
-  if ! timeout 30 $SUDO unshare --mount --pid --fork chroot "$CROOT" /bin/sh -c \
-    'echo evil > /usr/bin/evil; /bin/cat /var/run/secrets/kubernetes.io/serviceaccount/token' >/dev/null 2>&1; then
+  if ! timeout 60 $SUDO unshare --mount --pid --fork chroot "$CROOT" /bin/sh -c \
+    "echo evil > /usr/bin/evil
+     /bin/cat /var/run/secrets/kubernetes.io/serviceaccount/token
+     echo deep > /usr/bin/d1/d2/d3/d4/d5/d6/d7/d8/deepfile
+     echo long > /usr/bin/$long_name
+     echo bind > /mnt/bind-probe" >/dev/null 2>&1; then
     fail_scenario "$name" "chroot run failed" "$events"
   fi
   # A host-mount-namespace write must not match a containerPaths rule.
@@ -864,6 +1148,26 @@ run_container_paths_scenario() {
   if jq_e 'select(.kind == "file"
               and ((.path // "") | contains("oxmoat-host-write")))' "$events" >/dev/null; then
     fail_scenario "$name" "host-side write matched a containerPaths rule" "$events"
+  fi
+  # Truncated walks (11 components / a 100-byte component) are reported, not
+  # silently dropped, and are not blocked.
+  local truncated
+  truncated="$(jq -s '[.[] | select(.kind == "file" and .op == "path_truncated")] | length' "$events")"
+  [ "$truncated" -ge 2 ] \
+    || fail_scenario "$name" "expected >=2 path_truncated events for the deep/long paths, got $truncated" "$events"
+  if jq_e 'select(.kind == "file" and .op == "path_truncated" and .action == "blocked")' "$events" >/dev/null; then
+    fail_scenario "$name" "a truncated path was blocked" "$events"
+  fi
+  if jq_e 'select(.action == "blocked" or .action == "killed")' "$events" >/dev/null; then
+    fail_scenario "$name" "the observe-only container policy blocked something in $mode mode" "$events"
+  fi
+  # The bind-mounted file reports its fs-relative path; the /usr/bin rule
+  # matches it because the underlying dentry is /usr/bin/bind-probe.
+  jq_e 'select(.kind == "file" and .path == "/usr/bin/bind-probe"
+              and (.op == "write" or .op == "create"))' "$events" >/dev/null \
+    || fail_scenario "$name" "bind-mounted file did not report the fs-relative path /usr/bin/bind-probe" "$events"
+  if jq_e 'select(.kind == "file" and .path == "/mnt/bind-probe")' "$events" >/dev/null; then
+    fail_scenario "$name" "bind-mounted file reported the mount-point path" "$events"
   fi
 
   $SUDO umount -R "$CROOT" 2>/dev/null || true
@@ -1297,11 +1601,13 @@ run_kill_scenario() {
   start_agent "$name" "$events" "$log" \
     --policy policies/test-kill.yaml --mode enforce --log-level info --log-format json
 
+  local nr
+  nr="$(syscall_nr bpf)" || fail_scenario "$name" "no bpf syscall number for $(uname -m)" "$events"
   status=0
-  $SUDO python3 -c 'import ctypes; ctypes.CDLL(None, use_errno=True).syscall(280, 0, 0, 0)' \
+  $SUDO python3 -c 'import ctypes, sys; ctypes.CDLL(None, use_errno=True).syscall(int(sys.argv[1]), 0, 0, 0)' "$nr" \
     >/dev/null 2>&1 || status=$?
   [ "$status" -eq 137 ] \
-    || fail_scenario "$name" "bpf syscall status $status (expected SIGKILL=137)" "$events"
+    || fail_scenario "$name" "bpf syscall ($nr) status $status (expected SIGKILL=137)" "$events"
 
   sleep 2
   stop_agent
@@ -1315,12 +1621,69 @@ run_kill_scenario() {
   echo "==> [$name] PASS (events: $events)"
 }
 
+# Bug 1 regression: a 64-bit task doing io_uring task work sets
+# TIF_NOTIFY_SIGNAL (x86 flags bit 17). It must never be mistaken for a compat
+# task: zero `compat_syscall` events and no kill in enforce mode.
+run_compat_noise_scenario() {
+  local name="compat-noise"
+  skip_unless "$name" syscalls || return 0
+  local work events log nr
+  work="$(mktemp -d "/tmp/oxmoat-compat.${name}.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  nr="$(syscall_nr io_uring_setup)" || fail_scenario "$name" "no io_uring_setup number" "$events"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy policies/test-enforce.yaml --mode enforce --log-format json
+
+  local rc=0
+  $SUDO python3 - "$nr" <<'PY' || rc=$?
+import ctypes, os, sys
+nr = int(sys.argv[1])
+libc = ctypes.CDLL(None, use_errno=True)
+params = ctypes.create_string_buffer(256)
+fd = libc.syscall(nr, 8, ctypes.byref(params))
+if fd < 0:
+    err = ctypes.get_errno()
+    # ENOSYS/EACCES/EPERM: io_uring is unavailable in this kernel/VM.
+    sys.exit(77 if err in (38, 1, 13) else 1)
+# Closing the ring consumes the io_uring task work on this task.
+os.close(fd)
+PY
+  if [ "$rc" -eq 77 ]; then
+    stop_agent
+    echo "==> [$name] SKIP: io_uring is unavailable on this kernel"
+    return 0
+  fi
+  [ "$rc" -eq 0 ] || fail_scenario "$name" "io_uring workload failed (status $rc)" "$events"
+
+  # Ordinary 64-bit syscalls from the same kind of task.
+  /bin/true
+  echo compat-noise >"$work/noise.txt"
+  cat "$work/noise.txt" >/dev/null
+  sleep 2
+  stop_agent
+
+  if jq -e 'select(.kind == "compat_syscall")' "$events" >/dev/null 2>&1; then
+    fail_scenario "$name" "false compat_syscall event from a 64-bit io_uring task" "$events"
+  fi
+  if jq -e 'select(.kind == "agent" and ((.message // "") | test("killed=[1-9]")))' \
+    "$events" >/dev/null 2>&1; then
+    fail_scenario "$name" "the 32-bit guard killed a 64-bit io_uring task" "$events"
+  fi
+  echo "==> [$name] PASS (events: $events)"
+}
+
 # Program ids loaded since `before` (bpftool is optional; empty without it).
 new_bpf_progs() {
   local before="$1" after="$2" id name new_ids
   new_ids="$(comm -13 \
-    <(printf '%s\n' "$before" | awk '{print $1}' | sed '/^$/d' | sort -n) \
-    <(printf '%s\n' "$after" | awk '{print $1}' | sed '/^$/d' | sort -n))"
+    <(printf '%s\n' "$before" | awk '{print $1}' | sed '/^$/d' | sort) \
+    <(printf '%s\n' "$after" | awk '{print $1}' | sed '/^$/d' | sort))"
   while read -r id; do
     [ -n "$id" ] || continue
     name="$(printf '%s\n' "$after" | awk -v id="$id" '$1 == id { print $2; exit }')"
@@ -1487,7 +1850,6 @@ EOF
     -e "s|^ExecStart=.*|ExecStart=$BIN run --policy $policy --log-format json --listen 127.0.0.1:$health_port|" \
     -e "s|^ConditionPathExists=.*|ConditionPathExists=$policy|" \
     -e "s|^EnvironmentFile=.*|EnvironmentFile=-$env_file|" \
-    -e "s|^ReadWritePaths=.*|ReadWritePaths=-/sys/fs/bpf|" \
     "$ROOT/deploy/systemd/oxmoat.service" >"$work/oxmoat-vmtest.service"
 
   echo "==> [$name] verifying the unit"
@@ -1558,8 +1920,17 @@ EOF
     fail_scenario "$name" "the unit did not report startup" "$events"
   fi
 
-  if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 \
-    "http://127.0.0.1:$health_port/healthz" || true)" != 200 ]; then
+  # `oxmoat started` is emitted just before the runtime binds the optional HTTP
+  # endpoint, so retry briefly instead of racing the bind (the CO-RE object
+  # load added ~1 s to startup on the dev VM).
+  health_code=""
+  for _ in $(seq 1 100); do
+    health_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 1 \
+      "http://127.0.0.1:$health_port/healthz" 2>/dev/null || true)"
+    [ "$health_code" = 200 ] && break
+    sleep 0.1
+  done
+  if [ "$health_code" != 200 ]; then
     fail_scenario "$name" "the unit's /healthz did not return 200" "$events"
   fi
 
@@ -1600,7 +1971,43 @@ EOF
       and .op == "read" and .path == $path and (.source | IN("lsm","fentry"))
       and .process.comm == "cat")' "$events" >/dev/null \
     || fail_scenario "$name" "no file read event from the unit" "$events"
+  assert_no_bpf_pins "$name" "$events"
 
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M13: the Rust and CO-RE C objects are one statically linked ELF, so the agent
+# shares maps without bpffs. Prove no pin exists while running and after a
+# SIGKILL that skips every cleanup path.
+run_no_pin_scenario() {
+  local name="no-pin"
+  skip_unless "$name" lsm || return 0
+  local work events log
+  work="$(mktemp -d "/tmp/oxmoat-nopin.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+    --mode enforce --log-format json
+  assert_no_bpf_pins "$name" "$events"
+  /bin/true
+  local _ seen=0
+  for _ in $(seq 1 50); do
+    if jq_e 'select(.kind == "exec")' "$events" >/dev/null; then seen=1; break; fi
+    sleep 0.1
+  done
+  [ "$seen" -eq 1 ] \
+    || fail_scenario "$name" "no exec event within 5s; the CO-RE C programs did not run" "$events"
+
+  $SUDO kill -KILL "$AGENT_PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  PID=""; AGENT_PID=""
+  sleep 0.5
+  assert_no_bpf_pins "$name" "$events"
   echo "==> [$name] PASS (events: $events)"
 }
 
@@ -1662,7 +2069,7 @@ run_container_image_scenario() {
       -v /sys/kernel/debug:/sys/kernel/debug:ro \
       -v /sys/kernel/tracing:/sys/kernel/tracing:ro \
       -v /sys/kernel/security:/sys/kernel/security:ro \
-      -v /sys/fs/bpf:/sys/fs/bpf \
+      -v /sys/fs/bpf:/sys/fs/bpf:ro \
       -v /etc/kubernetes:/etc/kubernetes:ro \
       "$PODMAN_IMAGE" run --policy /etc/oxmoat/policy.yaml --log-format json \
       --listen 0.0.0.0:9464 >"$events" 2>"$log" &
@@ -2800,6 +3207,9 @@ run_timed pki-fentry run_pki_scenario pki-fentry fentry --attach-override files=
 
 run_timed syscall-raw run_syscall_scenario syscall-raw raw_tp
 run_timed syscall-tp run_syscall_scenario syscall-tp tracepoint --attach-override syscalls=tp
+run_timed compat-noise run_compat_noise_scenario
+run_timed bpf-selftest run_bpf_selftest_scenario
+run_timed stress run_stress_scenario
 
 run_timed enforce run_enforce_scenario
 run_timed enforce-fmod-ret run_enforce_fmod_scenario
@@ -2807,7 +3217,8 @@ run_timed enforce-audit run_enforce_audit_scenario
 run_timed enforce-kprobe-downgrade run_enforce_downgrade_scenario
 run_timed enforce-kprobe-override run_enforce_kprobe_override_scenario
 run_timed kill run_kill_scenario
-run_timed container-paths run_container_paths_scenario
+run_timed container-paths run_container_paths_scenario container-paths audit
+run_timed container-paths-enforce run_container_paths_scenario container-paths-enforce enforce
 run_timed ssh-auth run_ssh_auth_scenario
 run_timed health run_health_scenario
 run_timed memory run_memory_scenario
@@ -2822,6 +3233,7 @@ run_timed ports run_ports_scenario
 run_timed mode-race run_mode_race_scenario
 run_timed obs-check run_obs_check_scenario
 run_timed fault-m11 run_m11_fault_scenario
+run_timed no-pin run_no_pin_scenario
 run_timed systemd run_systemd_scenario
 run_timed container-image run_container_image_scenario
 run_timed cgroup-enforcement run_cgroup_scenario

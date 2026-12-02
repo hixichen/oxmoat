@@ -40,6 +40,8 @@ pub struct KernelStats {
     pub cgroup_egress: u64,
     pub cgroup_device: u64,
     pub cgroup_denied: u64,
+    /// In-container paths the dentry walk could not complete (DESIGN §5.4).
+    pub path_truncated: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -690,7 +692,8 @@ impl Handler {
             .map(Container::from);
         let host = self.enricher.host().to_owned();
         let blocked = syscall.hdr.action == oxmoat_common::Action::Blocked as u8;
-        let enforced = blocked || syscall.hdr.flags & header_flags::ENFORCED_RULE != 0;
+        let killed = syscall.hdr.action == oxmoat_common::Action::Killed as u8;
+        let enforced = blocked || killed || syscall.hdr.flags & header_flags::ENFORCED_RULE != 0;
         let break_glass = syscall.hdr.flags & header_flags::BREAK_GLASS != 0;
         let rule = &compiled.compat_guard.rule;
         let rule_mode = self
@@ -708,11 +711,13 @@ impl Handler {
         event.rule = Some(rule.clone());
         event.policy = Some("builtin".to_owned());
         event.break_glass = break_glass;
-        if blocked {
+        if killed {
+            event.action = Action::Killed;
+        } else if blocked {
             event.action = Action::Blocked;
         }
         event.would_block = would_block(
-            blocked,
+            blocked || killed,
             compiled.compat_guard.action,
             rule_mode,
             downgraded,
@@ -744,6 +749,26 @@ impl Handler {
             file.op,
             file_event_op::CREATE | file_event_op::RENAME | file_event_op::UNLINK
         );
+        // Diagnostic, not a rule match: the in-container walk hit its bound
+        // and prefix rules could not be evaluated (DESIGN §5.4). It has no
+        // rule id, so it must not fall through to the unknown-rule drop.
+        if file.op == file_event_op::PATH_TRUNCATED {
+            let process = self.enricher.process(&file.hdr);
+            let container = self.enricher.container(file.hdr.pid).map(Container::from);
+            let host = self.enricher.host().to_owned();
+            let mut event = Event::new(EventKind::File, &host, process);
+            event.source = source_name(file.hdr.source).map(str::to_owned);
+            event.op = Some(file_op_name(file.op).to_owned());
+            event.severity = Some(Severity::Info);
+            event.mode = Some(self.current_agent_mode());
+            event.container = container;
+            event.message = Some(
+                "in-container path exceeds the dentry-walk bounds; prefix rules were not \
+                 evaluated"
+                    .to_owned(),
+            );
+            return self.write_event(&event);
+        }
         let rule = self
             .file_rules
             .get(&file.rule_id)
@@ -1071,6 +1096,7 @@ impl Handler {
             cgroup_egress: kernel.cgroup_egress,
             cgroup_device: kernel.cgroup_device,
             cgroup_denied: kernel.cgroup_denied,
+            path_truncated: kernel.path_truncated,
         });
     }
 
@@ -1111,7 +1137,7 @@ impl Handler {
         event.mode = Some(self.current_agent_mode());
         event.severity = Some(Severity::Info);
         event.message = Some(format!(
-            "events_read={} decode_errors={} kernel_events={} kernel_drops={} watch_matches={} syscall_rate_limited={} blocked={} killed={}",
+            "events_read={} decode_errors={} kernel_events={} kernel_drops={} watch_matches={} syscall_rate_limited={} blocked={} killed={} path_truncated={}",
             self.events_read,
             self.decode_errors,
             kernel.events,
@@ -1119,7 +1145,8 @@ impl Handler {
             kernel.matched,
             kernel.syscall_rate_limited,
             kernel.blocked,
-            kernel.killed
+            kernel.killed,
+            kernel.path_truncated
         ));
         tracing::debug!(
             events_read = self.events_read,
@@ -1130,6 +1157,7 @@ impl Handler {
             syscall_rate_limited = kernel.syscall_rate_limited,
             blocked = kernel.blocked,
             killed = kernel.killed,
+            path_truncated = kernel.path_truncated,
             "agent stats"
         );
         self.write_event(&event)

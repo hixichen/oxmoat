@@ -36,7 +36,19 @@ pub fn capabilities() -> Capabilities {
     let config = config_text(release.as_deref());
     let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
     let kallsyms = fs::read_to_string("/proc/kallsyms").unwrap_or_default();
-    let btf = btf::resolve_file(Path::new("/sys/kernel/btf/vmlinux")).is_ok();
+    let btf_resolution = btf::resolve_file(Path::new("/sys/kernel/btf/vmlinux")).ok();
+    let btf = btf_resolution.is_some();
+    // The 32-bit guard needs the field this architecture uses: x86
+    // `thread_info.status` (TS_COMPAT), aarch64 `thread_info.flags`
+    // (TIF_32BIT). Missing => disabled, never a guess (DESIGN §23.2).
+    let compat_guard = btf_resolution.as_ref().is_some_and(|resolution| {
+        use oxmoat_core::syscalls::CompatField;
+        let offset = match Arch::host().compat_field() {
+            CompatField::Status => resolution.offsets.task_thread_info_status,
+            CompatField::Flags => resolution.offsets.task_thread_info_flags,
+        };
+        oxmoat_common::KernelOffsets::is_present(offset)
+    });
     let tracefs = tracefs_events().is_some();
     let has_version = |major, minor| version.is_some_and(|value| value.at_least(major, minor));
     // Kernel 6.3 introduced CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS; BPF
@@ -78,6 +90,7 @@ pub fn capabilities() -> Capabilities {
             && trampolines,
         syscall_prefix,
         compat_syscalls,
+        compat_guard,
         page_size: crate::loader::host_page_size(),
         cgroup_v2: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
         ring_buffer: btf && has_version(5, 8),

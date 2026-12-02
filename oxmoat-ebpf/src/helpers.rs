@@ -36,7 +36,8 @@ pub(crate) fn is_agent() -> bool {
     is_agent_tgid(config.agent_tgid, tgid)
 }
 
-/// Debug logging requested by `--ebpf-debug`.
+/// Debug logging requested by `--ebpf-debug` (used by the fork tracepoint,
+/// which keeps the aya-log bridge exercised after exec moved to C).
 #[inline(always)]
 pub(crate) fn debug_enabled() -> bool {
     config_ref().is_some_and(|config| config.debug != 0)
@@ -84,6 +85,10 @@ pub(crate) fn read_ptr(base: *const u8, offset: u32) -> Option<*const u8> {
 }
 
 /// Copy a fixed-size NUL-padded string out of a kernel struct.
+///
+/// Used by the fmod_ret object's shared exec decision (`exec_bprm.rs`); the
+/// main object moved exec to the CO-RE C object (DESIGN §25).
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn read_comm(base: *const u8, offset: u32, out: &mut [u8; 16]) -> bool {
     if !KernelOffsets::is_present(offset) {
@@ -98,6 +103,9 @@ pub(crate) fn read_comm(base: *const u8, offset: u32, out: &mut [u8; 16]) -> boo
 /// Copy a NUL-terminated kernel string reached through a pointer field at
 /// `offset` into `out`. Fails closed (returns false, leaves `out` untouched)
 /// when the offset or pointer is missing.
+///
+/// Shared with the fmod_ret exec decision (DESIGN §25).
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn read_kernel_str<const N: usize>(
     base: *const u8,
@@ -541,6 +549,9 @@ pub(crate) fn task_pid_ns(task: *const u8, offsets: &KernelOffsets) -> Option<u3
 }
 
 /// `pid_nr_ns(task->thread_pid, task_active_pid_ns(task))`.
+///
+/// Shared with the fmod_ret exec decision (DESIGN §25).
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn task_vpid(task: *const u8, offsets: &KernelOffsets) -> Option<u32> {
     let pid = read_ptr(task, offsets.task_thread_pid)?;
@@ -550,6 +561,9 @@ pub(crate) fn task_vpid(task: *const u8, offsets: &KernelOffsets) -> Option<u32>
 
 /// G6: current task is in a container and its real parent is in a different
 /// pid namespace (the host side).
+///
+/// Shared with the fmod_ret exec decision (DESIGN §25).
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn exec_from_outside(task: *const u8, config: &Config) -> bool {
     let offsets = config.offsets;
@@ -853,17 +867,26 @@ pub(crate) fn verdict(blocked: bool) -> i32 {
 
 /// Whether the current task used the 32-bit compat ABI (DESIGN §23.2).
 ///
-/// Reads `task_struct.thread_info.flags` and tests the arch's `TIF_32BIT` /
-/// `TIF_IA32` bit. A missing BTF offset or `CONFIG.compat_flag == 0` disables
-/// detection; the agent then reports the guard as unavailable at startup.
+/// x86_64 tests `TS_COMPAT` in `task_struct.thread_info.status`; aarch64
+/// tests `TIF_32BIT` in `thread_info.flags`. On x86, `flags` bit 17 is
+/// `TIF_NOTIFY_SIGNAL` (set by io_uring task work) and is never consulted.
+/// A missing BTF offset or `CONFIG.compat_flag == 0` disables detection; the
+/// agent reports the guard as unavailable at startup instead of guessing.
 #[inline(never)]
 pub(crate) fn is_compat(config: &Config) -> bool {
-    if config.compat_flag == 0 || !KernelOffsets::is_present(config.offsets.task_thread_info_flags)
-    {
+    if config.compat_flag == 0 {
         return false;
     }
-    let flags = read_u32(current_task(), config.offsets.task_thread_info_flags).unwrap_or(0);
-    flags & config.compat_flag != 0
+    let offset = if config.arch == arch_kind::X86_64 {
+        config.offsets.task_thread_info_status
+    } else {
+        config.offsets.task_thread_info_flags
+    };
+    if !KernelOffsets::is_present(offset) {
+        return false;
+    }
+    let value = read_u32(current_task(), offset).unwrap_or(0);
+    value & config.compat_flag != 0
 }
 
 /// Whether the built-in `builtin-no-32bit` guard denies the current task's

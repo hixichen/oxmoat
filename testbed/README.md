@@ -10,6 +10,7 @@ behind the eBPF claims.
 | Layer | Runs on | Command | What it proves |
 |---|---|---|---|
 | Unit (policy, decode, BTF, tracepoint formats, fswatch, detectors, new HTTP/metrics/health/verifier helpers) | any OS | `cargo test --workspace` (or `blaze test` for the fast loop) | Pure logic, parsing and limits, no kernel needed |
+| ABI (L1) | any OS with `cc` | `cargo test -p oxmoat-common --test abi` | `oxmoat-ebpf-c/include/oxmoat_abi.h` matches the Rust `EventHeader`/`ExecEvent`/`Config` layout (generated `_Static_assert`s, skips without `cc`) |
 | Property (L2) | any OS | `cargo test -p oxmoat-core --test proptest_properties` (`PROPTEST_CASES=10000` nightly) | Policy YAML (native + Tetragon), verifier stats, `/proc`/tracefs parsers, HTTP, metrics, globs, decode never panic and are deterministic |
 | Fuzz (L3) | VM, nightly | `testbed/fuzz.sh 120` | `fuzz/` cargo-fuzz crate: policy, HTTP, control socket, baseline, ring-buffer decode, BTF; checked-in corpora; no crash |
 | Golden (L4) | any OS | `cargo test -p oxmoat-core --test golden` (`UPDATE_GOLDEN=1` regenerates) | Tetragon reports, both event formats, `policy compile`; Helm render is checked by `verify.sh` |
@@ -29,7 +30,7 @@ behind the eBPF claims.
 | Kernel matrix | `oxmoat-matrix` Lima VM (repo read-only) | `testbed/matrix/run.sh` (see below) | every program loads (or is skipped by the probe) and every scenario PASSes or SKIPs with a reason on 5.15, 6.3, 6.5, 6.7, 7.0 (+ 6.8 dev VM) |
 | Distro definitions | CI/VM definitions | `limactl validate testbed/lima/kernels/*.yaml` | Ubuntu 22.04, Debian 12, Rocky 9, LSM-disabled variants |
 | Distro kernels | `oxmoat-debian12`, `oxmoat-rocky9` | `MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current` | the same suite on Debian 12 (6.1) and Rocky 9 (5.14) |
-| x86_64 | GitHub Actions ubuntu-24.04 | CI `e2e (x86_64)` | static build, `doctor`, `doctor --load-all`, vm-test with capability-aware SKIPs, `32-bit syscall guard`: blocked in enforce / alerted in audit when the kernel has compat + an LSM/fmod_ret hook, SKIP otherwise (DESIGN §23.2) |
+| x86_64 | GitHub Actions ubuntu-24.04 | CI `e2e (x86_64)` | static build, `doctor`, `doctor --load-all`, vm-test with capability-aware SKIPs, `32-bit syscall guard`: `int 0x80` killed in enforce (`action: killed`) / alerted in audit, SKIP when the kernel or BTF marker is absent (DESIGN §23.2) |
 | Coverage | VM | `cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85` | `oxmoat-core` line coverage gate in `verify.sh`/CI |
 
 Exactly one command runs everything in order and prints a PASS/FAIL table:
@@ -70,6 +71,12 @@ limactl shell oxmoat -- bash -lc 'cd /oxmoat && testbed/verifier-report.sh'
 `testbed/verify.sh --from-mac` runs the whole gate through Lima. `blaze` cannot
 build eBPF, cross targets or release artifacts; use `cargo` for those.
 
+The Linux build also needs `clang`/`llvm` with the BPF target and `bpftool` for the CO-RE
+objects and the static link (`oxmoat-ebpf-c`, DESIGN §25). The exec programs appear
+as `c:oxmoat_exec_*`; the file and syscall programs keep their normal names. A
+relocation or link failure fails the build/report like any verifier rejection. The reference `vmlinux.h` headers are committed, so the
+build is hermetic; `oxmoat-ebpf-c/scripts/gen-vmlinux.sh` documents regeneration.
+
 ## Kernel matrix
 
 `testbed/matrix/targets.txt` is the six-target bed on real distro/cloud kernels: Ubuntu 22.04
@@ -95,8 +102,9 @@ SUITE=0 testbed/matrix/run-targets.sh  # boot + doctor + verifier report only
 in the VM, and writes per-kernel `host.txt`, `doctor.txt`, `load-all.txt`, `suite.log` plus
 `summary.tsv` to `$OUT`. `summary.tsv` counts PASS, SKIP and FAIL separately.
 
-M12 results (static binary, `testbed/matrix/run-targets.sh`; `doctor --load-all` count includes the
-five cgroup programs and 11 fmod_ret programs where they attach):
+M13 results (static binary, `testbed/matrix/run-targets.sh`; `doctor --load-all` count includes the
+five cgroup programs, 11 fmod_ret programs where they attach, and the four
+`c:oxmoat_exec_*` CO-RE programs):
 
 | Target | kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
 |---|---|---|---|---|
@@ -104,9 +112,9 @@ five cgroup programs and 11 fmod_ret programs where they attach):
 | debian12-6.1 | 6.1.0 | 21 / 21 / 0 | 474,510 (47.5 %) | 33 / 21 / 0 |
 | ubuntu24-6.8 | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
 | ubuntu24-6.8-nolsm | 6.8.0 | 41 / 11 / 0 | 258,393 (25.8 %) | 43 / 11 / 0 |
-| rocky10-6.12 | 6.12.0 | 52 / 0 / 0 | 354,264 (35.4 %) | 51 / 3 / 0 |
-| al2023-6.18 | 6.18.62 | 52 / 0 / 0 | 386,753 (38.7 %) | 52 / 2 / 0 |
-| ubuntu26-7.0 | 7.0.0 | 41 / 11 / 0 | 390,060 (39.0 %) | 43 / 11 / 0 |
+| rocky10-6.12 | 6.12.0 | 51 / 1 / 0 | 354,124 (35.4 %) | 51 / 3 / 0 |
+| al2023-6.18 | 6.18.62 | 52 / 0 / 0 | 386,478 (38.6 %) | 52 / 2 / 0 |
+| ubuntu26-7.0 | 7.0.0 | 41 / 11 / 0 | 389,920 (39.0 %) | 43 / 11 / 0 |
 | 6.8 dev VM (release + static) | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
 
 SKIPs are predicted by the probe (no BPF trampolines on 5.15/5.14 and Debian 6.1; no
@@ -139,7 +147,9 @@ the static binary run every scenario.
 | `enforce-kprobe-downgrade` | without BPF LSM a block rule is downgraded to observe and reports `would_block` |
 | `enforce-kprobe-override` | syscall rules use `kprobe` + `bpf_override_return` when forced |
 | `kill` | `Sigkill` rules terminate the task and the kernel kill counter rises |
-| `container-paths` | in-container path prefixes emit bin-drift and service-account token events; host writes do not match |
+| `container-paths` | in-container path prefixes emit bin-drift and service-account token events; host writes do not match; an 11-component and a 100-byte path emit `path_truncated` without blocking; a bind-mounted file reports its fs-relative path |
+| `bpf-selftest` | `oxmoat selftest bpf`: `BPF_PROG_TEST_RUN` filter/scope/rails/argument/rate-limit cases and the compat kill path (forked child dies with SIGKILL on x86_64, SKIP on aarch64) |
+| `stress` | `OXMOAT_STRESS=1`: five minutes of file/exec/ioctl load in enforce mode with a policy that matches nothing; zero blocks/kills/compat events, no ERROR logs, kernel drops 0, RSS stable |
 | `ssh-auth` | libpam uprobe auth success/failure plus the ssh session correlation and `sshd_config.d` write |
 | `health` | `/healthz` 200, `/readyz` 200 with the plan JSON, `/metrics` exposes build info and counters that rise after an exec, 404/405, and the port closes on stop; periodic `stats` INFO line |
 | `systemd` | the shipped unit verifies, starts with `--listen`, serves `/healthz`, emits exec/file events, and leaves no BPF programs behind after SIGINT; `install.sh --destdir/--uninstall` |
@@ -188,11 +198,13 @@ The suite is designed for a throwaway VM and must never damage a real node.
   `rm -rf --one-file-system`.
 - Host system directories are never bind-mounted read-write. The container
   scenario mounts `/sys/kernel/{btf,debug,tracing,security}` and
-  `/etc/kubernetes` read-only and only `/sys/fs/bpf` writable; the repository is
-  never mounted into the container.
-- BPF programs are attached without pinning. Stopping the agent (including
-  `SIGKILL`) frees them; the suite compares `bpftool prog list` before/after
-  every scenario and at the end.
+  `/etc/kubernetes` and `/sys/fs/bpf` read-only; the repository is never
+  mounted into the container.
+- Nothing is ever pinned: the Rust and CO-RE C programs are one statically
+  linked object and the agent never writes bpffs. Stopping the agent (including
+  `SIGKILL`) frees every program; the suite compares `bpftool prog list`
+  before/after every scenario, asserts no `/sys/fs/bpf/oxmoat*` exists, and
+  checks again at the end.
 - The only systemd unit touched is `/etc/systemd/system/oxmoat-vmtest.service`,
   copied from the shipped unit and removed in a trap followed by
   `systemctl daemon-reload`; it is never enabled.
@@ -201,7 +213,8 @@ The suite is designed for a throwaway VM and must never damage a real node.
 - Agents are stopped with `pgrep -x oxmoat` + `sudo kill -INT`, never
   `pkill -f`; `stop_agent` gives SIGINT 10 s and then SIGKILL, so a wedged
   agent cannot hang the suite.
-- Every scenario has a 300 s deadline (`OXMOAT_SCENARIO_TIMEOUT`) and the whole
+- Every scenario has a 300 s deadline (`OXMOAT_SCENARIO_TIMEOUT`; `stress` uses
+  `OXMOAT_STRESS_TIMEOUT`, default 420 s) and the whole
   suite a 3600 s global watchdog (`OXMOAT_VMTEST_WATCHDOG`); a timeout names the
   scenario in the FAIL line.
 - The cgroup scenario creates exactly one cgroup,

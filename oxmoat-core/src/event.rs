@@ -51,6 +51,8 @@ pub enum EventKind {
 pub enum Action {
     Observed,
     Blocked,
+    /// The operation completed but the task was killed (32-bit guard).
+    Killed,
 }
 
 impl Action {
@@ -59,6 +61,7 @@ impl Action {
         match self {
             Self::Observed => oxmoat_common::Action::Observed,
             Self::Blocked => oxmoat_common::Action::Blocked,
+            Self::Killed => oxmoat_common::Action::Killed,
         }
     }
 }
@@ -436,6 +439,7 @@ pub fn file_op_name(op: u32) -> &'static str {
         file_event_op::CHOWN => "chown",
         file_event_op::CREATE => "create",
         file_event_op::TRUNCATE => "truncate",
+        file_event_op::PATH_TRUNCATED => "path_truncated",
         _ => "unknown",
     }
 }
@@ -616,6 +620,11 @@ mod tests {
         assert_eq!(file_op_name(file_event_op::CHOWN), "chown");
         assert_eq!(file_op_name(file_event_op::TRUNCATE), "truncate");
         assert_eq!(file_op_name(file_event_op::CHMOD), "chmod");
+        assert_eq!(
+            file_op_name(file_event_op::PATH_TRUNCATED),
+            "path_truncated"
+        );
+        assert_eq!(file_op_name(u32::MAX), "unknown");
     }
 
     #[test]

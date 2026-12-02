@@ -97,6 +97,7 @@ spec:
               readOnly: true
             - name: bpf
               mountPath: /sys/fs/bpf
+              readOnly: true
             - name: kube
               mountPath: /etc/kubernetes
               readOnly: true

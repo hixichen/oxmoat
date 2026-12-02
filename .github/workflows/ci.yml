@@ -38,7 +38,14 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd clang llvm bpftool
+          sudo apt-get install -y --no-install-recommends zstd clang llvm linux-tools-generic
+          # Ubuntu has no bpftool package; use the linux-tools copy directly.
+          bpftool_bin="$(ls /usr/lib/linux-tools/*/bpftool | sort -V | tail -1)"
+          "$bpftool_bin" version
+          echo "BPFTOOL=$bpftool_bin" >> "$GITHUB_ENV"
+          # The /usr/sbin/bpftool wrapper refuses a kernel without a matching
+          # linux-tools package (the runner's); put the real binary first.
+          sudo ln -sf "$bpftool_bin" /usr/local/sbin/bpftool
           rustup toolchain install nightly --profile minimal --component rust-src
           asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
           curl -fsSL -o "/tmp/$asset" \
@@ -85,7 +92,14 @@ jobs:
           rustup default stable
           rustup target add "${{ matrix.target }}"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools zstd clang llvm bpftool
+          sudo apt-get install -y --no-install-recommends musl-tools zstd clang llvm linux-tools-generic
+          # Ubuntu has no bpftool package; use the linux-tools copy directly.
+          bpftool_bin="$(ls /usr/lib/linux-tools/*/bpftool | sort -V | tail -1)"
+          "$bpftool_bin" version
+          echo "BPFTOOL=$bpftool_bin" >> "$GITHUB_ENV"
+          # The /usr/sbin/bpftool wrapper refuses a kernel without a matching
+          # linux-tools package (the runner's); put the real binary first.
+          sudo ln -sf "$bpftool_bin" /usr/local/sbin/bpftool
           arch="$(uname -m)"
           asset="bpf-linker-${arch}-unknown-linux-musl.tar.zst"
           curl -fsSL -o "/tmp/$asset" \
@@ -135,8 +149,15 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            musl-tools zstd clang llvm bpftool gcc-multilib jq podman util-linux psmisc python3 \
+            musl-tools zstd clang llvm linux-tools-generic gcc-multilib jq podman util-linux psmisc python3 \
             systemd curl ca-certificates
+          # Ubuntu has no bpftool package; use the linux-tools copy directly.
+          bpftool_bin="$(ls /usr/lib/linux-tools/*/bpftool | sort -V | tail -1)"
+          "$bpftool_bin" version
+          echo "BPFTOOL=$bpftool_bin" >> "$GITHUB_ENV"
+          # The /usr/sbin/bpftool wrapper refuses a kernel without a matching
+          # linux-tools package (the runner's); put the real binary first.
+          sudo ln -sf "$bpftool_bin" /usr/local/sbin/bpftool
           asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
           curl -fsSL -o "/tmp/$asset" \
             "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER_VERSION/$asset"

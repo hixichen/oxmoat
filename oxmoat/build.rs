@@ -376,7 +376,12 @@ fn merge_objects() {
         println!("cargo::error=oxmoat: no CO-RE C object was built");
         std::process::exit(1);
     }
-    let mut command = std::process::Command::new("bpftool");
+    // `BPFTOOL` overrides the binary: Ubuntu ships no `bpftool` package, only
+    // the per-kernel copy under /usr/lib/linux-tools/<version>/ behind a
+    // wrapper that requires the running kernel's version to match.
+    println!("cargo::rerun-if-env-changed=BPFTOOL");
+    let bpftool = std::env::var("BPFTOOL").unwrap_or_else(|_| "bpftool".to_owned());
+    let mut command = std::process::Command::new(&bpftool);
     command.arg("gen").arg("object").arg(&merged).arg(&rust);
     for object in &c_objects {
         command.arg(object);
@@ -390,7 +395,7 @@ fn merge_objects() {
         }
         Err(err) => {
             println!(
-                "cargo::error=oxmoat: cannot run bpftool ({err}); install bpftool (libbpf-tools)"
+                "cargo::error=oxmoat: cannot run {bpftool} ({err}); install bpftool or set BPFTOOL"
             );
             std::process::exit(1);
         }

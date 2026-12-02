@@ -1180,6 +1180,12 @@ run_container_paths_scenario() {
 run_ssh_auth_scenario() {
   local name="ssh-auth"
   skip_unless "$name" uprobe || return 0
+  # The scenario reloads a running sshd with a loopback-only drop-in; it never
+  # starts one. Without it, `sshd -t` fails (no /run/sshd) and so would reload.
+  if ! $SUDO systemctl is-active --quiet ssh 2>/dev/null; then
+    echo "==> [$name] SKIP: ssh.service is not running on this host"
+    return 0
+  fi
   local work events log user pass dropin="/etc/ssh/sshd_config.d/99-oxmoat-vmtest.conf"
   local failed=0 success=0
   work="$(mktemp -d "/tmp/oxmoat-ssh-run.XXXXXX")"

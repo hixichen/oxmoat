@@ -195,7 +195,12 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             last=$(grep -E '^==> \[' /tmp/vm-test.log | tail -1 || true)
             echo "::error title=vm-test rc=$rc::last scenario: ${last:-none}"
-            tailmsg=$(tail -40 /tmp/vm-test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            # fail_scenario prints `[name] FAIL: reason` and then dumps JSON
+            # events/logs that would fill the 4 KiB annotation: report the
+            # reason on its own and keep JSON lines out of the tail.
+            fails=$(grep -E '^\[[^]]+\] FAIL' /tmp/vm-test.log | tail -3 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=vm-test failure::${fails:-no FAIL line}"
+            tailmsg=$(grep -v '^{' /tmp/vm-test.log | tail -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=vm-test tail::$tailmsg"
             sudo pgrep -a oxmoat || true
             exit "$rc"

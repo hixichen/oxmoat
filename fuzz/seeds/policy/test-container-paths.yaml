@@ -1,0 +1,20 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+containerPaths:
+  - name: bin-drift
+    prefixes: [/bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin]
+    ops: [write, create, rename, chmod]
+    action: observe
+    severity: high
+  - name: serviceaccount-token-read
+    prefixes: [/var/run/secrets/kubernetes.io/serviceaccount]
+    ops: [read]
+    action: observe
+    severity: high
+containerExec:
+  action: observe
+  ignore_parent_comm: []

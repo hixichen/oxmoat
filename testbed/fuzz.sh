@@ -33,7 +33,10 @@ for target in policy http decode btf; do
     RESULTS+=("$target SKIP")
     continue
   fi
-  cargo +nightly fuzz run "$target" -- -max_total_time="$SECONDS_PER_TARGET" \
+  # corpus/<target> is the writable (git-ignored) working corpus; seeds/<target> is the
+  # checked-in seed set, read only.
+  mkdir -p "corpus/$target"
+  cargo +nightly fuzz run "$target" "corpus/$target" "seeds/$target" -- -max_total_time="$SECONDS_PER_TARGET" \
     -rss_limit_mb=1024 >>"$log" 2>&1
   status=$?
   execs="$(grep -oE 'stat::number_of_executed_units: [0-9]+' "$log" | tail -1 | awk '{print $2}')"

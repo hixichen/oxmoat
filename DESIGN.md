@@ -622,7 +622,7 @@ Feature IDs: G1 G2 G3 G4 G5 G6 C1 E1 P1 P2 H1 D1 A1 R1 S1 F1 (checked by `testbe
 |---|---|---|---|
 | L1 unit | every pure function; table-driven; error paths | `cargo test` / `blaze test` | all pass macOS + Linux |
 | L2 property | parsers & compilers never panic and round-trip: policy YAML (native + Tetragon), verifier stats, `/proc` and tracefs parsers, HTTP request parsing, Prometheus rendering, baseline diff, path/glob matching | `proptest` (dev-dependency) | 1k cases/property in CI, 10k nightly |
-| L3 fuzz | untrusted inputs: policy files, HTTP requests, ring-buffer record decoding (`decode.rs`), BTF parsing | `cargo fuzz` (nightly, VM) | 10 min/target nightly; corpus checked in; no crash |
+| L3 fuzz | untrusted inputs: policy files, HTTP requests, ring-buffer record decoding (`decode.rs`), BTF parsing | `cargo fuzz` (nightly, VM) | 10 min/target nightly; seed inputs checked in (`fuzz/seeds/`), the generated working corpus is git-ignored; no crash |
 | L4 golden | Tetragon translation reports, both event formats, Helm render, `policy compile` output | snapshot files + `UPDATE_GOLDEN=1` | byte-identical |
 | L5 CLI / manifests | binary exit codes & output; k8s/Helm invariants | `oxmoat/tests/*.rs` | all pass |
 | L6 kernel e2e | **scenario matrix**: feature × attach method (every rung, forced via `--attach-override`) × mode (observe / audit / enforce / break-glass) × binary (glibc / static) | `testbed/vm-test.sh`, table-driven scenario list | all PASS, zero leaks |

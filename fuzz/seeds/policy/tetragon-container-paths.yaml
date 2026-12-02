@@ -1,0 +1,23 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: container-paths
+spec:
+  lsmhooks:
+    - hook: file_open
+      args:
+        - index: 0
+          type: file
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values:
+                - /bin
+                - /usr/bin
+          matchNamespaces:
+            - namespace: Mnt
+              operator: NotIn
+              values: ["4026531840"]
+          matchActions:
+            - action: Post

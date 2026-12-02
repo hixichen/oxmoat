@@ -1,0 +1,9 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+files:
+  - name: fmod-block
+    paths: ["/tmp/oxmoat-fmod/**"]
+    ops: [read, write, unlink, rename, chmod, chown, create, truncate]
+    action: block
+    severity: high

@@ -1,0 +1,47 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+syscalls:
+  observe:
+    - ptrace
+    - init_module
+    - finit_module
+    - bpf
+    - mount
+    - unshare
+    - setns
+    - kexec_load
+  rules:
+    - name: no-ptrace-in-containers
+      syscalls: [ptrace]
+      scope: containers
+      action: block
+files:
+  - name: container-runtime-config
+    paths:
+      - /etc/docker/daemon.json
+      - /etc/containerd/config.toml
+      - /etc/crio/crio.conf
+    ops: [write, rename, unlink, chmod, chown]
+    action: observe
+    severity: high
+containerPaths:
+  - name: bin-drift
+    prefixes: [/bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin]
+    ops: [write, create, rename, chmod]
+    action: observe
+    severity: high
+  - name: serviceaccount-token-read
+    prefixes: [/var/run/secrets/kubernetes.io/serviceaccount]
+    ops: [read]
+    action: observe
+    severity: high
+ssh:
+  config: true
+  auth: true
+containerExec:
+  action: observe
+  ignore_parent_comm: []

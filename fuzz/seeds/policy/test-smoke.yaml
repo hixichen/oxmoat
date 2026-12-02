@@ -1,0 +1,16 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+files:
+  - name: smoke-dir
+    paths:
+      - /tmp/oxmoat-smoke/**
+    ops: [read, write, create, rename, unlink, chmod, chown]
+    action: observe
+    severity: high
+containerExec:
+  action: observe
+  ignore_parent_comm: []

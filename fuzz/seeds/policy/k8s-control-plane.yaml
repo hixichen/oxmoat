@@ -1,0 +1,67 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+syscalls:
+  observe:
+    - ptrace
+    - init_module
+    - finit_module
+    - bpf
+    - mount
+    - unshare
+    - setns
+    - kexec_load
+  rules:
+    - name: no-ptrace-in-containers
+      syscalls: [ptrace]
+      scope: containers
+      action: block
+files:
+  - name: k8s-pki
+    paths:
+      - /etc/kubernetes/pki/**
+      - /etc/kubernetes/*.conf
+    ops: [read, write, rename, unlink, chmod, chown, create]
+    allow_exe:
+      - /usr/local/bin/kube-apiserver
+      - /usr/local/bin/kube-controller-manager
+      - /usr/local/bin/kube-scheduler
+      - /usr/local/bin/etcd
+      - /usr/bin/kubelet
+      - /usr/bin/kubeadm
+    action: observe
+    severity: critical
+  - name: etcd-data
+    paths:
+      - /var/lib/etcd/**
+    ops: [write, rename, unlink, chmod, chown]
+    allow_exe:
+      - /usr/local/bin/etcd
+    action: observe
+    severity: high
+  - name: kubelet-pki
+    paths:
+      - /var/lib/kubelet/pki/**
+    ops: [write, rename, unlink, chmod, chown]
+    action: observe
+    severity: high
+containerPaths:
+  - name: bin-drift
+    prefixes: [/bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin]
+    ops: [write, create, rename, chmod]
+    action: observe
+    severity: high
+  - name: serviceaccount-token-read
+    prefixes: [/var/run/secrets/kubernetes.io/serviceaccount]
+    ops: [read]
+    action: observe
+    severity: high
+ssh:
+  config: true
+  auth: true
+containerExec:
+  action: observe
+  ignore_parent_comm: []

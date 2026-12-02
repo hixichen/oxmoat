@@ -1,0 +1,11 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: bpf-override
+spec:
+  lsmhooks:
+    - hook: bpf
+      selectors:
+        - matchActions:
+            - action: Override
+              argError: -1

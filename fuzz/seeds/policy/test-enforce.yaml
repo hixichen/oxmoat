@@ -1,0 +1,24 @@
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+scope: all
+output:
+  - stdout
+syscalls:
+  rules:
+    - name: no-ptrace
+      syscalls: [ptrace]
+      scope: all
+      action: block
+files:
+  - name: block-secret-read
+    paths:
+      - /tmp/oxmoat-enforce/secret
+    ops: [read]
+    allow_exe:
+      - /usr/local/bin/oxmoat-allow-cat
+    action: block
+    severity: critical
+containerExec:
+  action: block
+  ignore_parent_comm: []

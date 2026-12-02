@@ -1,1 +1,5 @@
 target/
+# libFuzzer working corpus and crash artifacts (generated; seeds live in seeds/)
+corpus/
+artifacts/
+coverage/

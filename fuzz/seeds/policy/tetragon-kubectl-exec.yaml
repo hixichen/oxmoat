@@ -1,0 +1,17 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: kubectl-exec
+spec:
+  lsmhooks:
+    - hook: bprm_check_security
+      selectors:
+        - matchBinaries:
+            - operator: In
+              values:
+                - /bin/sh
+                - /bin/bash
+              followChildren: true
+          matchActions:
+            - action: Override
+              argError: -1

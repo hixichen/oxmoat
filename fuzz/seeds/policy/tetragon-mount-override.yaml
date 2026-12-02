@@ -1,0 +1,15 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: mount-override
+spec:
+  lsmhooks:
+    - hook: sb_mount
+      selectors:
+        - matchNamespaces:
+            - namespace: Mnt
+              operator: NotIn
+              values: ["4026531841"]
+          matchActions:
+            - action: Override
+              argError: -1

@@ -1,0 +1,15 @@
+# Oxmoat test-bed targets: six kernel lines, deduplicated, oldest 5.15 (DESIGN §19.1).
+# Each line is the most widely deployed platform for that kernel line; the real distro kernel is
+# used (distro configs differ: e.g. Debian's cloud kernel lacks CONFIG_BPF_KPROBE_OVERRIDE).
+#
+# id            vm               kernel-token  kernel     also represents
+ubuntu22-5.15   oxmoat-ubuntu22  current       5.15       Ubuntu 22.04 GA, AKS Ubuntu 22.04 nodes (oldest supported)
+debian12-6.1    oxmoat-debian12  current       6.1        Debian 12, Amazon Linux 2023 kernel 6.1
+ubuntu24-6.8    oxmoat-matrix    stock         6.8        Ubuntu 24.04 GA, EKS/GKE Ubuntu 24.04 nodes (BPF LSM on)
+ubuntu24-6.8-nolsm oxmoat-matrix stock-nolsm   6.8        same kernel, BPF LSM off (the usual vendor default)
+rocky10-6.12    oxmoat-rocky10   current       6.12       RHEL 10 / Rocky / Alma 10, Debian 13, GKE COS M125/M129, AL2023 6.12
+al2023-6.18     oxmoat-al2023    current       6.18       Amazon Linux 2023 default kernel (since Aug 2026), GKE COS dev
+ubuntu26-7.0    oxmoat-ubuntu26  current       7.0        Ubuntu 26.04 LTS (newest)
+#
+# Not targets: RHEL 9 (5.14, below the 5.15 floor), Azure Linux 3 (6.6; Azure only), mainline
+# point releases between the lines above (duplicates of a covered line).

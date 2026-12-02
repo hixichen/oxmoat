@@ -1,0 +1,23 @@
+# Test-bed target: Rocky Linux 10 (RHEL 10), kernel 6.12 (also Debian 13, GKE COS M125/M129, AL2023 6.12)
+# Stock distro kernel and stock boot parameters. Repository mounted READ-ONLY.
+#   see testbed/matrix/targets.txt and testbed/matrix/run-targets.sh
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/rocky-10
+vmType: vz
+cpus: 2
+memory: 3GiB
+disk: 12GiB
+mounts:
+- location: "__REPO__"
+  mountPoint: /oxmoat
+  writable: false
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    dnf install -y jq curl podman python3 util-linux bpftool

@@ -1,0 +1,23 @@
+# Test-bed target: Ubuntu 22.04 LTS, GA kernel 5.15 (oldest supported; AKS Ubuntu 22.04 nodes)
+# Stock distro kernel and stock boot parameters. Repository mounted READ-ONLY.
+#   see testbed/matrix/targets.txt and testbed/matrix/run-targets.sh
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/ubuntu-22.04
+vmType: vz
+cpus: 2
+memory: 3GiB
+disk: 12GiB
+mounts:
+- location: "__REPO__"
+  mountPoint: /oxmoat
+  writable: false
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y jq curl sshpass podman python3 util-linux linux-tools-generic

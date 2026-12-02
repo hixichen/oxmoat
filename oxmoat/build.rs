@@ -557,7 +557,7 @@ fn write_placeholder() {
             std::process::exit(1);
         }
     };
-    for name in ["oxmoat-ebpf", "oxmoat-ebpf-merged"] {
+    for name in ["oxmoat-ebpf", "oxmoat-ebpf-merged", "oxmoat-ebpf-fmod"] {
         let path = std::path::Path::new(&out_dir).join(name);
         if let Err(err) = std::fs::write(&path, []) {
             println!("cargo::error=writing {}: {err}", path.display());

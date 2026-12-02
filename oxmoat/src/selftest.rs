@@ -354,11 +354,14 @@ std::arch::global_asm!(
     "int $0x80",
     "popq %rbx",
     "ret",
+    // Rust's asm macros default to Intel syntax; this shim is AT&T.
+    options(att_syntax),
 );
 
 #[cfg(target_arch = "x86_64")]
 extern "C" {
-    /// First argument in `ecx`, second in `edx`; returns the syscall result.
+    /// `attr` (SysV `edi`) goes to i386 `ecx`, `size` (`esi`) to `edx`, and
+    /// `ebx` = 10 (`BPF_PROG_TEST_RUN`); returns the raw syscall result.
     fn oxmoat_int80_bpf(attr: u32, size: u32) -> i32;
 }
 

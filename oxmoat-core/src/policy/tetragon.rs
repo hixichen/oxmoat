@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 use super::{
-    ArgOperator, ContainerPathRule, FileOp, FileRule, Mode, Policy, PolicyError, RuleAction, Scope,
-    Severity, SyscallArgMatch, SyscallRule, API_VERSION, KIND,
+    ArgOperator, ContainerPathRule, FileOp, FileRule, MinEnforcement, Mode, Policy, PolicyError,
+    RuleAction, Scope, Severity, SyscallArgMatch, SyscallRule, API_VERSION, KIND,
 };
 
 /// Accepted `apiVersion`.
@@ -287,12 +287,53 @@ impl TracingPolicy {
         if self.metadata.name.trim().is_empty() {
             return Err(TranslationError::new("metadata.name", "must not be empty"));
         }
-        if let Some(mode) = self.metadata.annotations.get("oxmoat.dev/mode") {
-            if mode != "audit" && mode != "enforce" {
-                return Err(TranslationError::new(
-                    "metadata.annotations.oxmoat.dev/mode",
-                    "must be audit or enforce",
-                ));
+        for (key, value) in &self.metadata.annotations {
+            let Some(suffix) = key.strip_prefix("oxmoat.dev/") else {
+                continue;
+            };
+            let path = format!("metadata.annotations.{key}");
+            match suffix {
+                "mode" => {
+                    if value != "audit" && value != "enforce" {
+                        return Err(TranslationError::new(path, "must be audit or enforce"));
+                    }
+                }
+                "selector-modes" => {
+                    parse_selector_modes(value)
+                        .map_err(|message| TranslationError::new(path, message))?;
+                }
+                "severity" => {
+                    if parse_severity(value).is_none() {
+                        return Err(TranslationError::new(
+                            path,
+                            "must be info, low, medium, high, or critical",
+                        ));
+                    }
+                }
+                "min-enforcement" => {
+                    if MinEnforcement::parse(value).is_none() {
+                        return Err(TranslationError::new(
+                            path,
+                            "must be lsm, fmod_ret, override, or kill",
+                        ));
+                    }
+                }
+                "require-enforcement" => {
+                    if !matches!(value.as_str(), "true" | "false") {
+                        return Err(TranslationError::new(path, "must be \"true\" or \"false\""));
+                    }
+                }
+                "owner" | "runbook" => {
+                    if value.is_empty() || value.len() > 256 {
+                        return Err(TranslationError::new(path, "must be 1..=256 bytes"));
+                    }
+                }
+                other => {
+                    return Err(TranslationError::new(
+                        path,
+                        format!("unknown Oxmoat annotation key oxmoat.dev/{other}"),
+                    ));
+                }
             }
         }
         let total = self.spec.kprobes.len()
@@ -346,6 +387,54 @@ impl TracingPolicy {
             check_selectors(&path, &hook.selectors)?;
         }
         Ok(())
+    }
+}
+
+/// Parse `oxmoat.dev/selector-modes`: `"0=enforce,2=audit"` (indices counted
+/// across the policy's hooks in translation order).
+pub fn parse_selector_modes(value: &str) -> Result<Vec<Option<Mode>>, String> {
+    let mut modes = Vec::new();
+    if value.trim().is_empty() {
+        return Ok(modes);
+    }
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        let (index, mode) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("entry {entry:?} must be <index>=<audit|enforce>"))?;
+        let index: usize = index
+            .trim()
+            .parse()
+            .map_err(|_| format!("selector index {index:?} is not a number"))?;
+        if index > 63 {
+            return Err(format!("selector index {index} exceeds the limit of 63"));
+        }
+        let mode = match mode.trim() {
+            "audit" => Mode::Audit,
+            "enforce" => Mode::Enforce,
+            other => return Err(format!("mode {other:?} must be audit or enforce")),
+        };
+        if modes.len() <= index {
+            modes.resize(index + 1, None);
+        }
+        if modes[index].is_some() {
+            return Err(format!("selector index {index} appears more than once"));
+        }
+        modes[index] = Some(mode);
+    }
+    Ok(modes)
+}
+
+/// Parse `oxmoat.dev/severity`.
+#[must_use]
+pub fn parse_severity(value: &str) -> Option<Severity> {
+    match value {
+        "info" => Some(Severity::Info),
+        "low" => Some(Severity::Low),
+        "medium" => Some(Severity::Medium),
+        "high" => Some(Severity::High),
+        "critical" => Some(Severity::Critical),
+        _ => None,
     }
 }
 
@@ -867,10 +956,37 @@ impl TracingPolicy {
     /// Lower this policy onto the native `Policy` IR.
     pub fn translate(&self) -> Result<Translation, TranslationError> {
         self.validate()?;
+        // DESIGN §16.1: every level defaults to audit.
         let mode = match self.metadata.annotations.get("oxmoat.dev/mode") {
-            Some(value) if value == "audit" => Mode::Audit,
-            _ => Mode::Enforce,
+            Some(value) if value == "enforce" => Mode::Enforce,
+            _ => Mode::Audit,
         };
+        let selector_modes = self
+            .metadata
+            .annotations
+            .get("oxmoat.dev/selector-modes")
+            .map(|value| parse_selector_modes(value))
+            .transpose()
+            .map_err(|message| {
+                TranslationError::new("metadata.annotations.oxmoat.dev/selector-modes", message)
+            })?
+            .unwrap_or_default();
+        let default_severity = self
+            .metadata
+            .annotations
+            .get("oxmoat.dev/severity")
+            .and_then(|value| parse_severity(value))
+            .unwrap_or_default();
+        let min_enforcement = self
+            .metadata
+            .annotations
+            .get("oxmoat.dev/min-enforcement")
+            .and_then(|value| MinEnforcement::parse(value));
+        let require_enforcement = self
+            .metadata
+            .annotations
+            .get("oxmoat.dev/require-enforcement")
+            .is_some_and(|value| value == "true");
         let mut policy = Policy {
             api_version: API_VERSION.to_owned(),
             kind: KIND.to_owned(),
@@ -879,6 +995,12 @@ impl TracingPolicy {
             output: vec![super::Output::Stdout(super::StdoutSink::Stdout)],
             ..Policy::default()
         };
+        policy.name = Some(self.metadata.name.clone());
+        policy.owner = self.metadata.annotations.get("oxmoat.dev/owner").cloned();
+        policy.runbook = self.metadata.annotations.get("oxmoat.dev/runbook").cloned();
+        policy.min_enforcement = min_enforcement;
+        policy.require_enforcement = require_enforcement;
+        policy.format = "tetragon".to_owned();
         let mut report = TranslationReport {
             policy: self.metadata.name.clone(),
             mode,
@@ -922,6 +1044,47 @@ impl TracingPolicy {
         }
         for (hook_index, hook) in self.spec.uprobes.iter().enumerate() {
             self.translate_uprobe(&mut policy, &mut report, hook, hook_index)?;
+        }
+
+        // Selector indices are counted in translation order across kprobes,
+        // lsmhooks, tracepoints, then uprobes; generated rule names end in the
+        // same index (`<policy>/<n>`). Apply the per-selector override and the
+        // policy default severity here so every rule type is covered.
+        let apply = |name: &str, severity: &mut Severity, selector_mode: &mut Option<Mode>| {
+            if let Some(index) = name
+                .rsplit('/')
+                .next()
+                .and_then(|suffix| suffix.parse::<usize>().ok())
+            {
+                if let Some(Some(mode)) = selector_modes.get(index) {
+                    *selector_mode = Some(*mode);
+                }
+            }
+            if self
+                .metadata
+                .annotations
+                .contains_key("oxmoat.dev/severity")
+            {
+                *severity = default_severity;
+            }
+        };
+        for rule in &mut policy.syscalls.rules {
+            if let Some(index) = rule
+                .name
+                .rsplit('/')
+                .next()
+                .and_then(|suffix| suffix.parse::<usize>().ok())
+            {
+                if let Some(Some(mode)) = selector_modes.get(index) {
+                    rule.selector_mode = Some(*mode);
+                }
+            }
+        }
+        for rule in &mut policy.files {
+            apply(&rule.name, &mut rule.severity, &mut rule.selector_mode);
+        }
+        for rule in &mut policy.container_paths {
+            apply(&rule.name, &mut rule.severity, &mut rule.selector_mode);
         }
 
         policy
@@ -1031,6 +1194,9 @@ impl TracingPolicy {
                             action,
                             severity: Severity::High,
                             suppress,
+                            selector_mode: None,
+                            policy_bits: 0,
+                            min_enforcement: None,
                         });
                     } else {
                         policy.files.push(FileRule {
@@ -1043,6 +1209,9 @@ impl TracingPolicy {
                             action,
                             severity: Severity::High,
                             suppress,
+                            selector_mode: None,
+                            policy_bits: 0,
+                            min_enforcement: None,
                         });
                     }
                     (
@@ -1097,6 +1266,9 @@ impl TracingPolicy {
                             action,
                             arg,
                             suppress,
+                            selector_mode: None,
+                            policy_bits: 0,
+                            min_enforcement: None,
                         });
                     }
                     ("syscall rule".to_owned(), ladder(Target::Syscall, action))
@@ -1188,6 +1360,9 @@ impl TracingPolicy {
                     action,
                     arg,
                     suppress,
+                    selector_mode: None,
+                    policy_bits: 0,
+                    min_enforcement: None,
                 });
             }
             report.selectors.push(SelectorReport {

@@ -26,6 +26,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baseline"
+path = "fuzz_targets/baseline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
 test = false

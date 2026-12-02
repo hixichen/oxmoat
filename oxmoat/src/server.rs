@@ -72,6 +72,7 @@ async fn handle(mut stream: TcpStream, telemetry: Arc<Telemetry>) -> Result<()> 
         Ok(Err(err)) => return Err(err),
         Err(_) => {
             // Timed out before a complete head: reject without reading further.
+            telemetry.inc_http_request("timeout", 431);
             return write_all(
                 &mut stream,
                 &response(
@@ -87,6 +88,7 @@ async fn handle(mut stream: TcpStream, telemetry: Arc<Telemetry>) -> Result<()> 
     let request = match parse_request_head(head) {
         Ok(request) => request,
         Err(err) => {
+            telemetry.inc_http_request("bad-request", err.status());
             return write_all(
                 &mut stream,
                 &response(
@@ -99,23 +101,36 @@ async fn handle(mut stream: TcpStream, telemetry: Arc<Telemetry>) -> Result<()> 
         }
     };
     if request.method != Method::Get {
+        telemetry.inc_http_request("method", 405);
         return write_all(&mut stream, &method_not_allowed()).await;
     }
     let bytes = match Route::parse(&request.path) {
         Some(Route::Healthz) => {
             let probe = telemetry.healthz();
+            telemetry.inc_http_request("/healthz", probe.status);
             response(probe.status, "text/plain; charset=utf-8", &probe.body)
         }
         Some(Route::Readyz) => {
             let probe = telemetry.readyz();
+            telemetry.inc_http_request("/readyz", probe.status);
             if probe.status == 200 {
-                response(200, "application/json", telemetry.plan_json())
+                response(200, "application/json", &telemetry.readyz_json())
             } else {
                 response(probe.status, "text/plain; charset=utf-8", &probe.body)
             }
         }
-        Some(Route::Metrics) => response(200, METRICS_CONTENT_TYPE, &telemetry.render_metrics()),
-        None => response(404, "text/plain; charset=utf-8", "not found\n"),
+        Some(Route::Metrics) => {
+            telemetry.inc_http_request("/metrics", 200);
+            response(200, METRICS_CONTENT_TYPE, &telemetry.render_metrics())
+        }
+        Some(Route::Ports) => {
+            telemetry.inc_http_request("/ports", 200);
+            response(200, "application/json", &telemetry.ports_json())
+        }
+        None => {
+            telemetry.inc_http_request("unknown", 404);
+            response(404, "text/plain; charset=utf-8", "not found\n")
+        }
     };
     write_all(&mut stream, &bytes).await
 }

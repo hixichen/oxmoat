@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,13 +19,17 @@ use oxmoat_common::{
 };
 use oxmoat_core::btf;
 use oxmoat_core::caps::{self, AttachPlan, Capabilities, Enforcement, Method, Transport};
-use oxmoat_core::policy::{CompiledPolicy, RuleAction};
+use oxmoat_core::control;
+use oxmoat_core::event::{Event, EventKind, Process, Severity};
+use oxmoat_core::modes::{ModeState, RuleSlot};
+use oxmoat_core::policy::{CompiledPolicy, Mode, RuleAction};
 use oxmoat_core::syscalls::Arch;
 use oxmoat_core::tracepoint::{self, Format};
 
 use crate::events::{Handler, KernelStats};
 use crate::fswatch::FileWatch;
 use crate::logging::EbpfLogSink;
+use crate::sinks::Sink;
 use crate::telemetry::{Facts, Telemetry};
 
 struct ProgramSpec {
@@ -162,11 +166,50 @@ pub fn run(
         caps::apply_override(&mut plan, &overrides, &capabilities, &compiled)
             .map_err(|err| anyhow!(err))?;
     }
+    let min_methods: std::collections::BTreeMap<String, String> = plan
+        .enforce_methods
+        .iter()
+        .map(|entry| (entry.rule.clone(), entry.method.as_str().to_owned()))
+        .collect();
+    let min_downgraded = compiled.apply_min_enforcement(&min_methods);
+    for rule in &min_downgraded {
+        tracing::warn!(
+            rule = %rule,
+            "rule cannot meet its min-enforcement rung on this kernel; running in audit"
+        );
+    }
+    if !min_downgraded.is_empty() {
+        for rule in &min_downgraded {
+            if !compiled.downgraded_rules.contains(rule) {
+                compiled.downgraded_rules.push(rule.clone());
+            }
+        }
+        compiled.downgraded_rules.sort();
+        compiled.downgraded_rules.dedup();
+    }
+    tracing::info!(
+        requested = %compiled.mode,
+        policies = ?compiled
+            .policy_modes
+            .iter()
+            .map(|(policy, mode)| (policy.clone(), mode.to_string()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        rules = ?compiled
+            .rule_modes
+            .iter()
+            .map(|(rule, mode)| (rule.clone(), mode.to_string()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "mode resolution"
+    );
     let require_enforcement = cli_require_enforcement || compiled.require_enforcement;
     if require_enforcement && !plan.downgraded_rules.is_empty() {
+        let mut blockers = plan.downgraded_rules.clone();
+        blockers.extend(min_downgraded.iter().cloned());
+        blockers.sort();
+        blockers.dedup();
         bail!(
             "enforcement required, but these rules cannot be enforced with the available attach methods: {}",
-            plan.downgraded_rules.join(", ")
+            blockers.join(", ")
         );
     }
     for rule in &plan.downgraded_rules {
@@ -176,6 +219,22 @@ pub fn run(
         );
     }
     compiled.downgraded_rules = plan.downgraded_rules.clone();
+    plan.mode = compiled.mode.to_string();
+    plan.rule_modes = compiled
+        .rule_modes
+        .iter()
+        .map(|(rule, mode)| (rule.clone(), mode.to_string()))
+        .collect();
+    plan.policy_modes = compiled
+        .policy_modes
+        .iter()
+        .map(|(policy, mode)| (policy.clone(), mode.to_string()))
+        .collect();
+    compiled.enforce_methods = plan
+        .enforce_methods
+        .iter()
+        .map(|entry| (entry.rule.clone(), entry.method.as_str().to_owned()))
+        .collect();
     tracing::info!(
         plan = %caps::summary(&plan),
         exec = plan.exec.method.as_str(),
@@ -231,6 +290,12 @@ pub fn run(
     // ENFORCE / LSM_ENFORCE map handles must stay alive until the programs
     // that reference them are loaded (map fd relocations).
     let mut enforcement_maps = write_enforcement(&mut ebpf, &compiled)?;
+    let initial_mask = if settings.enforce_grace.is_some() && compiled.mode == Mode::Enforce {
+        0
+    } else {
+        compiled.policy_mask
+    };
+    let policy_mask_map = write_policy_mask(&mut ebpf, initial_mask)?;
     let _arg_maps = write_arg_matches(&mut ebpf, &compiled)?;
     let mut container_paths = write_container_paths(&mut ebpf, &compiled)?;
 
@@ -346,6 +411,17 @@ pub fn run(
         }
     }
 
+    plan.mode = compiled.mode.to_string();
+    plan.rule_modes = compiled
+        .rule_modes
+        .iter()
+        .map(|(rule, mode)| (rule.clone(), mode.to_string()))
+        .collect();
+    plan.policy_modes = compiled
+        .policy_modes
+        .iter()
+        .map(|(policy, mode)| (policy.clone(), mode.to_string()))
+        .collect();
     let logger = init_ebpf_logger(&mut ebpf);
     let stats_map: PerCpuArray<MapData, u64> = ebpf
         .take_map(consts::MAP_STATS)
@@ -359,14 +435,96 @@ pub fn run(
         &attached,
         &capabilities,
     )?));
+    telemetry.set_watched_inodes(file_watch.watched_inodes() as u64);
+    let mode_slots: Vec<RuleSlot> = compiled
+        .rule_modes
+        .keys()
+        .map(|rule| RuleSlot {
+            rule: rule.clone(),
+            policy: compiled
+                .rule_policies
+                .get(rule)
+                .cloned()
+                .unwrap_or_default(),
+            bits: compiled.rule_bits(rule),
+        })
+        .collect();
+    let mode_state = Arc::new(Mutex::new(ModeState::new(
+        compiled.mode,
+        &compiled
+            .policies
+            .iter()
+            .map(|info| (info.name.clone(), info.mode))
+            .collect::<Vec<_>>(),
+        &mode_slots,
+    )));
+    if settings.enforce_grace.is_some() && compiled.mode == Mode::Enforce {
+        mode_state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .set_agent(Mode::Audit);
+        tracing::info!(
+            grace = ?settings.enforce_grace.map(|value| value.as_secs()),
+            "enforcement grace: all rules start in audit"
+        );
+    }
+    telemetry.set_modes(
+        &mode_state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+    );
+    let sink = Arc::new(Mutex::new(Sink::new(
+        &compiled.output,
+        settings.event_format,
+    )?));
+    if settings.ports_interval > 0 {
+        crate::ports::spawn_monitor(
+            Arc::clone(&sink),
+            Arc::clone(&telemetry),
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_else(|_| "unknown".to_owned()),
+            Duration::from_secs(settings.ports_interval),
+            settings.ports_allow.clone(),
+        );
+    }
+    let drift = settings
+        .baseline
+        .as_ref()
+        .map(|setting| crate::events::DriftState {
+            baseline: setting.baseline.clone(),
+            dedup: oxmoat_core::baseline::DriftDedup::default(),
+            learn: setting.learn,
+            until: setting
+                .learn_for
+                .map(|duration| std::time::Instant::now() + duration),
+            output: setting.output.clone(),
+            last_write: None,
+        });
+    if let Some(setting) = &settings.baseline {
+        tracing::info!(
+            entries = setting.baseline.entries.len(),
+            learn = setting.learn,
+            learn_for = ?setting.learn_for,
+            file = ?setting.output,
+            "baseline drift mode configured"
+        );
+    }
     let mut handler = Handler::new(
         &compiled,
         config.host_pid_ns,
         config.host_mnt_ns,
-        Arc::clone(&telemetry),
-        settings.event_format,
+        crate::events::HandlerSetup {
+            telemetry: Arc::clone(&telemetry),
+            event_format: settings.event_format,
+            modes: Arc::clone(&mode_state),
+            sink: Arc::clone(&sink),
+            escape: settings.escape,
+            drift,
+        },
     )?;
     handler.capabilities(&capabilities, &plan)?;
+    handler.started(&compiled.policies, compiled.mode)?;
     let compiled = Arc::new(compiled);
     if plan.unavailable.is_empty() {
         telemetry.ready();
@@ -398,6 +556,30 @@ pub fn run(
     let result = runtime.block_on(async move {
         let _ebpf = ebpf;
         let mut config_map = config_map;
+        let mut policy_mask_map = policy_mask_map;
+        let mut config = config;
+        let (mut mode_rx, mode_tx) = if settings.mode_socket.trim().eq_ignore_ascii_case("off") {
+            tracing::info!("runtime mode socket disabled");
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            (None, Some(tx))
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::mode_socket::spawn(Path::new(&settings.mode_socket), tx.clone())?;
+            tracing::info!(socket = %settings.mode_socket, "runtime mode socket listening (root only)");
+            (Some(rx), Some(tx))
+        };
+        if let (Some(grace), Some(tx)) = (settings.enforce_grace, mode_tx) {
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                let (reply, _receiver) = std::sync::mpsc::channel();
+                let _ = tx.send(crate::mode_socket::Request {
+                    line: "set enforce".to_owned(),
+                    peer_pid: std::process::id(),
+                    peer_uid: 0,
+                    reply,
+                });
+            });
+        }
         let server = match listen_addr {
             Some(addr) => {
                 let handle = crate::server::spawn(addr, Arc::clone(&telemetry))?;
@@ -439,20 +621,61 @@ pub fn run(
         });
         let mut break_glass =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
+        let started = Instant::now();
+        let mut break_glass_seen = false;
 
         let result = loop {
             tokio::select! {
                 result = &mut pump => {
+                    let (events, drops, would_block) = telemetry.summary();
+                    tracing::info!(
+                        uptime_secs = started.elapsed().as_secs(),
+                        exit_reason = "event pump stopped",
+                        kernel_events = events,
+                        drops,
+                        would_block,
+                        programs_detached = true,
+                        "shutdown summary"
+                    );
                     break match result {
                         Ok(inner) => inner,
                         Err(join) => Err(anyhow!("event pump stopped: {join}")),
                     };
                 }
+                request = async {
+                    match mode_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<crate::mode_socket::Request>>().await,
+                    }
+                } => {
+                    if let Some(request) = request {
+                        let reply = request.reply.clone();
+                        let response = handle_mode_request(
+                            request,
+                            &mode_state,
+                            &mut config,
+                            &mut config_map,
+                            &mut policy_mask_map,
+                            &telemetry,
+                            &sink,
+                        );
+                        let _ = reply.send(response);
+                    }
+                }
                 _ = tokio::signal::ctrl_c() => {
                     // Instant break-glass before the programs detach.
                     config.break_glass = 1;
                     let _ = config_map.set(0, &config, 0);
-                    tracing::info!("shutting down");
+                    let (events, drops, would_block) = telemetry.summary();
+                    tracing::info!(
+                        uptime_secs = started.elapsed().as_secs(),
+                        exit_reason = "SIGINT",
+                        kernel_events = events,
+                        drops,
+                        would_block,
+                        programs_detached = true,
+                        "shutdown summary"
+                    );
                     break Ok(());
                 }
                 _ = async {
@@ -463,6 +686,20 @@ pub fn run(
                         None => std::future::pending::<()>().await,
                     }
                 } => {
+                    if break_glass_seen {
+                        tracing::warn!(
+                            signal = "SIGUSR1",
+                            state = "already engaged",
+                            "break glass already engaged; enforcement stays off until restart"
+                        );
+                    } else {
+                        tracing::warn!(
+                            signal = "SIGUSR1",
+                            state = "engaged",
+                            "break glass engaged; enforcement disabled until restart"
+                        );
+                        break_glass_seen = true;
+                    }
                     break_glass_flag.store(true, Ordering::SeqCst);
                     telemetry.set_break_glass(true);
                     config.break_glass = 1;
@@ -478,6 +715,9 @@ pub fn run(
         if let Some(server) = server {
             server.abort();
         }
+        if !settings.mode_socket.trim().eq_ignore_ascii_case("off") {
+            let _ = std::fs::remove_file(&settings.mode_socket);
+        }
         result
     });
     // The pump thread never returns on its own; do not wait for it forever.
@@ -486,6 +726,118 @@ pub fn run(
         result_telemetry.fail("event pump stopped");
     }
     result
+}
+
+/// Apply one control-socket request and return the JSON reply.
+fn handle_mode_request(
+    request: crate::mode_socket::Request,
+    state: &Arc<Mutex<ModeState>>,
+    config: &mut Config,
+    config_map: &mut Array<MapData, Config>,
+    policy_mask: &mut Array<MapData, u64>,
+    telemetry: &Telemetry,
+    sink: &Arc<Mutex<Sink>>,
+) -> String {
+    let parsed = match control::parse_request(&request.line) {
+        Ok(parsed) => parsed,
+        Err(err) => return serde_json::json!({ "error": err.to_string() }).to_string(),
+    };
+    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    match parsed {
+        control::Request::Get => serde_json::to_string(&control::Snapshot {
+            agent: state.agent,
+            policies: state.policies.clone(),
+            rules: state.rule_modes.clone(),
+        })
+        .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_owned()),
+        control::Request::Set {
+            mode,
+            policy,
+            scoped,
+        } => {
+            let previous = if let Some(policy) = &policy {
+                match state.set_policy(policy, mode) {
+                    Some(previous) => previous,
+                    None => {
+                        return serde_json::json!({
+                            "error": format!("unknown policy {policy:?}"),
+                        })
+                        .to_string()
+                    }
+                }
+            } else {
+                state.set_agent(mode)
+            };
+            if !scoped {
+                config.mode = state.agent.to_common() as u8;
+                if let Err(err) = config_map.set(0, config, 0) {
+                    tracing::error!(error = %err, "failed to update CONFIG.mode");
+                }
+            }
+            if let Err(err) = policy_mask.set(0, &state.mask, 0) {
+                tracing::error!(error = %err, "failed to update POLICY_MASK");
+            }
+            let snapshot = control::Snapshot {
+                agent: state.agent,
+                policies: state.policies.clone(),
+                rules: state.rule_modes.clone(),
+            };
+            let message = serde_json::json!({
+                "scope": if scoped { "policy" } else { "agent" },
+                "policy": policy,
+                "old": previous.to_string(),
+                "new": mode.to_string(),
+                "mask": state.mask,
+                "peer_pid": request.peer_pid,
+                "peer_uid": request.peer_uid,
+            })
+            .to_string();
+            tracing::info!(
+                scope = if scoped { "policy" } else { "agent" },
+                policy = policy.as_deref().unwrap_or("-"),
+                old = %previous,
+                new = %mode,
+                peer_pid = request.peer_pid,
+                peer_uid = request.peer_uid,
+                "enforcement mode changed"
+            );
+            telemetry.set_modes(&state);
+            telemetry.record_mode_switch();
+            let process = Process {
+                pid: std::process::id(),
+                ppid: 0,
+                tid: None,
+                comm: "oxmoat".to_owned(),
+                exe: std::env::current_exe()
+                    .ok()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                uid: Some(0),
+                gid: Some(0),
+                cmdline: None,
+                cgroup_id: None,
+                pid_ns: None,
+                mnt_ns: None,
+            };
+            let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_else(|_| "unknown".to_owned());
+            let mut event = Event::new(EventKind::Agent, &host, process);
+            event.mode = Some(state.agent);
+            event.severity = Some(Severity::Info);
+            event.rule = Some("mode_switch".to_owned());
+            event.message = Some(message);
+            telemetry.record_event(&event);
+            if let Err(err) = sink
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .write(&event)
+            {
+                tracing::error!(error = %err, "failed to write the mode-switch event");
+            }
+            serde_json::to_string(&snapshot)
+                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_owned())
+        }
+    }
 }
 
 fn page_size() -> u32 {
@@ -601,8 +953,60 @@ fn build_facts(
             .version
             .map_or_else(|| "unknown".to_owned(), |version| version.to_string()),
         arch: compiled.arch.to_string(),
-        mode: compiled.mode.to_string(),
-        policies_loaded: 1,
+        requested_mode: compiled.mode.to_string(),
+        policies_loaded: compiled.policies.len() as u64,
+        policy_load_errors: 0,
+        rule_modes: compiled
+            .rule_modes
+            .iter()
+            .map(|(rule, mode)| {
+                (
+                    compiled
+                        .rule_policies
+                        .get(rule)
+                        .cloned()
+                        .unwrap_or_default(),
+                    rule.clone(),
+                    mode.to_string(),
+                )
+            })
+            .collect(),
+        requested_modes: compiled
+            .policies
+            .iter()
+            .map(|info| (info.name.clone(), info.mode.to_string()))
+            .collect(),
+        feature_available: vec![
+            (
+                "exec".to_owned(),
+                !plan.unavailable.iter().any(|f| f == "exec"),
+            ),
+            (
+                "files".to_owned(),
+                !plan.unavailable.iter().any(|f| f == "files"),
+            ),
+            (
+                "syscalls".to_owned(),
+                !plan.unavailable.iter().any(|f| f == "syscalls"),
+            ),
+            (
+                "ssh_auth".to_owned(),
+                !plan.unavailable.iter().any(|f| f == "ssh_auth"),
+            ),
+        ],
+        attach_failures: plan
+            .unavailable
+            .iter()
+            .map(|feature| {
+                let method = match feature.as_str() {
+                    "exec" => plan.exec.method,
+                    "files" => plan.files.method,
+                    "syscalls" => plan.syscalls.method,
+                    _ => plan.ssh_auth.method,
+                };
+                (feature.clone(), method.as_str().to_owned())
+            })
+            .collect(),
         programs_attached: {
             // `on_exec` is counted in `tracepoints` when the tracepoint is the
             // exec method; fmod shells are counted once through `fmod`.
@@ -1268,13 +1672,13 @@ fn syscall_class_names(class: u32) -> &'static [&'static str] {
 
 /// Disable a failed enforcement class and report the rules it covered.
 fn disable_class(maps: &mut EnforcementMaps, compiled: &CompiledPolicy, class: u32) -> Vec<String> {
-    let _ = maps.lsm.set(class, &0u32, 0);
+    let _ = maps.lsm.set(class, &0u64, 0);
     let mut rules = Vec::new();
     for name in syscall_class_names(class) {
         let Some(nr) = compiled.arch.nr(name) else {
             continue;
         };
-        let _ = maps.enforce.set(u32::from(nr), &0u32, 0);
+        let _ = maps.enforce.set(u32::from(nr), &0u64, 0);
         for rule in &compiled.syscall_rules {
             if rule.nr == nr && rule.action == RuleAction::Block {
                 rules.push(rule.rule.clone());
@@ -1333,7 +1737,7 @@ fn attach_syscall_enforcement(
                 if entry.action != RuleAction::Block || lsm_covered(compiled, entry.nr) {
                     continue;
                 }
-                let _ = maps.enforce.set(u32::from(entry.nr), &0u32, 0);
+                let _ = maps.enforce.set(u32::from(entry.nr), &0u64, 0);
                 for rule in &compiled.syscall_rules {
                     if rule.nr == entry.nr && rule.action == RuleAction::Block {
                         downgraded.push(rule.rule.clone());
@@ -1354,7 +1758,7 @@ fn attach_syscall_enforcement(
                 if entry.action != RuleAction::Block || lsm_covered(compiled, entry.nr) {
                     continue;
                 }
-                let _ = maps.enforce.set(u32::from(entry.nr), &0u32, 0);
+                let _ = maps.enforce.set(u32::from(entry.nr), &0u64, 0);
                 for rule in &compiled.syscall_rules {
                     if rule.nr == entry.nr && rule.action == RuleAction::Block {
                         downgraded.push(rule.rule.clone());
@@ -1422,7 +1826,7 @@ fn attach_syscall_enforcement(
                         rule.nr = entry.nr,
                         "syscall wrapper cannot be overridden; rule downgraded"
                     );
-                    let _ = maps.enforce.set(u32::from(entry.nr), &0u32, 0);
+                    let _ = maps.enforce.set(u32::from(entry.nr), &0u64, 0);
                     for rule in &compiled.syscall_rules {
                         if rule.nr == entry.nr && rule.action == RuleAction::Block {
                             downgraded.push(rule.rule.clone());
@@ -1819,6 +2223,7 @@ fn build_config(compiled: &CompiledPolicy, ebpf_debug: bool, plan: &AttachPlan) 
         setattr_lsm_base,
         setattr_probe_base,
         container_exec_action: compiled.container_exec.action.to_common() as u8,
+        container_exec_policy_bits: compiled.container_exec.policy_bits,
         syscall_enforce_method: match plan.syscalls_enforcement {
             Enforcement::Strong | Enforcement::FmodRet => 1,
             Enforcement::Weak => 2,
@@ -1859,8 +2264,8 @@ fn write_config(ebpf: &mut Ebpf, config: &Config) -> Result<Array<MapData, Confi
 
 /// ENFORCE / LSM_ENFORCE handles, kept alive until programs are loaded.
 struct EnforcementMaps {
-    enforce: Array<MapData, u32>,
-    lsm: Array<MapData, u32>,
+    enforce: Array<MapData, u64>,
+    lsm: Array<MapData, u64>,
 }
 
 fn plan_method(plan: &AttachPlan) -> u8 {
@@ -1913,7 +2318,7 @@ fn write_enforcement(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Enfor
     let map = ebpf
         .take_map(consts::MAP_ENFORCE)
         .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_ENFORCE))?;
-    let mut enforce: Array<MapData, u32> = map.try_into().context("opening ENFORCE")?;
+    let mut enforce: Array<MapData, u64> = map.try_into().context("opening ENFORCE")?;
     for entry in &compiled.syscall_enforcement {
         enforce
             .set(u32::from(entry.nr), &entry.packed, 0)
@@ -1923,7 +2328,7 @@ fn write_enforcement(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Enfor
     let map = ebpf
         .take_map(consts::MAP_LSM_ENFORCE)
         .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_LSM_ENFORCE))?;
-    let mut lsm: Array<MapData, u32> = map.try_into().context("opening LSM_ENFORCE")?;
+    let mut lsm: Array<MapData, u64> = map.try_into().context("opening LSM_ENFORCE")?;
     for (name, class) in [
         ("ptrace", lsm_class::PTRACE),
         ("bpf", lsm_class::BPF),
@@ -1951,6 +2356,16 @@ fn write_enforcement(ebpf: &mut Ebpf, compiled: &CompiledPolicy) -> Result<Enfor
 }
 
 /// Write the integer syscall argument filters.
+#[tracing::instrument(skip_all, fields(map = consts::MAP_POLICY_MASK))]
+fn write_policy_mask(ebpf: &mut Ebpf, mask: u64) -> Result<Array<MapData, u64>> {
+    let map = ebpf
+        .take_map(consts::MAP_POLICY_MASK)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_POLICY_MASK))?;
+    let mut array: Array<MapData, u64> = map.try_into().context("opening POLICY_MASK")?;
+    array.set(0, &mask, 0).context("writing POLICY_MASK")?;
+    Ok(array)
+}
+
 #[tracing::instrument(skip_all, fields(map = consts::MAP_SYSCALL_ARG_MATCH))]
 fn write_arg_matches(
     ebpf: &mut Ebpf,

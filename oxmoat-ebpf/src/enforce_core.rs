@@ -6,12 +6,13 @@ use oxmoat_common::{rule_action, stats, Config};
 use crate::helpers;
 
 #[inline(always)]
-pub(crate) fn deny(config: &Config, value: Option<(u32, u8)>) -> bool {
-    let Some((action, scope)) = value else {
+pub(crate) fn deny(config: &Config, value: Option<(u32, u8, u64)>) -> bool {
+    let Some((action, scope, bits)) = value else {
         return false;
     };
     action == rule_action::BLOCK
         && helpers::rule_scope_allows(config, scope)
+        && helpers::policy_enforces(bits)
         && helpers::enforcement_active(config)
 }
 

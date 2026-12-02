@@ -103,7 +103,17 @@ impl Registry {
             samples: Vec::new(),
         });
         debug_assert_eq!(metric.kind, kind, "metric {name} changed type");
-        metric.samples.push(Sample { labels, value });
+        // A (name, labelset) pair is one series. Repeating it must update the
+        // value, never emit duplicate lines (Prometheus rejects the scrape).
+        if let Some(existing) = metric
+            .samples
+            .iter_mut()
+            .find(|sample| sample.labels == labels)
+        {
+            existing.value = value;
+        } else {
+            metric.samples.push(Sample { labels, value });
+        }
     }
 
     /// Render the exposition text. Metric names sort lexicographically and
@@ -190,6 +200,70 @@ pub fn is_valid_name(name: &str) -> bool {
     bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':')
 }
 
+/// Validate a rendered exposition: unique HELP/TYPE per name, valid metric
+/// names, and exactly one sample per (name, labelset).
+///
+/// # Errors
+/// A human-readable description of the first violation.
+pub fn validate_exposition(text: &str) -> Result<(), String> {
+    let mut help_seen = std::collections::BTreeSet::new();
+    let mut type_seen = std::collections::BTreeSet::new();
+    let mut series = std::collections::BTreeSet::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split_whitespace().next().unwrap_or_default();
+            if !is_valid_name(name) {
+                return Err(format!("line {}: invalid HELP name {name:?}", number + 1));
+            }
+            if !help_seen.insert(name.to_owned()) {
+                return Err(format!("line {}: duplicate HELP for {name}", number + 1));
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().unwrap_or_default();
+            let kind = parts.next().unwrap_or_default();
+            if !is_valid_name(name) {
+                return Err(format!("line {}: invalid TYPE name {name:?}", number + 1));
+            }
+            if !matches!(kind, "counter" | "gauge" | "histogram" | "summary") {
+                return Err(format!("line {}: invalid metric type {kind:?}", number + 1));
+            }
+            if !type_seen.insert(name.to_owned()) {
+                return Err(format!("line {}: duplicate TYPE for {name}", number + 1));
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((head, _value)) = line.rsplit_once(' ') else {
+            return Err(format!("line {}: missing sample value", number + 1));
+        };
+        let (name, labels) = match head.split_once('{') {
+            Some((name, rest)) => {
+                if !rest.ends_with('}') {
+                    return Err(format!("line {}: malformed label set", number + 1));
+                }
+                (name, &rest[..rest.len() - 1])
+            }
+            None => (head, ""),
+        };
+        if !is_valid_name(name) {
+            return Err(format!("line {}: invalid metric name {name:?}", number + 1));
+        }
+        let key = format!("{name}{{{labels}}}");
+        if !series.insert(key.clone()) {
+            return Err(format!("line {}: duplicate series {key}", number + 1));
+        }
+    }
+    Ok(())
+}
+
 fn format_value(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < 9.0e15 {
         format!("{}", value as i64)
@@ -252,6 +326,32 @@ mod tests {
         assert!(!is_valid_name(""));
         assert!(!is_valid_name("1x"));
         assert!(!is_valid_name("a-b"));
+    }
+
+    #[test]
+    fn repeated_series_updates_instead_of_duplicating() {
+        let mut registry = Registry::new();
+        registry.counter("oxmoat_x_total", "X.", &[("a", "1")], 1);
+        registry.counter("oxmoat_x_total", "X.", &[("a", "1")], 5);
+        let text = registry.render();
+        assert_eq!(text.matches("oxmoat_x_total{a=\"1\"}").count(), 1);
+        assert!(text.contains("oxmoat_x_total{a=\"1\"} 5"));
+        assert!(validate_exposition(&text).is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_series_and_help() {
+        let valid = "# HELP oxmoat_x X.\n# TYPE oxmoat_x gauge\noxmoat_x{a=\"1\"} 1\n";
+        assert!(validate_exposition(valid).is_ok());
+        assert!(validate_exposition(
+            "# HELP oxmoat_x X.\n# TYPE oxmoat_x gauge\noxmoat_x{a=\"1\"} 1\noxmoat_x{a=\"1\"} 2\n"
+        )
+        .is_err());
+        assert!(validate_exposition(
+            "# HELP oxmoat_x X.\n# HELP oxmoat_x X.\n# TYPE oxmoat_x gauge\noxmoat_x 1\n"
+        )
+        .is_err());
+        assert!(validate_exposition("# TYPE oxmoat_x gauge\nbad-name 1\n").is_err());
     }
 
     #[test]

@@ -64,6 +64,8 @@ pub mod consts {
     pub const MAP_STATS: &str = "STATS";
     pub const MAP_ENFORCE: &str = "ENFORCE";
     pub const MAP_LSM_ENFORCE: &str = "LSM_ENFORCE";
+    /// Runtime policy-enforce bitmask (`Array<u64>[1]`, DESIGN §16.1).
+    pub const MAP_POLICY_MASK: &str = "POLICY_MASK";
     /// Per-syscall integer argument conditions from Tetragon `matchArgs`.
     pub const MAP_SYSCALL_ARG_MATCH: &str = "SYSCALL_ARG_MATCH";
     /// Argument conditions for syscall rules enforced by `bpf_override_return`.
@@ -205,17 +207,24 @@ pub mod lsm_class {
     pub const MOUNT: u32 = 2;
 }
 
-/// Pack a `(rule_action, Scope)` pair into an `ENFORCE`/`LSM_ENFORCE` value:
-/// bits 0-1 action, bits 2-3 scope.
+/// Pack a `(rule_action, Scope, policy bits)` tuple into an
+/// `ENFORCE`/`LSM_ENFORCE` value: bits 0-1 action, bits 2-3 scope, bits 4-67
+/// the policy bitmask (DESIGN §16.1).
 #[must_use]
-pub const fn pack_enforcement(action: u32, scope: u8) -> u32 {
-    (action & 0x3) | (((scope as u32) & 0x3) << 2)
+pub const fn pack_enforcement(action: u32, scope: u8, policy_bits: u64) -> u64 {
+    ((action & 0x3) as u64) | (((scope as u64) & 0x3) << 2) | (policy_bits << 4)
 }
 
 /// Inverse of [`pack_enforcement`].
 #[must_use]
-pub const fn unpack_enforcement(value: u32) -> (u32, u8) {
-    (value & 0x3, ((value >> 2) & 0x3) as u8)
+pub const fn unpack_enforcement(value: u64) -> (u32, u8, u64) {
+    ((value & 0x3) as u32, ((value >> 2) & 0x3) as u8, value >> 4)
+}
+
+/// Whether a rule owned by `policy_bits` enforces under the runtime mask.
+#[must_use]
+pub const fn rule_enforces(policy_mask: u64, policy_bits: u64) -> bool {
+    policy_bits != 0 && policy_bits & policy_mask != 0
 }
 
 /// Whether a rule with `scope` applies to a task in `mnt_ns`.
@@ -596,6 +605,8 @@ pub struct Config {
     pub syscall_nr_offset: u32,
     /// Byte offsets resolved from `/sys/kernel/btf/vmlinux`.
     pub offsets: KernelOffsets,
+    /// Policies that require `containerExec` to enforce; `0` never enforces.
+    pub container_exec_policy_bits: u64,
 }
 
 /// Byte offsets of the kernel fields the programs dereference, resolved from
@@ -765,6 +776,8 @@ pub struct WatchRule {
     pub flags: u32,
     /// `rule_action` value; `BLOCK`/`KILL` make the LSM hooks deny a match.
     pub action: u32,
+    /// Policies that require this rule to enforce; `0` never enforces.
+    pub policy_bits: u64,
 }
 
 /// Prefix hash parameters shared by the compiler and the kernel matcher.
@@ -813,6 +826,8 @@ pub struct PathRule {
     pub hash1: u64,
     /// `prefix_hash2(&prefix[..len])`.
     pub hash2: u64,
+    /// Policies that require this rule to enforce; `0` never enforces.
+    pub policy_bits: u64,
 }
 
 /// Integer argument condition for a syscall rule (Tetragon `matchArgs`).
@@ -945,13 +960,13 @@ const _: () = {
     assert!(size_of::<SshSessionEvent>() == 72);
     assert!(size_of::<ForkEvent>() == 96);
     assert!(size_of::<ExitEvent>() == 72);
-    assert!(size_of::<Config>() == 160);
+    assert!(size_of::<Config>() == 168);
     assert!(size_of::<KernelOffsets>() == 128);
     assert!(size_of::<TpOffsets>() == 32);
     assert!(size_of::<InodeKey>() == 16);
-    assert!(size_of::<WatchRule>() == 12);
+    assert!(size_of::<WatchRule>() == 24);
     assert!(size_of::<ArgMatch>() == 16);
-    assert!(size_of::<PathRule>() == 152);
+    assert!(size_of::<PathRule>() == 160);
     assert!(size_of::<PathScratch>() == 2624 + consts::SCRATCH_PATH_BYTES);
     assert!(size_of::<TokenBucket>() == 32);
     assert!(size_of::<EventKind>() == 2);
@@ -1003,7 +1018,7 @@ mod tests {
 
     #[test]
     fn config_layout_is_stable() {
-        assert_eq!(size_of::<Config>(), 160);
+        assert_eq!(size_of::<Config>(), 168);
         assert_eq!(size_of::<EventHeader>(), 72);
     }
 
@@ -1011,12 +1026,19 @@ mod tests {
     fn enforcement_packing_round_trips() {
         for action in [rule_action::OBSERVE, rule_action::BLOCK, rule_action::KILL] {
             for scope in [0u8, 1, 2] {
-                let packed = pack_enforcement(action, scope);
-                assert_eq!(unpack_enforcement(packed), (action, scope));
+                for bits in [0u64, 1, 0b1010] {
+                    let packed = pack_enforcement(action, scope, bits);
+                    assert_eq!(unpack_enforcement(packed), (action, scope, bits));
+                }
             }
         }
-        assert_eq!(pack_enforcement(rule_action::BLOCK, 0), 1);
-        assert_eq!(pack_enforcement(rule_action::BLOCK, 1), 0b0101);
+        assert_eq!(pack_enforcement(rule_action::BLOCK, 0, 0), 1);
+        assert_eq!(pack_enforcement(rule_action::BLOCK, 1, 0), 0b0101);
+        assert_eq!(pack_enforcement(rule_action::BLOCK, 1, 0b10) >> 4, 0b10);
+        assert!(rule_enforces(0b10, 0b10));
+        assert!(rule_enforces(0b11, 0b10));
+        assert!(!rule_enforces(0b01, 0b10));
+        assert!(!rule_enforces(0b11, 0));
     }
 
     #[test]

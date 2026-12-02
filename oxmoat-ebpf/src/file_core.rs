@@ -247,8 +247,11 @@ pub(crate) fn emit_matched(
         return false;
     }
     // `deny` already includes the mode/break-glass/pid-rail decision; only LSM
-    // hooks pass a true-capable value.
-    let blocked = deny && rule.action != rule_action::OBSERVE;
+    // hooks pass a true-capable value. The per-rule policy mask keeps an
+    // audit policy's rule in audit even when another policy enforces
+    // (DESIGN §16.1).
+    let blocked =
+        deny && rule.action != rule_action::OBSERVE && helpers::policy_enforces(rule.policy_bits);
     // `FileEvent` is 352 bytes; build it inside the ring-buffer reservation so
     // it never lands on the 512-byte BPF stack.
     let Some(mut entry) = helpers::reserve::<FileEvent>() else {
@@ -352,12 +355,14 @@ pub(crate) fn emit_container(
     op: u32,
     index: u32,
     action: u8,
+    policy_bits: u64,
     source: u8,
     ctx: *mut c_void,
     deny: bool,
 ) -> bool {
     // Container path blocking is LSM-only (DESIGN §5.5).
-    let blocked = deny && u32::from(action) != rule_action::OBSERVE;
+    let blocked =
+        deny && u32::from(action) != rule_action::OBSERVE && helpers::policy_enforces(policy_bits);
     let Some(mut entry) = helpers::reserve::<FileEvent>() else {
         helpers::dropped();
         return false;
@@ -449,7 +454,10 @@ pub(crate) fn check_container(
     }
     let index = ((hit >> 32) as u32) - 1;
     let action = ((hit >> 8) & 0xff) as u8;
-    emit_container(op, index, action, source, ctx, deny)
+    let policy_bits = crate::CONTAINER_PATH_RULES
+        .get_ptr(index)
+        .map_or(0, |rule| unsafe { (*rule).policy_bits });
+    emit_container(op, index, action, policy_bits, source, ctx, deny)
 }
 
 #[inline(always)]

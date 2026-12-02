@@ -267,7 +267,7 @@ fn multi_document_policies_merge() {
     let loaded = crate::policy::merge_documents(&documents).unwrap();
     assert_eq!(loaded.policy.files.len(), 1);
     assert_eq!(loaded.policy.syscalls.rules.len(), 1);
-    assert_eq!(loaded.document_modes, vec![Mode::Enforce, Mode::Enforce]);
+    assert_eq!(loaded.document_modes, vec![Mode::Audit, Mode::Audit]);
     assert_eq!(loaded.reports.len(), 2);
 }
 
@@ -478,4 +478,93 @@ fn every_tetragon_validation_error_is_reported() {
             "{name}: error {err:?} does not contain {expected:?}"
         );
     }
+}
+
+#[test]
+fn annotations_set_mode_severity_and_metadata() {
+    let text = r#"
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: annotated
+  annotations:
+    oxmoat.dev/mode: audit
+    oxmoat.dev/selector-modes: "0=enforce,1=audit"
+    oxmoat.dev/severity: critical
+    oxmoat.dev/min-enforcement: lsm
+    oxmoat.dev/require-enforcement: "true"
+    oxmoat.dev/owner: team-sec
+    oxmoat.dev/runbook: https://example/runbook
+spec:
+  kprobes:
+    - call: security_file_open
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values: ["/etc/secret"]
+          matchActions:
+            - action: Override
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values: ["/etc/public"]
+          matchActions:
+            - action: Override
+"#;
+    let tracing = TracingPolicy::from_yaml_str(text).unwrap();
+    let translation = tracing.translate().unwrap();
+    assert_eq!(translation.policy.mode, Mode::Audit);
+    assert_eq!(translation.policy.owner.as_deref(), Some("team-sec"));
+    assert_eq!(
+        translation.policy.min_enforcement,
+        Some(crate::policy::MinEnforcement::Lsm)
+    );
+    assert!(translation.policy.require_enforcement);
+    assert_eq!(translation.policy.files.len(), 2);
+    assert_eq!(
+        translation.policy.files[0].selector_mode,
+        Some(Mode::Enforce)
+    );
+    assert_eq!(translation.policy.files[1].selector_mode, Some(Mode::Audit));
+    assert_eq!(
+        translation.policy.files[0].severity,
+        crate::event::Severity::Critical
+    );
+}
+
+#[test]
+fn unknown_oxmoat_annotations_are_rejected() {
+    let text = r#"
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: typo
+  annotations:
+    oxmoat.dev/sekector-modes: "0=enforce"
+spec:
+  kprobes:
+    - call: security_file_open
+"#;
+    let err = TracingPolicy::from_yaml_str(text).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown Oxmoat annotation"),
+        "{err}"
+    );
+}
+
+#[test]
+fn non_oxmoat_annotations_are_ignored() {
+    let text = r#"
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ignored
+  annotations:
+    tetragon.io/whatever: "x"
+spec:
+  kprobes:
+    - call: security_file_open
+"#;
+    assert!(TracingPolicy::from_yaml_str(text).is_ok());
 }

@@ -43,6 +43,7 @@ pub(crate) fn emit_bprm_exec(source: u8, ctx: *mut c_void, can_block: bool) -> b
         && from_outside
         && event.vpid > 1
         && u32::from(config.container_exec_action) != rule_action::OBSERVE
+        && helpers::policy_enforces(config.container_exec_policy_bits)
         && helpers::enforcement_active(config);
     event.hdr.action = Action::Observed as u8 + blocked as u8;
     helpers::bump_if(stats::BLOCKED, blocked);

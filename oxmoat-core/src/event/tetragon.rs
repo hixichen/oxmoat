@@ -146,7 +146,11 @@ fn function_name(event: &Event) -> String {
             || "security_bprm_check".to_owned(),
             |exec| exec.filename.clone(),
         ),
-        _ => "oxmoat".to_owned(),
+        EventKind::ProcessDrift => "oxmoat_process_drift".to_owned(),
+        EventKind::ContainerEscape => "oxmoat_container_escape".to_owned(),
+        EventKind::PortListen => "oxmoat_port_listen".to_owned(),
+        EventKind::PortClose => "oxmoat_port_close".to_owned(),
+        EventKind::SshAuth | EventKind::SshSession => "oxmoat_ssh".to_owned(),
     }
 }
 
@@ -172,6 +176,16 @@ fn oxmoat_value(event: &Event) -> Value {
         "severity": event.severity.map(|severity| severity.to_string()),
         "would_block": event.would_block,
         "break_glass": event.break_glass,
+        "mode": event.mode.map(|mode| mode.to_string()),
+        "policy": event.policy,
+        "enforce_method": event.enforce_method,
+        "previous_comm": event.previous_comm,
+        "owner": event.owner,
+        "runbook": event.runbook,
+        "signal": event.signal,
+        "detail": event.detail,
+        "drift": event.drift,
+        "port": event.port,
     })
 }
 

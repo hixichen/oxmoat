@@ -48,10 +48,13 @@ pub(crate) static CGROUP_SCOPE: HashMap<u64, u8> =
     HashMap::with_max_entries(512, aya_ebpf::bindings::BPF_F_NO_PREALLOC);
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static ENFORCE: Array<u32> = Array::with_max_entries(ENFORCE_LEN, 0);
+pub(crate) static ENFORCE: Array<u64> = Array::with_max_entries(ENFORCE_LEN, 0);
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static LSM_ENFORCE: Array<u32> = Array::with_max_entries(LSM_ENFORCE_LEN, 0);
+pub(crate) static LSM_ENFORCE: Array<u64> = Array::with_max_entries(LSM_ENFORCE_LEN, 0);
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static POLICY_MASK: Array<u64> = Array::with_max_entries(1, 0);
 #[cfg(target_arch = "bpf")]
 #[map]
 pub(crate) static SYSCALL_ARG_MATCH: Array<ArgMatch> = Array::with_max_entries(ARG_MATCH_LEN, 0);

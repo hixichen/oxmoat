@@ -76,10 +76,13 @@ fn fill_strings(nr: u32, args: &[u64; 6], config: &Config, event: &mut SyscallEv
 /// actually exists, so audit/downgraded events stay observed.
 #[inline(always)]
 fn sys_enter_verdict(nr: u32, config: &Config) -> (bool, bool) {
-    let Some((action, scope)) = helpers::syscall_enforcement(nr) else {
+    let Some((action, scope, bits)) = helpers::syscall_enforcement(nr) else {
         return (false, false);
     };
-    if !helpers::rule_scope_allows(config, scope) || !helpers::enforcement_active(config) {
+    if !helpers::rule_scope_allows(config, scope)
+        || !helpers::policy_enforces(bits)
+        || !helpers::enforcement_active(config)
+    {
         return (false, false);
     }
     if action == rule_action::KILL {
@@ -104,9 +107,10 @@ pub(crate) fn override_owns(nr: u32, args: &[u64; 6], config: &Config) -> bool {
         return false;
     }
     match helpers::syscall_enforcement(nr) {
-        Some((action, scope)) => {
+        Some((action, scope, bits)) => {
             action == rule_action::BLOCK
                 && helpers::rule_scope_allows(config, scope)
+                && helpers::policy_enforces(bits)
                 && helpers::enforcement_active(config)
                 && helpers::enforce_arg_allows(nr, args)
         }

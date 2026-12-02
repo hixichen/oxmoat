@@ -1,5 +1,52 @@
 {
   "oxmoat": {
+    "drift": {
+      "action": "observed",
+      "container": null,
+      "detail": "process identity outside the baseline",
+      "drift": {
+        "exe": "/bin/bash",
+        "reason": "new_exe",
+        "scope": "host",
+        "user": 0
+      },
+      "host": "golden-host",
+      "kind": "process_drift",
+      "mode": "audit",
+      "process": {
+        "comm": "bash",
+        "exe": "/bin/bash",
+        "gid": 0,
+        "pid": 900,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "baseline",
+      "severity": "high",
+      "ts": "2026-01-01T00:00:02.000Z",
+      "v": 1
+    },
+    "escape": {
+      "action": "observed",
+      "container": null,
+      "detail": "setns from a container",
+      "host": "golden-host",
+      "kind": "container_escape",
+      "mode": "audit",
+      "process": {
+        "comm": "bash",
+        "exe": "/bin/bash",
+        "gid": 0,
+        "pid": 900,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "container-escape",
+      "severity": "high",
+      "signal": "host_namespace",
+      "ts": "2026-01-01T00:00:03.000Z",
+      "v": 1
+    },
     "exec": {
       "action": "observed",
       "container": null,
@@ -59,16 +106,132 @@
       "source": "lsm",
       "ts": "2026-01-01T00:00:00.000Z",
       "v": 1
+    },
+    "port": {
+      "action": "observed",
+      "container": null,
+      "detail": "process identity outside the baseline",
+      "host": "golden-host",
+      "kind": "port_listen",
+      "mode": "audit",
+      "port": {
+        "addr": "0.0.0.0",
+        "allowed": false,
+        "exposure": "wildcard",
+        "family": "v4",
+        "netns": "host",
+        "port": 8080,
+        "proto": "tcp"
+      },
+      "process": {
+        "comm": "bash",
+        "exe": "/bin/bash",
+        "gid": 0,
+        "pid": 900,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "ports",
+      "severity": "high",
+      "ts": "2026-01-01T00:00:04.000Z",
+      "v": 1
     }
   },
   "tetragon": {
+    "drift": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "break_glass": false,
+        "detail": "process identity outside the baseline",
+        "drift": {
+          "exe": "/bin/bash",
+          "reason": "new_exe",
+          "scope": "host",
+          "user": 0
+        },
+        "enforce_method": null,
+        "kind": "processdrift",
+        "mode": "audit",
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "rule": "baseline",
+        "runbook": null,
+        "severity": "high",
+        "signal": null,
+        "source": null,
+        "would_block": false
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_POST",
+        "args": [],
+        "function_name": "oxmoat_process_drift",
+        "policy_name": "baseline",
+        "process": {
+          "arguments": "bash",
+          "binary": "/bin/bash",
+          "gid": 0,
+          "pid": 900,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:02.000Z"
+    },
+    "escape": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "break_glass": false,
+        "detail": "setns from a container",
+        "drift": null,
+        "enforce_method": null,
+        "kind": "containerescape",
+        "mode": "audit",
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "rule": "container-escape",
+        "runbook": null,
+        "severity": "high",
+        "signal": "host_namespace",
+        "source": null,
+        "would_block": false
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_POST",
+        "args": [],
+        "function_name": "oxmoat_container_escape",
+        "policy_name": "container-escape",
+        "process": {
+          "arguments": "bash",
+          "binary": "/bin/bash",
+          "gid": 0,
+          "pid": 900,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:03.000Z"
+    },
     "exec": {
       "node_name": "golden-node",
       "oxmoat": {
         "break_glass": false,
+        "detail": null,
+        "drift": null,
+        "enforce_method": null,
         "kind": "exec",
+        "mode": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
         "rule": null,
+        "runbook": null,
         "severity": null,
+        "signal": null,
         "source": "tracepoint",
         "would_block": false
       },
@@ -88,9 +251,19 @@
       "node_name": "golden-node",
       "oxmoat": {
         "break_glass": false,
+        "detail": null,
+        "drift": null,
+        "enforce_method": null,
         "kind": "file",
+        "mode": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
         "rule": "sensitive-files",
+        "runbook": null,
         "severity": "critical",
+        "signal": null,
         "source": "lsm",
         "would_block": false
       },
@@ -122,6 +295,50 @@
         }
       },
       "time": "2026-01-01T00:00:00.000Z"
+    },
+    "port": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "break_glass": false,
+        "detail": "process identity outside the baseline",
+        "drift": null,
+        "enforce_method": null,
+        "kind": "portlisten",
+        "mode": "audit",
+        "owner": null,
+        "policy": null,
+        "port": {
+          "addr": "0.0.0.0",
+          "allowed": false,
+          "exposure": "wildcard",
+          "family": "v4",
+          "netns": "host",
+          "port": 8080,
+          "proto": "tcp"
+        },
+        "previous_comm": null,
+        "rule": "ports",
+        "runbook": null,
+        "severity": "high",
+        "signal": null,
+        "source": null,
+        "would_block": false
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_POST",
+        "args": [],
+        "function_name": "oxmoat_port_listen",
+        "policy_name": "ports",
+        "process": {
+          "arguments": "bash",
+          "binary": "/bin/bash",
+          "gid": 0,
+          "pid": 900,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:04.000Z"
     }
   }
 }

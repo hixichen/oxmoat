@@ -107,6 +107,7 @@ chmod 666 "$EVENTS" "$LOG"
 echo "==> starting agent in enforce mode"
 $SUDO sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$LOG.pid" \
   "$BIN" run --policy "$POLICY" --mode enforce --log-format json \
+  --ports-interval 1 --baseline "learn=$WORK/learned-baseline.yaml" --learn-for 1h \
   >"$EVENTS" 2>"$LOG" &
 PID=$!
 for _ in $(seq 1 100); do
@@ -197,6 +198,12 @@ allowed_events="$(jq -s '[.[] | select(.kind == "file" and .rule == "k8s-pki"
   and ((.process.exe // "") | endswith("/kube-apiserver")))] | length' "$EVENTS" 2>/dev/null || echo 0)"
 [ "$allowed_events" -eq 0 ] || {
   echo "FAIL: $allowed_events event(s) from the allow-listed kube-apiserver" >&2
+  exit 1
+}
+escapes="$(jq -s '[.[] | select(.kind == "container_escape")] | length' "$EVENTS" 2>/dev/null || echo 0)"
+[ "$escapes" -eq 0 ] || {
+  echo "FAIL: $escapes container-escape false positive(s)" >&2
+  jq -c 'select(.kind == "container_escape")' "$EVENTS" >&2 || true
   exit 1
 }
 kills="$(jq -s '[.[] | select(.action == "killed")] | length' "$EVENTS" 2>/dev/null || echo 0)"

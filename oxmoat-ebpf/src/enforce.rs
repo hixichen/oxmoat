@@ -64,11 +64,12 @@ pub fn syscall_block_kprobe(ctx: ProbeContext) -> i32 {
         nr,
         config.syscall_enforce_method
     );
-    let Some((action, scope)) = helpers::syscall_enforcement(nr) else {
+    let Some((action, scope, bits)) = helpers::syscall_enforcement(nr) else {
         return 0;
     };
     aya_log_ebpf::debug!(&ctx, "override rule action={} scope={}", action, scope);
     if action != rule_action::BLOCK
+        || !helpers::policy_enforces(bits)
         || !helpers::rule_scope_allows(config, scope)
         || !helpers::enforcement_active(config)
     {

@@ -18,6 +18,10 @@ security-relevant kernel activity and can block it using BPF LSM.
 | sshd config / host keys / `authorized_keys` / PAM config changes | ✅ | ✅ |
 | SSH authentication results (libpam uprobes) | ✅ | — |
 | Container exec from outside the app's process tree (`kubectl exec`, `crictl exec`, `nsenter`) | ✅ | ✅ |
+| Process snapshot & drift (baseline detect/learn, `process_drift`) | ✅ | — |
+| Container-escape signals (host namespace, mounts, host knobs, runtime sockets, `/proc` escape) | ✅ | ✅ via the same rules |
+| Listening-port inventory, wildcard flagging, `/ports` | ✅ | — |
+| Per-rule audit/enforce modes, root-only runtime switch, promotion report | ✅ | ✅ |
 
 Enforcement defaults to **audit mode** (`would_block: true` in events). It is switched on per rule or globally.
 
@@ -36,13 +40,13 @@ Kernel matrix (`testbed/matrix/run-targets.sh`, aarch64, real distro/cloud kerne
 
 | Target | Status |
 |---|---|
-| Ubuntu 24.04 (6.8, `lsm=bpf`) | full end-to-end suite 46/46 with both binaries; 47/47 programs verify (max 261,082) |
-| Ubuntu 24.04 (6.8, no `lsm=bpf`) | 34 PASS / 12 predicted SKIP (`enforce-fmod-ret` PASS); 36/11/0 programs |
-| Debian 12 (6.1) | LSM/fentry/fmod_ret load but cannot attach (ENOTSUPP); the try-attach probe selects kprobe file hooks, `attach-coverage` proves file/exec/syscall events, blocking rules are downgraded. 25 PASS / 21 SKIP / 0 FAIL |
-| Ubuntu 22.04 (5.15) | no BPF trampolines: kprobe/tracepoint paths, 25 PASS / 21 SKIP / 0 FAIL |
-| Rocky 10 (6.12) | 45 PASS / 6 SKIP / 0 FAIL (no `override_return`, no sshpass); 46/1/0 programs verify |
-| Amazon Linux 2023 (6.18) | 44 PASS / 2 SKIP / 0 FAIL (image has no podman/sshpass); 47/0/0 programs verify |
-| Ubuntu 26.04 (7.0) | 34 PASS / 12 SKIP / 0 FAIL (no `lsm=bpf`); 36/11/0 programs verify |
+| Ubuntu 24.04 (6.8, `lsm=bpf`) | full end-to-end suite 52/52 with both binaries; 47/47 programs verify (max 258,563) |
+| Ubuntu 24.04 (6.8, no `lsm=bpf`) | 38 PASS / 14 predicted SKIP (`enforce-fmod-ret` PASS); 36/11/0 programs |
+| Debian 12 (6.1) | LSM/fentry/fmod_ret load but cannot attach (ENOTSUPP); the try-attach probe selects kprobe file hooks, `attach-coverage` proves file/exec/syscall events, blocking rules are downgraded. max 315,894 (31.6 %) |
+| Ubuntu 22.04 (5.15) | no BPF trampolines: kprobe/tracepoint paths, 29 PASS / 23 SKIP / 0 FAIL |
+| Rocky 10 (6.12) | 49 PASS / 3 SKIP / 0 FAIL (no `override_return`, no sshpass); 46/1/0 programs verify |
+| Amazon Linux 2023 (6.18) | 50 PASS / 2 SKIP / 0 FAIL (image has no podman/sshpass); 47/0/0 programs verify |
+| Ubuntu 26.04 (7.0) | 38 PASS / 14 SKIP / 0 FAIL (no `lsm=bpf`); 36/11/0 programs verify |
 | x86_64 | CI `e2e-x86_64` job (real x86_64 runner): static build, `doctor`, `doctor --load-all` and capability-aware vm-test; the ia32 compat test reports its DESIGN §23.2 gap explicitly |
 
 The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
@@ -63,9 +67,9 @@ Designed in [DESIGN.md](DESIGN.md), not implemented yet:
   `fmod_ret` so file blocking works without `lsm=bpf` (§16).
 - **M10 (done)** comprehensive tests: property, fuzz, golden, fault injection, false-positive,
   performance, soak, kernel matrix, coverage, ia32 compat helper (§12.1).
-- **M11** process snapshot & drift alerts (§20), container-escape detection (§21), listening-port
-  monitoring with "widely open" flagging (§22), and runtime audit ↔ enforce switching with a
-  promotion report (§16.1).
+- **M11 (done)** process snapshot & drift (§20), container-escape detection (§21), listening-port
+  monitoring (§22), and per-rule audit ↔ enforce switching over `/run/oxmoat.sock` with a
+  promotion report (§16.1). Observability contract: [OBSERVABILITY.md](OBSERVABILITY.md).
 - **M12** ARM64/multi-arch hardening incl. 32-bit compat syscall bypass (§23), footprint budget,
   cgroup egress/device enforcement for hosts without BPF LSM, preflight, Tetragon comparison (§24).
 
@@ -118,6 +122,44 @@ cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85
 ```
 
 Feature → test mapping: [testbed/TEST-MATRIX.md](testbed/TEST-MATRIX.md).
+Observability contract (logs, events, metrics): [OBSERVABILITY.md](OBSERVABILITY.md).
+
+Tetragon policies can carry Oxmoat-only behavior in `metadata.annotations`; `spec` stays exactly
+Tetragon's, so the same file loads in both products:
+
+```yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: k8s-pki
+  annotations:
+    oxmoat.dev/mode: enforce
+    oxmoat.dev/selector-modes: "0=audit,1=enforce"
+    oxmoat.dev/severity: critical
+    oxmoat.dev/min-enforcement: lsm
+    oxmoat.dev/require-enforcement: "true"
+    oxmoat.dev/owner: platform-security
+    oxmoat.dev/runbook: https://runbooks.example/k8s-pki
+spec:
+  kprobes:
+    - call: security_file_open
+      # ... unchanged Tetragon selectors ...
+```
+
+Unknown `oxmoat.dev/*` keys are validation errors; other annotations are ignored.
+
+M11 commands:
+
+```bash
+oxmoat snapshot -o baseline.yaml                    # capture (Linux)
+oxmoat run --policy-dir /etc/oxmoat/policies.d \
+  --baseline detect=baseline.yaml --ports-interval 60
+oxmoat mode get                                     # /run/oxmoat.sock, root only
+oxmoat mode set enforce --policy k8s-pki
+oxmoat mode set audit                               # agent level
+oxmoat audit report --events /var/log/oxmoat/events.jsonl
+oxmoat ports --json
+```
 
 ## Install
 

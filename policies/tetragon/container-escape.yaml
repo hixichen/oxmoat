@@ -1,0 +1,90 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: container-escape
+  annotations:
+    oxmoat.dev/mode: audit
+    oxmoat.dev/severity: critical
+    oxmoat.dev/owner: platform-security
+    oxmoat.dev/runbook: https://runbooks.example/container-escape
+spec:
+  kprobes:
+    - call: sys_setns
+      selectors:
+        - matchNamespaces:
+            - namespace: Mnt
+              operator: NotIn
+              values: ["4026531841"]
+          matchActions:
+            - action: Post
+    - call: sys_unshare
+      selectors:
+        - matchNamespaces:
+            - namespace: Mnt
+              operator: NotIn
+              values: ["4026531841"]
+          matchActions:
+            - action: Post
+    - call: sys_mount
+      selectors:
+        - matchNamespaces:
+            - namespace: Mnt
+              operator: NotIn
+              values: ["4026531841"]
+          matchActions:
+            - action: Post
+    - call: sys_open_by_handle_at
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_init_module
+      selectors:
+        - matchNamespaces:
+            - namespace: Pid
+              operator: NotIn
+              values: ["4026531836"]
+          matchActions:
+            - action: Post
+    - call: sys_finit_module
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_bpf
+      selectors:
+        - matchNamespaces:
+            - namespace: Pid
+              operator: NotIn
+              values: ["4026531836"]
+          matchActions:
+            - action: Post
+    - call: sys_kexec_load
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_keyctl
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_userfaultfd
+      selectors:
+        - matchActions:
+            - action: Post
+  lsmhooks:
+    - hook: security_file_open
+      args:
+        - index: 0
+          type: file
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values:
+                - /proc/sys/kernel/core_pattern
+                - /proc/sys/kernel/modprobe
+                - /sys/kernel/uevent_helper
+                - /proc/1/root
+                - /var/run/docker.sock
+                - /run/containerd/containerd.sock
+                - /var/lib/kubelet
+          matchActions:
+            - action: Post

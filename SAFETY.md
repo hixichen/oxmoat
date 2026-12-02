@@ -62,6 +62,10 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | Performance impact on hot paths | O(1) early return on `sys_enter`; per-syscall rate limiting; file matching keyed by inode, not string compare; drops are counted (`oxmoat_events_dropped_total`). |
 | kprobes on internal functions change between kernels | kprobes are a fallback rung only, and only on symbols verified present in `kallsyms`; overrides only on functions the kernel lists in `error_injection/list`, and only on kernels where the override rung passed the matrix (it livelocks arm64 5.15 — §4). |
 | Agent compromise (it runs privileged) | Static `scratch` image with no shell; systemd unit with `ProtectSystem=strict`, `NoNewPrivileges`, minimal capability set; K8s mounts host paths read-only except `/sys/fs/bpf`; no network listener except the local health/metrics endpoint (GET-only, size- and time-limited). |
+| A runtime mode switch is abused | The control socket is a Unix socket at `/run/oxmoat.sock`, mode 0600, and every request is checked with `SO_PEERCRED` for uid 0. It never listens on the network, never reads a body, accepts one bounded line, and writes one JSON line back. Every successful switch is an `agent` `mode_switch` event and an INFO log with peer pid/uid and old → new mode. The HTTP endpoint stays read-only. |
+| A per-rule mode bug silently enforces an audit rule | The kernel stores one policy bitmask (`POLICY_MASK`); a verdict requires `CONFIG.mode == enforce` **and** `rule.policy_bits & POLICY_MASK != 0` **and** the safety rails. Selector-audit rules carry no bits, so they cannot be promoted by a later policy switch. A missing/zero mask fails open (audit), never closed. vm-test `modes` proves one audit and one enforce policy in the same run: the enforce rule returns EPERM, the audit rule only reports `would_block`. |
+| Drift/escape/ports make the agent noisy or grow memory | All three are user-space observers on Bounded data: drift keeps a 4096-entry dedup and a fixed-size baseline; the port inventory is rebuilt from `/proc` with bounded entries; escape detection is a pure function of the event. None can block or kill by itself; they emit events/metrics only. vm-test `benign` runs them with the enforcing policy and requires zero false positives. |
+| Corrupt baseline file | `oxmoat-core::baseline` validates the version, absolute exe paths, field set (`deny_unknown_fields`) and caps the entry set by the file itself; a bad file refuses startup with the YAML error. Fuzz target `baseline` and proptest round-trip cover arbitrary text. |
 
 ## 3. How the claims are verified
 
@@ -76,6 +80,8 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | enforcement is precise (no collateral blocks) | vm-test `enforce*`: normal file I/O, ssh login and package tools keep working while enforcing |
 | break-glass disables enforcement immediately | vm-test `enforce` break-glass step + unit tests |
 | fallback works when LSM is off | vm-test `kprobe`/`fentry`/`enforce-kprobe-*` scenarios force lower rungs; real-reboot test with `lsm=` without `bpf` |
+| a mode switch cannot be used by a non-root process | vm-test `modes` connects as `nobody` and requires rejection; unit tests cover the control protocol; the socket is 0600. |
+| drift/escape/ports do not block or leak | vm-test `drift`, `escape`, `ports`; `benign` runs them with enforcement and asserts no blocks/allow-listed events; the port monitor uses a fixed interval and inventory. |
 | the test suite itself cannot damage the host | `testbed/vm-test.sh` refuses to run if real `/etc/kubernetes/pki` exists, deletes only `mktemp` dirs under `/tmp/oxmoat-*` via `safe_rm_rf` (no mounts below, `--one-file-system`), never bind-mounts host system directories |
 
 Verifier report on the 6.8 baseline (`sudo oxmoat doctor --load-all --json`,
@@ -85,17 +91,17 @@ unloaded without attaching):
 | Metric | Value | Limit |
 |---|---|---|
 | program variants loaded | 47 (0 skipped, 0 failed) | — |
-| max verifier-processed instructions | 261,082 (`inode_setattr_lsm_idmap`, 26 %) | 1,000,000 (target ≤ 500,000) |
+| max verifier-processed instructions | 258,563 (`file_open_lsm`, 25.9 %) | 1,000,000 (target ≤ 500,000) |
 | max stack use (object instruction scan) | 200 B | 512 B |
 | max jited size | 15,480 B | — |
 | max translated (xlated) size | 20,152 B | — |
 
-Matrix (`testbed/matrix/run-targets.sh`, static binary, M10): Ubuntu 22.04 5.15 16 loaded /
-21 skipped / 0 failed (25 PASS, 21 SKIP, 0 FAIL); Debian 12 6.1 16/21/0, max 313,526 (25/21/0);
-Ubuntu 24.04 6.8 47/0/0, max 261,082 (46/0/0); the same kernel without `lsm=bpf` 36/11/0, max
-261,080 (34/12/0, `enforce-fmod-ret` PASS); Rocky 10 6.12 46/1/0, max 363,641 (45/6/0); Amazon
-Linux 2023 6.18 47/0/0, max 385,181 (44/2/0, podman/sshpass absent in the image); Ubuntu 26.04
-7.0 36/11/0, max 386,672 (34/12/0). Kernels before 5.16 do not expose `verified_insns`, so 5.15
+Matrix (`testbed/matrix/run-targets.sh`, static binary, M11 `doctor --load-all`): Ubuntu 22.04
+5.15 16 loaded / 21 skipped / 0 failed (no `verified_insns` before 5.16); Debian 12 6.1 16/21/0,
+max 315,894 (31.6 %); Ubuntu 24.04 6.8 47/0/0, max 258,563 (25.9 %); the same kernel without
+`lsm=bpf` 36/11/0, max 258,553; Rocky 10 6.12 46/1/0, max 354,264 (35.4 %); Amazon Linux 2023
+6.18 47/0/0, max 386,753 (38.7 %, podman/sshpass absent in the image); Ubuntu 26.04 7.0 36/11/0,
+max 390,060 (39.0 %). Every target is at most 39.0 % of the 1M-instruction budget. Kernels before 5.16 do not expose `verified_insns`, so 5.15
 reports no count. Rocky 9 5.14 (below the supported floor, run as an extra) is 16/21/0 with max
 176,129 and 24 PASS / 22 SKIP / 0 FAIL. Every SKIP names the missing capability; there are no
 unexpected load failures. The dev VM's 6.8 runs all 46 scenarios with both binaries (46/0/0).
@@ -156,5 +162,12 @@ expose it; the kernel's 512 B limit remains the hard bound.
   PerfEventArray reader exists but does not deliver records on the tested kernels; with no ring
   buffer the agent refuses to start with a clear error rather than run blind. vm-test
   `fault-missing-ringbuf` asserts the refusal and the absence of leaked programs.
+- **Drift/escape/ports are heuristic observers.** Drift uses the process identity the kernel and
+  `/proc` expose (exe path, dev/inode, parent, uid, container id); a workload that replaces a
+  binary in place is reported (`exe_replaced`), a legitimate deployment during a learning window
+  is learned. The escape detector is conservative: host-only activity never alerts, and a
+  container runtime's own namespace setup is not attributed to a workload. The port inventory's
+  "widely open" flag means bound to `0.0.0.0`/`::`; it does not evaluate nftables, cloud security
+  groups or NetworkPolicy. None of these features blocks by itself.
 - eBPF guarantees kernel memory safety, not policy correctness: a policy that blocks a critical
   path in `enforce` mode will do exactly that. Always roll out in `audit` first.

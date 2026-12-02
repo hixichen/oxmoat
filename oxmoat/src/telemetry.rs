@@ -22,10 +22,19 @@ pub struct Facts {
     pub build: BuildInfo,
     pub kernel_release: String,
     pub arch: String,
-    pub mode: String,
+    pub requested_mode: String,
     pub policies_loaded: u64,
+    pub policy_load_errors: u64,
     pub programs_attached: u64,
     pub policy_rules: Vec<(String, u64)>,
+    /// `(policy, rule, mode)` effective at startup.
+    pub rule_modes: Vec<(String, String, String)>,
+    /// `(policy, requested mode)` from the policy level.
+    pub requested_modes: Vec<(String, String)>,
+    /// `(feature, available)`.
+    pub feature_available: Vec<(String, bool)>,
+    /// `(feature, method)` for failed attach attempts.
+    pub attach_failures: Vec<(String, String)>,
     /// `(feature, method, degraded)` per attach plan entry.
     pub attach_methods: Vec<(String, String, bool)>,
     /// `(feature, attached programs)` after the runtime attach pass.
@@ -47,6 +56,14 @@ pub struct KernelCounters {
     pub matched: u64,
 }
 
+/// Runtime mode view updated on a switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveModes {
+    pub agent: String,
+    pub policies: Vec<(String, String)>,
+    pub rules: Vec<(String, String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct EventKey {
     kind: &'static str,
@@ -62,6 +79,17 @@ pub struct Telemetry {
     health: Mutex<HealthState>,
     events: Mutex<BTreeMap<EventKey, u64>>,
     kernel: Mutex<KernelCounters>,
+    verdicts: Mutex<BTreeMap<(String, String), u64>>,
+    http_requests: Mutex<BTreeMap<(String, u16), u64>>,
+    drift: Mutex<BTreeMap<(String, String), u64>>,
+    escape: Mutex<BTreeMap<String, u64>>,
+    mode_switches: AtomicU64,
+    watched_inodes: AtomicU64,
+    ports_listening: AtomicU64,
+    ports_unexpected: AtomicU64,
+    ports_json: Mutex<String>,
+    port_counts: Mutex<BTreeMap<(String, String, String), u64>>,
+    live_modes: Mutex<Option<LiveModes>>,
     would_block: AtomicU64,
     sink_errors: AtomicU64,
     process_cache_entries: AtomicUsize,
@@ -80,6 +108,17 @@ impl Telemetry {
             health: Mutex::new(health),
             events: Mutex::new(BTreeMap::new()),
             kernel: Mutex::new(KernelCounters::default()),
+            verdicts: Mutex::new(BTreeMap::new()),
+            http_requests: Mutex::new(BTreeMap::new()),
+            drift: Mutex::new(BTreeMap::new()),
+            escape: Mutex::new(BTreeMap::new()),
+            mode_switches: AtomicU64::new(0),
+            watched_inodes: AtomicU64::new(0),
+            ports_listening: AtomicU64::new(0),
+            ports_unexpected: AtomicU64::new(0),
+            ports_json: Mutex::new("{\"entries\":[]}".to_owned()),
+            port_counts: Mutex::new(BTreeMap::new()),
+            live_modes: Mutex::new(None),
             would_block: AtomicU64::new(0),
             sink_errors: AtomicU64::new(0),
             process_cache_entries: AtomicUsize::new(0),
@@ -88,9 +127,32 @@ impl Telemetry {
         }
     }
 
+    /// `/readyz` body: the stored attach plan with the runtime modes merged
+    /// in, so a mode switch is visible without a restart.
     #[must_use]
-    pub fn plan_json(&self) -> &str {
-        &self.facts.plan_json
+    pub fn readyz_json(&self) -> String {
+        let live = self
+            .live_modes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let Some(live) = live else {
+            return self.facts.plan_json.clone();
+        };
+        let mut value: serde_json::Value =
+            serde_json::from_str(&self.facts.plan_json).unwrap_or_else(|_| serde_json::json!({}));
+        value["mode"] = serde_json::json!(live.agent);
+        value["policy_modes"] = serde_json::json!(live
+            .policies
+            .iter()
+            .cloned()
+            .collect::<BTreeMap<String, String>>());
+        value["rule_modes"] = serde_json::json!(live
+            .rules
+            .iter()
+            .map(|(_, rule, mode)| (rule.clone(), mode.clone()))
+            .collect::<BTreeMap<String, String>>());
+        value.to_string()
     }
 
     /// Milliseconds since the agent state was created.
@@ -156,6 +218,127 @@ impl Telemetry {
         if event.would_block {
             self.would_block.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(rule) = &event.rule {
+            let verdict = if event.action == Action::Blocked {
+                "blocked"
+            } else if event.would_block {
+                "would_block"
+            } else {
+                "observed"
+            };
+            let mut verdicts = self
+                .verdicts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *verdicts
+                .entry((rule.clone(), verdict.to_owned()))
+                .or_insert(0) += 1;
+        }
+        match event.kind {
+            EventKind::ProcessDrift => {
+                if let Some(drift) = &event.drift {
+                    let mut counters = self
+                        .drift
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    *counters
+                        .entry((drift.reason.clone(), drift.scope.clone()))
+                        .or_insert(0) += 1;
+                }
+            }
+            EventKind::ContainerEscape => {
+                if let Some(signal) = &event.signal {
+                    let mut counters = self
+                        .escape
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    *counters.entry(signal.clone()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn inc_http_request(&self, path: &str, code: u16) {
+        let mut counters = self
+            .http_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *counters.entry((path.to_owned(), code)).or_insert(0) += 1;
+    }
+
+    pub fn record_mode_switch(&self) {
+        self.mode_switches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_watched_inodes(&self, count: u64) {
+        self.watched_inodes.store(count, Ordering::Relaxed);
+    }
+
+    pub fn set_ports(&self, listening: u64, unexpected: u64) {
+        self.ports_listening.store(listening, Ordering::Relaxed);
+        self.ports_unexpected.store(unexpected, Ordering::Relaxed);
+    }
+
+    pub fn set_port_counts(&self, counts: BTreeMap<(String, String, String), u64>) {
+        *self
+            .port_counts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = counts;
+    }
+
+    /// `(kernel events, drops, would_block events)` for the shutdown summary.
+    #[must_use]
+    pub fn summary(&self) -> (u64, u64, u64) {
+        let kernel = *self
+            .kernel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (
+            kernel.events,
+            kernel.dropped,
+            self.would_block.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_modes(&self, modes: &oxmoat_core::modes::ModeState) {
+        let live = LiveModes {
+            agent: modes.agent.to_string(),
+            policies: modes
+                .policies
+                .iter()
+                .map(|(policy, mode)| (policy.clone(), mode.to_string()))
+                .collect(),
+            rules: modes
+                .rules
+                .iter()
+                .filter_map(|slot| {
+                    modes
+                        .rule_modes
+                        .get(&slot.rule)
+                        .map(|mode| (slot.policy.clone(), slot.rule.clone(), mode.to_string()))
+                })
+                .collect(),
+        };
+        *self
+            .live_modes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(live);
+    }
+
+    pub fn set_ports_json(&self, json: String) {
+        *self
+            .ports_json
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = json;
+    }
+
+    #[must_use]
+    pub fn ports_json(&self) -> String {
+        self.ports_json
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     pub fn inc_sink_error(&self) {
@@ -230,7 +413,6 @@ impl Telemetry {
                 *value,
             );
         }
-        let would_block = self.would_block.load(Ordering::Relaxed);
         drop(events);
 
         let kernel = *self
@@ -270,46 +452,64 @@ impl Telemetry {
         );
         registry.counter(
             "oxmoat_verdicts_total",
-            "Policy verdicts.",
-            &[("action", "blocked")],
+            "Policy verdicts by rule and action.",
+            &[("action", "blocked"), ("rule", "kernel")],
             kernel.blocked,
         );
         registry.counter(
-            "oxmoat_kernel_events_total",
-            "Events recorded by the kernel STATS map.",
-            &[],
-            kernel.events,
-        );
-        registry.counter(
-            "oxmoat_kernel_matches_total",
-            "File-watch matches recorded by the kernel STATS map.",
-            &[],
-            kernel.matched,
-        );
-        registry.counter(
             "oxmoat_verdicts_total",
-            "Policy verdicts.",
-            &[("action", "killed")],
+            "Policy verdicts by rule and action.",
+            &[("action", "killed"), ("rule", "kernel")],
             kernel.killed,
         );
-        registry.counter(
-            "oxmoat_kernel_events_total",
-            "Events recorded by the kernel STATS map.",
-            &[],
-            kernel.events,
-        );
-        registry.counter(
-            "oxmoat_kernel_matches_total",
-            "File-watch matches recorded by the kernel STATS map.",
-            &[],
-            kernel.matched,
-        );
-        registry.counter(
-            "oxmoat_verdicts_total",
-            "Policy verdicts.",
-            &[("action", "would_block")],
-            would_block,
-        );
+        let verdicts = self
+            .verdicts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for ((rule, action), count) in verdicts.iter() {
+            registry.counter(
+                "oxmoat_verdicts_total",
+                "Policy verdicts by rule and action.",
+                &[("rule", rule), ("action", action)],
+                *count,
+            );
+        }
+        let drift = self
+            .drift
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for ((reason, scope), count) in drift.iter() {
+            registry.counter(
+                "oxmoat_drift_total",
+                "Process identities outside the baseline.",
+                &[("reason", reason), ("scope", scope)],
+                *count,
+            );
+        }
+        let escape = self
+            .escape
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (signal, count) in escape.iter() {
+            registry.counter(
+                "oxmoat_container_escape_total",
+                "Container-escape signals by name.",
+                &[("signal", signal)],
+                *count,
+            );
+        }
+        let http = self
+            .http_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for ((path, code), count) in http.iter() {
+            registry.counter(
+                "oxmoat_http_requests_total",
+                "Health/metrics requests by path and status.",
+                &[("path", path), ("code", &code.to_string())],
+                *count,
+            );
+        }
 
         for (feature, method, degraded) in &facts.attach_methods {
             registry.gauge(
@@ -347,11 +547,89 @@ impl Telemetry {
                 bpf as f64,
             );
         }
+        for (feature, method, _degraded) in &facts.attach_methods {
+            let count = facts
+                .feature_programs
+                .iter()
+                .find(|(name, _)| name == feature)
+                .map_or(0, |(_, count)| *count);
+            registry.gauge(
+                "oxmoat_programs_attached",
+                "Attached eBPF programs per feature and method.",
+                &[("feature", feature), ("method", method)],
+                count as f64,
+            );
+        }
         registry.gauge(
-            "oxmoat_programs_attached",
-            "Attached eBPF programs.",
+            "oxmoat_programs_attached_total",
+            "Attached eBPF programs (all features).",
             &[],
             facts.programs_attached as f64,
+        );
+        for (feature, available) in &facts.feature_available {
+            registry.gauge(
+                "oxmoat_feature_available",
+                "Whether a feature the policy needs can attach on this kernel.",
+                &[("feature", feature)],
+                if *available { 1.0 } else { 0.0 },
+            );
+        }
+        for (feature, method) in &facts.attach_failures {
+            registry.counter(
+                "oxmoat_attach_failures_total",
+                "Attach attempts that failed.",
+                &[("feature", feature), ("method", method)],
+                1,
+            );
+        }
+        registry.gauge(
+            "oxmoat_watched_inodes",
+            "Inodes currently in the watch map.",
+            &[],
+            self.watched_inodes.load(Ordering::Relaxed) as f64,
+        );
+        registry.counter(
+            "oxmoat_policy_load_errors_total",
+            "Policy documents that failed to load.",
+            &[("reason", "load")],
+            facts.policy_load_errors,
+        );
+        registry.counter(
+            "oxmoat_mode_switches_total",
+            "Runtime mode switches.",
+            &[("scope", "agent")],
+            self.mode_switches.load(Ordering::Relaxed),
+        );
+        let port_counts = self
+            .port_counts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if port_counts.is_empty() {
+            registry.gauge(
+                "oxmoat_listening_ports",
+                "Listening sockets by protocol, exposure and netns kind.",
+                &[("proto", "all"), ("exposure", "all"), ("netns_kind", "all")],
+                self.ports_listening.load(Ordering::Relaxed) as f64,
+            );
+        } else {
+            for ((proto, exposure, kind), count) in port_counts.iter() {
+                registry.gauge(
+                    "oxmoat_listening_ports",
+                    "Listening sockets by protocol, exposure and netns kind.",
+                    &[
+                        ("proto", proto),
+                        ("exposure", exposure),
+                        ("netns_kind", kind),
+                    ],
+                    *count as f64,
+                );
+            }
+        }
+        registry.gauge(
+            "oxmoat_ports_unexpected",
+            "Wildcard listeners that match no allow entry.",
+            &[],
+            self.ports_unexpected.load(Ordering::Relaxed) as f64,
         );
         for (feature, count) in &facts.feature_programs {
             registry.gauge(
@@ -375,10 +653,41 @@ impl Telemetry {
                 *count as f64,
             );
         }
+        let live = self
+            .live_modes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let rule_modes: Vec<(String, String, String)> = live
+            .as_ref()
+            .map_or_else(|| facts.rule_modes.clone(), |live| live.rules.clone());
+        let requested_modes: Vec<(String, String)> = live.as_ref().map_or_else(
+            || facts.requested_modes.clone(),
+            |live| live.policies.clone(),
+        );
+        for (policy, rule, mode) in &rule_modes {
+            registry.gauge(
+                "oxmoat_mode",
+                "Effective enforcement mode per policy and rule (always 1).",
+                &[("policy", policy), ("rule", rule), ("mode", mode)],
+                1.0,
+            );
+        }
+        for (policy, mode) in &requested_modes {
+            registry.gauge(
+                "oxmoat_mode_requested",
+                "Policy-level requested mode (always 1).",
+                &[("policy", policy), ("mode", mode)],
+                1.0,
+            );
+        }
+        let agent_mode = live
+            .as_ref()
+            .map_or_else(|| facts.requested_mode.clone(), |live| live.agent.clone());
         registry.gauge(
-            "oxmoat_mode",
-            "Enforcement mode (label; always 1).",
-            &[("mode", &facts.mode)],
+            "oxmoat_agent_mode",
+            "Agent-level enforcement mode (always 1).",
+            &[("mode", &agent_mode)],
             1.0,
         );
         registry.gauge(
@@ -430,6 +739,10 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::SshAuth => "ssh_auth",
         EventKind::SshSession => "ssh_session",
         EventKind::Agent => "agent",
+        EventKind::ProcessDrift => "process_drift",
+        EventKind::ContainerEscape => "container_escape",
+        EventKind::PortListen => "port_listen",
+        EventKind::PortClose => "port_close",
     }
 }
 
@@ -453,7 +766,7 @@ fn severity_name(severity: Severity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxmoat_core::event::{Process, SCHEMA_VERSION};
+    use oxmoat_core::event::Process;
 
     fn facts() -> Facts {
         Facts {
@@ -466,9 +779,14 @@ mod tests {
             },
             kernel_release: "6.8.0".to_owned(),
             arch: "aarch64".to_owned(),
-            mode: "audit".to_owned(),
+            requested_mode: "audit".to_owned(),
             policies_loaded: 1,
+            policy_load_errors: 0,
             programs_attached: 7,
+            requested_modes: vec![("p".to_owned(), "audit".to_owned())],
+            rule_modes: vec![("p".to_owned(), "r".to_owned(), "audit".to_owned())],
+            feature_available: vec![("files".to_owned(), true)],
+            attach_failures: Vec::new(),
             feature_programs: vec![("files".to_owned(), 6)],
             policy_rules: vec![("observe".to_owned(), 2)],
             attach_methods: vec![("files".to_owned(), "lsm".to_owned(), false)],
@@ -479,17 +797,10 @@ mod tests {
     }
 
     fn event() -> Event {
-        Event {
-            v: SCHEMA_VERSION,
-            ts: "2026-01-01T00:00:00.000Z".to_owned(),
-            kind: EventKind::Exec,
-            action: Action::Observed,
-            severity: Some(Severity::Info),
-            rule: None,
-            source: Some("tracepoint".to_owned()),
-            op: None,
-            path: None,
-            process: Process {
+        let mut event = Event::new(
+            EventKind::Exec,
+            "h",
+            Process {
                 pid: 1,
                 ppid: 0,
                 tid: None,
@@ -502,24 +813,10 @@ mod tests {
                 pid_ns: None,
                 mnt_ns: None,
             },
-            parent: None,
-            container: None,
-            host: "h".to_owned(),
-            would_block: false,
-            break_glass: false,
-            syscall: None,
-            args: None,
-            syscall_args: None,
-            exec: None,
-            via: None,
-            exec_session_id: None,
-            user: None,
-            rhost: None,
-            result: None,
-            pam_func: None,
-            pam_retval: None,
-            message: None,
-        }
+        );
+        event.severity = Some(Severity::Info);
+        event.source = Some("tracepoint".to_owned());
+        event
     }
 
     #[test]
@@ -543,11 +840,14 @@ mod tests {
         assert!(text.contains("oxmoat_events_total{action=\"observed\",kind=\"exec\",severity=\"info\",source=\"tracepoint\"} 1"));
         assert!(text.contains("oxmoat_events_dropped_total{reason=\"ringbuf\"} 2"));
         assert!(text.contains("oxmoat_events_dropped_total{reason=\"rate_limit\"} 3"));
-        assert!(text.contains("oxmoat_verdicts_total{action=\"blocked\"} 1"));
+        assert!(text.contains("oxmoat_verdicts_total{action=\"blocked\",rule=\"kernel\"} 1"));
         assert!(text.contains(
             "oxmoat_attach_method{degraded=\"false\",feature=\"files\",method=\"lsm\"} 1"
         ));
-        assert!(text.contains("oxmoat_mode{mode=\"audit\"} 1"));
+        assert!(text.contains("oxmoat_mode{mode=\"audit\",policy=\"p\",rule=\"r\"} 1"));
+        assert!(text.contains("oxmoat_mode_requested{mode=\"audit\",policy=\"p\"} 1"));
+        assert!(text.contains("oxmoat_agent_mode{mode=\"audit\"} 1"));
+        assert!(oxmoat_core::metrics::validate_exposition(&text).is_ok());
     }
 
     #[test]

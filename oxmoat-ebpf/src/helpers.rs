@@ -11,9 +11,9 @@ use aya_ebpf::helpers::{
 };
 use aya_ebpf::maps::ring_buf::RingBufEntry;
 use oxmoat_common::{
-    arch_kind, consts, header_flags, is_agent as is_agent_tgid, may_enforce, scope_matches, stats,
-    transport, unpack_enforcement, Action, Config, EventHeader, EventKind, InodeKey, KernelOffsets,
-    Scope, TokenBucket, WatchRule, FNV_OFFSET1, FNV_OFFSET2, FNV_PRIME,
+    arch_kind, consts, header_flags, is_agent as is_agent_tgid, may_enforce, rule_enforces,
+    scope_matches, stats, transport, unpack_enforcement, Action, Config, EventHeader, EventKind,
+    InodeKey, KernelOffsets, Scope, TokenBucket, WatchRule, FNV_OFFSET1, FNV_OFFSET2, FNV_PRIME,
 };
 
 /// Borrow `CONFIG[0]` in place instead of copying the 128-byte struct onto the
@@ -862,20 +862,29 @@ pub(crate) fn enforce_arg_allows(nr: u32, args: &[u64; 6]) -> bool {
     }
 }
 
-/// Packed `(action, scope)` for a syscall number from `ENFORCE`.
+/// Packed `(action, scope, policy bits)` for a syscall number from `ENFORCE`.
 #[inline(always)]
-pub(crate) fn syscall_enforcement(nr: u32) -> Option<(u32, u8)> {
+pub(crate) fn syscall_enforcement(nr: u32) -> Option<(u32, u8, u64)> {
     crate::ENFORCE
         .get_ptr(nr)
         .map(|value| unpack_enforcement(unsafe { *value }))
 }
 
-/// Packed `(action, scope)` for an `lsm_class` from `LSM_ENFORCE`.
+/// Packed `(action, scope, policy bits)` for an `lsm_class` from `LSM_ENFORCE`.
 #[inline(always)]
-pub(crate) fn lsm_enforcement(class: u32) -> Option<(u32, u8)> {
+pub(crate) fn lsm_enforcement(class: u32) -> Option<(u32, u8, u64)> {
     crate::LSM_ENFORCE
         .get_ptr(class)
         .map(|value| unpack_enforcement(unsafe { *value }))
+}
+
+/// Whether any policy that owns `bits` is currently enforcing.
+#[inline(always)]
+pub(crate) fn policy_enforces(bits: u64) -> bool {
+    match crate::POLICY_MASK.get_ptr(0) {
+        Some(mask) => rule_enforces(unsafe { *mask }, bits),
+        None => false,
+    }
 }
 
 /// Copy a bounded user string. Returns the captured length (0 on failure).

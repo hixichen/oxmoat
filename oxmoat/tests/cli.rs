@@ -219,3 +219,29 @@ fn run_and_doctor_report_linux_only_on_other_platforms() {
         );
     }
 }
+
+#[test]
+fn audit_report_aggregates_would_block_events() {
+    if !binary_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    fs::write(
+        &events,
+        concat!(
+            r#"{"v":1,"ts":"2026-01-01T00:00:00.000Z","kind":"file","action":"observed","rule":"pki","would_block":true,"path":"/etc/kubernetes/pki/ca.key","op":"read","mode":"audit","policy":"k8s","process":{"pid":1,"ppid":0,"comm":"cat","exe":"/bin/cat"},"container":null,"host":"h"}"#,
+            "\n",
+            r#"{"v":1,"ts":"2026-01-01T00:00:01.000Z","kind":"file","action":"observed","rule":"pki","would_block":true,"path":"/etc/kubernetes/pki/ca.key","op":"write","mode":"audit","policy":"k8s","process":{"pid":2,"ppid":0,"comm":"vim","exe":"/usr/bin/vim"},"container":null,"host":"h"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let output = run(&["audit", "report", "--events", events.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("audit report: 2 events, 1 rules"), "{text}");
+    assert!(text.contains("pki"), "{text}");
+    assert!(text.contains("would_block=2"), "{text}");
+    assert!(text.contains("exes=2"), "{text}");
+}

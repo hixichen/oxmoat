@@ -616,13 +616,13 @@ Every feature ships with tests at **every layer that applies**, listed in
 `testbed/TEST-MATRIX.md` (feature → test IDs). A feature without a matrix row is not done;
 `testbed/check-matrix.sh` fails CI if a `DESIGN.md` feature ID has no test ID.
 
-Feature IDs: G1 G2 G3 G4 G5 G6 C1 E1 P1 P2 H1 D1 A1 R1 S1 F1 (checked by `testbed/check-matrix.sh`).
+Feature IDs: G1 G2 G3 G4 G5 G6 C1 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 (checked by `testbed/check-matrix.sh`).
 
 | Layer | What | Tooling | Gate |
 |---|---|---|---|
 | L1 unit | every pure function; table-driven; error paths | `cargo test` / `blaze test` | all pass macOS + Linux |
-| L2 property | parsers & compilers never panic and round-trip: policy YAML (native + Tetragon), verifier stats, `/proc` and tracefs parsers, HTTP request parsing, Prometheus rendering, baseline diff, path/glob matching | `proptest` (dev-dependency) | 1k cases/property in CI, 10k nightly |
-| L3 fuzz | untrusted inputs: policy files, HTTP requests, ring-buffer record decoding (`decode.rs`), BTF parsing | `cargo fuzz` (nightly, VM) | 10 min/target nightly; seed inputs checked in (`fuzz/seeds/`), the generated working corpus is git-ignored; no crash |
+| L2 property | parsers & compilers never panic and round-trip: policy YAML (native + Tetragon), verifier stats, `/proc` and tracefs parsers, HTTP request parsing, Prometheus rendering, baseline diff, path/glob matching, control-socket messages, baseline JSON/YAML | `proptest` (dev-dependency) | 1k cases/property in CI, 10k nightly |
+| L3 fuzz | untrusted inputs: policy files, HTTP requests, ring-buffer record decoding (`decode.rs`), BTF parsing, control-socket protocol, baseline parser | `cargo fuzz` (nightly, VM) | 10 min/target nightly; seed inputs checked in (`fuzz/seeds/`), the generated working corpus is git-ignored; no crash |
 | L4 golden | Tetragon translation reports, both event formats, Helm render, `policy compile` output | snapshot files + `UPDATE_GOLDEN=1` | byte-identical |
 | L5 CLI / manifests | binary exit codes & output; k8s/Helm invariants | `oxmoat/tests/*.rs` | all pass |
 | L6 kernel e2e | **scenario matrix**: feature × attach method (every rung, forced via `--attach-override`) × mode (observe / audit / enforce / break-glass) × binary (glibc / static) | `testbed/vm-test.sh`, table-driven scenario list | all PASS, zero leaks |
@@ -647,7 +647,10 @@ cargo test -p oxmoat-core --test proptest_properties` (L2, 1k default), `testbed
 (L3, `fuzz/` is a separate cargo-fuzz crate with checked-in seeds), `UPDATE_GOLDEN=1 cargo test
 -p oxmoat-core --test golden` (L4), `testbed/vm-test.sh` (L6/L8), `testbed/benign.sh` (L7),
 `testbed/perf.sh` (L9), `testbed/soak.sh 15` (L10), `testbed/matrix/run.sh` and
-`MATRIX_VM=oxmoat-debian12|oxmoat-rocky9 testbed/matrix/run.sh current` (L11). Coverage is
+`MATRIX_VM=oxmoat-debian12|oxmoat-rocky9 testbed/matrix/run.sh current` (L11).
+`testbed/obs-check.sh` (M11) drives the full lifecycle and asserts every stable log
+message, event field and metric series in `OBSERVABILITY.md`; `verify.sh` runs it and
+`vm-test.sh` runs it as the `obs-check` scenario on every target. Coverage is
 `cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85` and runs in `verify.sh`
 (skippable with `--skip-coverage`). The table-driven L6 matrix is `run_attach_matrix()` in
 `testbed/vm-test.sh`: files/exec rungs `lsm|fentry|kprobe`, syscall transports `rawtp|tp`, modes
@@ -687,8 +690,10 @@ absence of collateral blocks; `verify.sh` runs the whole table with both binarie
     matrix, the `e2e-x86_64` CI job with an ia32 compat helper, `testbed/TEST-MATRIX.md` +
     `check-matrix.sh`, and the `oxmoat-core ≥ 85 %` line-coverage gate. There is no x86_64/QEMU
     VM on the Apple Silicon host; CI replaces it (DESIGN §23).
-13. **M11 detection features**: process snapshot & drift (§20), container escape (§21), listening
-    ports (§22), modes model (§16.1).
+13. **M11 detection features (done)**: process snapshot & drift (§20), container escape (§21),
+    listening ports (§22), per-rule modes with a root-only runtime socket and the promotion report
+    (§16.1), Oxmoat annotations on Tetragon policies (§15.2.1), and the observability contract
+    (`OBSERVABILITY.md`, `testbed/obs-check.sh`).
 14. **M12 multi-arch & footprint**: §23 items, §24 memory budget changes, cgroup egress/device
     enforcement, preflight, Tetragon comparison benchmark.
 
@@ -869,6 +874,25 @@ operators (`SAddr`, `DPort`, …), `GetUrl`, `DnsLookup`, `Signal` (non-KILL), `
 `TrackSock`, `options`, `podSelector`/`containerSelector` (no Kubernetes API client in v0), arbitrary
 kernel functions not listed above.
 
+### 15.2.1 Oxmoat extensions: annotations only
+`spec` is exactly Tetragon's; Oxmoat behaviour lives only in `metadata.annotations` under
+`oxmoat.dev/`, so the same file loads in both products. Unknown `oxmoat.dev/*` keys are a
+validation error naming the key (typo protection); non-`oxmoat.dev/` annotations are ignored.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `oxmoat.dev/mode` | `audit` (default) \| `enforce` | policy level of the §16.1 resolution |
+| `oxmoat.dev/selector-modes` | `"<n>=<audit\|enforce>[,...]"` | per-selector override; `n` counts selectors across kprobes, lsmhooks, tracepoints, then uprobes in translation order (the generated rule name ends in the same `n`) |
+| `oxmoat.dev/severity` | `info\|low\|medium\|high\|critical` | default severity copied to the policy's events |
+| `oxmoat.dev/min-enforcement` | `lsm\|fmod_ret\|override\|kill` | weakest acceptable rung; a weaker rung puts the rule in audit with a WARN, `oxmoat_attach_failures_total`-style visibility and `min-enforcement` in the plan |
+| `oxmoat.dev/require-enforcement` | `"true"\|"false"` | refuse to start when the policy cannot enforce |
+| `oxmoat.dev/owner`, `oxmoat.dev/runbook` | 1..256 bytes | copied into events (`owner`, `runbook`) for routing |
+
+Annotations appear in `policy translate`, `/readyz` (`mode`, `policy_modes`, `rule_modes`),
+events and the `oxmoat_mode{policy,rule,mode}` metric. `policies/tetragon/` uses them on
+`mount-override.yaml`, `container-runtime-sockets.yaml` and `container-escape.yaml`; every corpus
+file still parses as a plain Tetragon TracingPolicy (the corpus test enforces this).
+
 ### 15.3 Translation
 `oxmoat_core::policy::tetragon` parses the CRD subset (serde, `deny_unknown_fields` on every
 struct so typos fail) and **translates** to the existing `Policy` IR, preserving the
@@ -984,6 +1008,22 @@ verified by `doctor --load-all` like every other program.
   and a `mode` field on every event.
 - Safety rails, break-glass and `requireEnforcement` apply unchanged.
 
+**Implementation note (M11).** Mode resolution is per rule and represented in the kernel: every
+watch/container/syscall entry carries a `policy_bits` mask and the `ENFORCE`/`LSM_ENFORCE` values
+pack `(action, scope, policy_bits)` into a `u64`. A single `POLICY_MASK` map holds the policies
+currently enforcing; a verdict requires `CONFIG.mode == enforce` (agent level), the rule's scope,
+the safety rails, and `policy_bits & POLICY_MASK != 0`. The mask is `agent ∧ policy`; a selector
+override of `audit` sets the rule's `policy_bits` to 0 permanently. `merge_documents` assigns one
+bit per document (≤64) and records `PolicyInfo` (name, source, format, policy mode, rule list,
+sha256); `CompiledPolicy::{set_agent_mode,set_policy_mode}` recompute the mask and the per-rule
+effective modes. `oxmoat mode get|set [--policy <name>]` talks to `/run/oxmoat.sock` (0600,
+`SO_PEERCRED` uid 0, one JSON line, `oxmoat-core::control` parser); the agent loop updates
+`CONFIG.mode` and `POLICY_MASK`, emits an `agent` `mode_switch` event and logs
+`enforcement mode changed`. `--enforce-grace <dur>` starts the runtime state in audit and switches
+after the duration. `min-enforcement` is applied before map writes; unsatisfied rules lose their
+bits and are listed as downgraded. `oxmoat audit report --events <file>` aggregates
+`would_block`/`blocked` per rule with distinct exes/containers and samples.
+
 ---
 
 ## 17. Health, metrics, logs
@@ -1091,16 +1131,25 @@ those lines are duplicates and were removed from `kernels.txt`. The previous mai
 **After M10** (`doctor --load-all`, static binary, `testbed/matrix/run-targets.sh`; the 47
 programs include the 11 fmod_ret shells):
 
-| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL |
+| Target | Loaded / skipped / failed | Max processed insns | vm-test PASS / SKIP / FAIL (M11) |
 |---|---|---|---|
-| Ubuntu 22.04 5.15 | 16 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 25 / 21 / 0 |
-| Debian 12 6.1 | 16 / 21 / 0 | 313,526 (31 %) | 25 / 21 / 0 |
-| Ubuntu 24.04 6.8 (`lsm=bpf`) | 47 / 0 / 0 | 261,082 (26 %) | 46 / 0 / 0 |
-| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 36 / 11 / 0 | 261,080 (26 %) | 34 / 12 / 0 |
-| Rocky 10 6.12 | 46 / 1 / 0 | 363,641 (36 %) | 45 / 6 / 0 |
-| Amazon Linux 2023 6.18 | 47 / 0 / 0 | 385,181 (39 %) | 44 / 2 / 0 |
-| Ubuntu 26.04 7.0 | 36 / 11 / 0 | 386,672 (39 %) | 34 / 12 / 0 |
-| 6.8 dev VM | 47 / 0 / 0 | 261,082 (26 %) | 46 / 0 / 0 (release + static) |
+| Ubuntu 22.04 5.15 | 16 / 21 / 0 | not exposed (`verified_insns` needs ≥ 5.16) | 29 / 23 / 0 |
+| Debian 12 6.1 | 16 / 21 / 0 | 315,894 (31.6 %) | 29 / 23 / 0 (`modes`/`obs-check` SKIP: no attachable LSM) |
+| Ubuntu 24.04 6.8 (`lsm=bpf`) | 47 / 0 / 0 | 258,563 (25.9 %) | 52 / 0 / 0 |
+| Ubuntu 24.04 6.8 (no bpf in `lsm=`) | 36 / 11 / 0 | 258,553 (25.9 %) | 38 / 14 / 0 |
+| Rocky 10 6.12 | 46 / 1 / 0 | 354,264 (35.4 %) | 49 / 3 / 0 |
+| Amazon Linux 2023 6.18 | 47 / 0 / 0 | 386,753 (38.7 %) | 50 / 2 / 0 (no podman/sshpass) |
+| Ubuntu 26.04 7.0 | 36 / 11 / 0 | 390,060 (39.0 %) | 38 / 14 / 0 |
+| 6.8 dev VM | 47 / 0 / 0 | 258,563 (25.9 %) | full suite with release + static |
+
+**Task 0 carried over (M11):** the pre-M10 Debian 12 (6.1) verifier cost was
+`inode_setattr_lsm/_fmod` 641,618 (64 %), `file_open_lsm/_fmod` 633,243 (63 %),
+`inode_rename` 412,152 (41 %) and `sys_enter_raw` 312,472 (31 %). The M10 program
+shape (static subprograms, no global subprograms with pointers, the 12-prefix
+container loop, the scratch inode key) already fixed that; M11 adds only the
+`POLICY_MASK` lookup and a 64-bit policy-bit field in each rule. Re-measured after
+M11: Debian is **315,894 (31.6 %)**; every target is ≤ **39.0 %**, well under the
+50 % target. The per-program table is in each target's `load-all.txt`.
 
 The 21 skips on 5.15/5.14 and Debian 6.1 are predicted by the try-attach probe: all LSM, fentry
 and fmod_ret variants (no arm64 trampolines before 6.0, and Debian's 6.1 returns ENOTSUPP). The
@@ -1153,7 +1202,7 @@ verifier numbers for 6.8 are in `SAFETY.md` §3.
 **Goal.** Capture what normally runs on a node (or in a workload), then emit a message whenever
 something outside that snapshot appears.
 
-- **Capture.** `oxmoat baseline capture -o baseline.yaml` walks `/proc` (host pid ns) and writes
+- **Capture.** `oxmoat snapshot -o baseline.yaml` (or `--json`) walks `/proc` (host pid ns) and writes
   one entry per distinct *process identity*:
   `{scope: host|container, exe, exe_ino/dev, parent_exe, user, cmd_pattern?}`. Containers are keyed
   by exe + parent exe inside the container (pod/container IDs are not stable across restarts). The
@@ -1177,6 +1226,15 @@ something outside that snapshot appears.
   `oxmoat-core::baseline` with unit tests.
 
 ---
+
+
+**Implementation note (M11).** `oxmoat-core::baseline` owns the YAML model (version 1, sorted
+entries, None omission), identity normalization, drift reasons (`new_exe`, `new_parent`, `new_user`,
+`exe_replaced`), learn merge and a bounded 4096-entry dedup. `oxmoat snapshot -o file` walks
+`/proc` (exe path + dev/ino, parent exe, uid, host/container scope). `--baseline detect=<file>`
+emits one `process_drift` event per identity with `drift{reason,scope,exe,parent_exe,user,container}`;
+`--baseline learn=<file> --learn-for <dur>` learns every exec and writes the file at the window end
+(the window starts after attach). `oxmoat_drift_total{reason,scope}` counts them.
 
 ## 21. Container escape detection
 
@@ -1203,6 +1261,16 @@ Events are `container_escape {signal, detail, process, container}` and roll up i
 is safe, a podman container; tests never perform a real escape against the host.
 
 ---
+
+
+
+**Implementation note (M11).** `oxmoat-core::detect::container_escape` is a pure table of the
+§21 signals over an `Observation` (container scope, namespaces, container id, syscall name, path,
+`target_outside_pid_ns`). The agent feeds every syscall/file/exec event to it; matches become
+`container_escape {signal, detail}` events and `oxmoat_container_escape_total{signal}`. The
+Tetragon corpus ships the same signals as `policies/tetragon/container-escape.yaml`. Host-only
+activity never alerts; the VM scenario creates a throwaway mount namespace and re-enters it, never
+touching host files.
 
 ## 22. Listening port monitoring
 
@@ -1231,6 +1299,15 @@ are **widely open** (bound to all interfaces).
 
 
 ---
+
+
+
+**Implementation note (M11).** `oxmoat-core::ports` parses `/proc/net/{tcp,tcp6,udp,udp6}`
+(hex addresses, TCP LISTEN 0A, UDP 07), classifies exposure and diffs inventories; `oxmoat ports`
+prints it, `GET /ports` serves the same JSON. The agent scans the host netns (`/proc/1/net`) and
+one representative pid per container netns every 60 s (`--ports-interval`, 0 disables), maps
+socket inodes to pid/comm/exe through `/proc/<pid>/fd`, emits `port_listen`/`port_close` changes
+and publishes `oxmoat_listening_ports` / `oxmoat_ports_unexpected`.
 
 ## 23. ARM64 and multi-arch
 

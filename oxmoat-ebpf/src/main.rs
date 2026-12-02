@@ -76,15 +76,20 @@ pub(crate) static CGROUP_SCOPE: HashMap<u64, u8> =
 #[map]
 pub(crate) static RATE: LruHashMap<u32, TokenBucket> = LruHashMap::with_max_entries(4096, 0);
 
-/// Packed `(rule_action, scope)` per syscall nr (DESIGN §5.3).
+/// Packed `(rule_action, scope, policy bits)` per syscall nr (DESIGN §5.3).
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static ENFORCE: Array<u32> = Array::with_max_entries(ENFORCE_LEN, 0);
+pub(crate) static ENFORCE: Array<u64> = Array::with_max_entries(ENFORCE_LEN, 0);
 
-/// Packed `(rule_action, scope)` per `lsm_class` for syscall LSM hooks.
+/// Packed `(rule_action, scope, policy bits)` per `lsm_class` for syscall LSM hooks.
 #[cfg(target_arch = "bpf")]
 #[map]
-pub(crate) static LSM_ENFORCE: Array<u32> = Array::with_max_entries(LSM_ENFORCE_LEN, 0);
+pub(crate) static LSM_ENFORCE: Array<u64> = Array::with_max_entries(LSM_ENFORCE_LEN, 0);
+
+/// Runtime enforce mask: one bit per policy document (DESIGN §16.1).
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static POLICY_MASK: Array<u64> = Array::with_max_entries(1, 0);
 
 /// Integer argument filter for syscall observation (Tetragon `matchArgs`).
 #[cfg(target_arch = "bpf")]

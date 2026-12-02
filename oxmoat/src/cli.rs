@@ -28,7 +28,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the agent (Linux only).
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Check kernel features required by oxmoat (Linux only).
     Doctor {
         /// Policy whose attach plan is printed (defaults to an empty policy).
@@ -46,6 +46,31 @@ enum Command {
     Policy {
         #[command(subcommand)]
         command: PolicyCommand,
+    },
+    /// Inspect or switch the runtime enforcement mode (Linux only).
+    Mode {
+        #[command(subcommand)]
+        command: ModeCommand,
+    },
+    /// Capture a process baseline for drift detection (Linux only).
+    Snapshot {
+        /// Output file (YAML by default).
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Write JSON instead of YAML.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the listening-port inventory (Linux only).
+    Ports {
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit-evidence helpers.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
     },
     /// Print the version.
     Version,
@@ -92,6 +117,22 @@ struct RunArgs {
     /// Event ring-buffer size in bytes (power of two, at least one page).
     #[arg(long, value_name = "BYTES")]
     ringbuf_size: Option<u32>,
+    /// Root-only Unix socket for runtime mode switches (`off` disables it).
+    #[arg(long, value_name = "PATH")]
+    mode_socket: Option<PathBuf>,
+    /// Keep every rule in audit until the attach plan has been healthy for
+    /// this many seconds (DESIGN §16.1).
+    #[arg(long, value_name = "SECONDS")]
+    enforce_grace: Option<u64>,
+    /// Listening-port inventory interval in seconds (`0` disables it).
+    #[arg(long, value_name = "SECONDS")]
+    ports_interval: Option<u64>,
+    /// Process baseline: `detect=<file>` or `learn=<file>` (DESIGN §20).
+    #[arg(long, value_name = "MODE=FILE")]
+    baseline: Option<String>,
+    /// Learning window for `--baseline learn=...` (e.g. `24h`, `30m`).
+    #[arg(long, value_name = "DURATION")]
+    learn_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -149,6 +190,35 @@ enum PolicyCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ModeCommand {
+    /// Print the effective agent, policy and rule modes.
+    Get {
+        #[arg(long, value_name = "PATH", default_value = "/run/oxmoat.sock")]
+        socket: PathBuf,
+    },
+    /// Change the agent level or one policy level.
+    Set {
+        #[arg(value_enum)]
+        mode: ModeArg,
+        /// Only this policy document.
+        #[arg(long, value_name = "NAME")]
+        policy: Option<String>,
+        #[arg(long, value_name = "PATH", default_value = "/run/oxmoat.sock")]
+        socket: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// Report what would have been blocked, per rule, from an event log.
+    Report {
+        /// JSON Lines event file (the agent's output).
+        #[arg(long, value_name = "FILE")]
+        events: PathBuf,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ArchArg {
     #[value(name = "x86_64")]
@@ -176,6 +246,10 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => doctor(policy, load_all, json),
         Command::Policy { command } => policy_command(command),
+        Command::Mode { command } => mode_command(command),
+        Command::Snapshot { output, json } => snapshot_command(&output, json),
+        Command::Ports { json } => ports_command(json),
+        Command::Audit { command } => audit_command(command),
         Command::Version => {
             println!("oxmoat {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -183,7 +257,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-fn run_agent(args: RunArgs) -> Result<()> {
+fn run_agent(args: Box<RunArgs>) -> Result<()> {
     logging::init(
         logging::resolve_format(args.log_format),
         args.log_level.as_deref(),
@@ -230,6 +304,22 @@ pub struct RunSettings {
     pub listen: String,
     pub stats_interval: std::time::Duration,
     pub ringbuf_size: u32,
+    pub mode_socket: String,
+    pub enforce_grace: Option<std::time::Duration>,
+    pub ports_interval: u64,
+    pub ports_allow: Vec<oxmoat_core::config::PortAllow>,
+    pub escape: oxmoat_core::detect::container_escape::ContainerEscape,
+    pub baseline: Option<BaselineSetting>,
+}
+
+/// Baseline detect/learn configuration resolved from the CLI.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub struct BaselineSetting {
+    pub baseline: oxmoat_core::baseline::Baseline,
+    pub learn: bool,
+    pub learn_for: Option<std::time::Duration>,
+    pub output: Option<std::path::PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -290,19 +380,61 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
         }
         loaded.policy.require_enforcement |= config.require_enforcement;
     }
-    // DESIGN §16.1: the most conservative level wins. A CLI/config `enforce`
-    // cannot override a policy that asks for audit.
+    // DESIGN §16.1: the agent level caps every policy level and defaults to
+    // audit. Without `--mode`/config mode nothing enforces even if a policy
+    // says `enforce`; `--mode enforce` then resolves per policy/selector, which
+    // is what lets one audit and one enforce policy coexist in one run.
     let requested = args
         .mode
         .map(Into::into)
         .or_else(|| config.as_ref().map(|config| config.mode))
-        .unwrap_or(loaded.policy.mode);
-    let effective = requested.min(loaded.policy.mode);
-    loaded.policy.mode = effective;
-    let compiled = loaded
+        .unwrap_or(Mode::Audit);
+    loaded.policy.mode = requested;
+    let mut compiled = loaded
         .policy
         .compile(Arch::host())
         .context("compiling the merged policy")?;
+    compiled.set_agent_mode(requested);
+    for info in &compiled.policies {
+        let mut counts = std::collections::BTreeMap::<String, u64>::new();
+        for rule in &info.rules {
+            if let Some(mode) = compiled.rule_modes.get(rule) {
+                *counts.entry(mode.to_string()).or_insert(0) += 1;
+            }
+        }
+        tracing::info!(
+            policy = %info.name,
+            source = %info.source.as_ref().map_or_else(|| "-".to_owned(), |path| path.display().to_string()),
+            format = %info.format,
+            mode = %info.mode,
+            effective_rules = ?counts,
+            rules = ?info.rule_counts,
+            sha256 = %info.sha256,
+            "policy loaded"
+        );
+        if requested == Mode::Enforce && info.mode == Mode::Audit {
+            let blockers = info
+                .rules
+                .iter()
+                .filter(|rule| compiled.rule_modes.get(*rule).copied() == Some(Mode::Audit))
+                .count();
+            if blockers > 0 {
+                tracing::warn!(
+                    policy = %info.name,
+                    rules = blockers,
+                    "policy-level audit downgraded enforcement; this policy's rules only report would_block"
+                );
+            }
+        }
+    }
+    if requested == Mode::Enforce
+        && !compiled
+            .rule_modes
+            .values()
+            .any(|mode| *mode == Mode::Enforce)
+    {
+        tracing::warn!("enforcement was requested but no rule resolves to enforce");
+    }
     let event_format = args
         .event_format
         .map(Into::into)
@@ -324,6 +456,23 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
             .ringbuf_size
             .or_else(|| config.as_ref().and_then(|config| config.ringbuf_size))
             .unwrap_or(oxmoat_core::limits::DEFAULT_RINGBUF_BYTES),
+        mode_socket: args.mode_socket.as_ref().map_or_else(
+            || "/run/oxmoat.sock".to_owned(),
+            |path| path.display().to_string(),
+        ),
+        enforce_grace: args.enforce_grace.map(std::time::Duration::from_secs),
+        ports_interval: args.ports_interval.unwrap_or(60),
+        ports_allow: config
+            .as_ref()
+            .map_or_else(Vec::new, |config| config.ports.allow.clone()),
+        escape: config
+            .as_ref()
+            .and_then(|config| config.detectors.container_escape)
+            .unwrap_or_default(),
+        baseline: match &args.baseline {
+            Some(spec) => Some(parse_baseline(spec, args.learn_for.as_deref())?),
+            None => None,
+        },
     };
     tracing::info!(
         event_format = %settings.event_format,
@@ -332,6 +481,68 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
         "agent configuration resolved"
     );
     Ok((compiled, settings))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_duration(text: &str) -> Result<std::time::Duration> {
+    let text = text.trim();
+    let (number, unit) = text.split_at(
+        text.find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(text.len()),
+    );
+    let value: u64 = number
+        .parse()
+        .with_context(|| format!("invalid duration {text:?} (expected e.g. 24h, 30m, 7d)"))?;
+    let seconds = match unit {
+        "" | "s" => value,
+        "m" => value.saturating_mul(60),
+        "h" => value.saturating_mul(3_600),
+        "d" => value.saturating_mul(86_400),
+        other => anyhow::bail!("invalid duration unit {other:?} (expected s, m, h, or d)"),
+    };
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_baseline(spec: &str, learn_for: Option<&str>) -> Result<BaselineSetting> {
+    let (mode, path) = spec.split_once('=').with_context(|| {
+        format!("invalid --baseline {spec:?} (expected detect=<file> or learn=<file>)")
+    })?;
+    let path = PathBuf::from(path);
+    let baseline = if path.exists() {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading baseline {}", path.display()))?;
+        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json") {
+            oxmoat_core::baseline::Baseline::from_json_str(&text)
+                .with_context(|| format!("parsing baseline {}", path.display()))?
+        } else {
+            oxmoat_core::baseline::Baseline::from_yaml_str(&text)
+                .with_context(|| format!("parsing baseline {}", path.display()))?
+        }
+    } else {
+        oxmoat_core::baseline::Baseline::new()
+    };
+    match mode {
+        "detect" => Ok(BaselineSetting {
+            baseline,
+            learn: false,
+            learn_for: None,
+            output: None,
+        }),
+        "learn" => {
+            let duration = match learn_for {
+                Some(text) => parse_duration(text)?,
+                None => std::time::Duration::from_secs(86_400),
+            };
+            Ok(BaselineSetting {
+                baseline,
+                learn: true,
+                learn_for: Some(duration),
+                output: Some(path),
+            })
+        }
+        other => anyhow::bail!("invalid --baseline mode {other:?} (expected detect or learn)"),
+    }
 }
 
 fn doctor(policy: Option<PathBuf>, load_all: bool, json: bool) -> Result<()> {
@@ -360,6 +571,98 @@ fn doctor(policy: Option<PathBuf>, load_all: bool, json: bool) -> Result<()> {
             "`oxmoat doctor` requires Linux; this build targets {}",
             std::env::consts::OS
         )
+    }
+}
+
+fn mode_command(command: ModeCommand) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let (socket, line) = match command {
+            ModeCommand::Get { socket } => (socket, "get".to_owned()),
+            ModeCommand::Set {
+                mode,
+                policy,
+                socket,
+            } => {
+                let mode = match mode {
+                    ModeArg::Audit => "audit",
+                    ModeArg::Enforce => "enforce",
+                };
+                let line = match policy {
+                    Some(policy) => format!("set {mode} --policy {policy}"),
+                    None => format!("set {mode}"),
+                };
+                (socket, line)
+            }
+        };
+        let mut stream = UnixStream::connect(&socket).with_context(|| {
+            format!(
+                "connecting to the oxmoat mode socket {} (is the agent running?)",
+                socket.display()
+            )
+        })?;
+        writeln!(stream, "{line}").context("writing the mode request")?;
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .context("reading the mode response")?;
+        print!("{response}");
+        if response.contains("\"error\"") {
+            anyhow::bail!("mode request failed");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+        anyhow::bail!(
+            "`oxmoat mode` requires Linux; this build targets {}",
+            std::env::consts::OS
+        )
+    }
+}
+
+fn snapshot_command(output: &std::path::Path, json: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::baseline::capture_to_file(output, json)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (output, json);
+        anyhow::bail!(
+            "`oxmoat snapshot` requires Linux; this build targets {}",
+            std::env::consts::OS
+        )
+    }
+}
+
+fn ports_command(json: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::ports::print_inventory(json)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = json;
+        anyhow::bail!(
+            "`oxmoat ports` requires Linux; this build targets {}",
+            std::env::consts::OS
+        )
+    }
+}
+
+fn audit_command(command: AuditCommand) -> Result<()> {
+    match command {
+        AuditCommand::Report { events } => {
+            let text = std::fs::read_to_string(&events)
+                .with_context(|| format!("reading event log {}", events.display()))?;
+            let report = oxmoat_core::audit::report(&text)?;
+            print!("{}", report.render());
+            Ok(())
+        }
     }
 }
 

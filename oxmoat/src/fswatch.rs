@@ -30,6 +30,7 @@ struct Rule {
     action: u32,
     allow_exe: Vec<String>,
     match_exe: Vec<String>,
+    policy_bits: u64,
 }
 
 pub struct FileWatch {
@@ -65,6 +66,7 @@ impl FileWatch {
                     action: rule.action.to_common(),
                     allow_exe: rule.allow_exe.clone(),
                     match_exe: rule.match_exe.clone(),
+                    policy_bits: rule.policy_bits,
                 })
                 .collect(),
             watch: watch.try_into().context("opening WATCH_INODES")?,
@@ -184,6 +186,7 @@ impl FileWatch {
                                 watch_flags::REQUIRE_EXE
                             },
                         action: rule.action,
+                        policy_bits: rule.policy_bits,
                     },
                 );
             }

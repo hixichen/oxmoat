@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use oxmoat_common::EventHeader;
 use serde::{Deserialize, Serialize};
 
+use crate::policy::Mode;
+
 pub mod tetragon;
 
 /// Schema version carried in every event.
@@ -27,6 +29,14 @@ pub enum EventKind {
     SshAuth,
     SshSession,
     Agent,
+    /// M11: a process outside the captured baseline (DESIGN §20).
+    ProcessDrift,
+    /// M11: a container-escape signal (DESIGN §21).
+    ContainerEscape,
+    /// M11: a socket entered LISTEN/bind (DESIGN §22).
+    PortListen,
+    /// M11: a listening socket disappeared (DESIGN §22).
+    PortClose,
 }
 
 /// Whether the kernel observed or denied the operation.
@@ -160,6 +170,34 @@ pub struct ExecInfo {
     pub flags: u32,
 }
 
+/// Process identity that differed from the captured baseline (DESIGN §20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftInfo {
+    pub reason: String,
+    pub scope: String,
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+/// Listening-socket detail (DESIGN §22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortInfo {
+    pub proto: String,
+    pub family: String,
+    pub addr: String,
+    pub port: u16,
+    pub exposure: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns: Option<String>,
+    #[serde(default)]
+    pub allowed: bool,
+}
+
 /// One JSON Lines event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -223,6 +261,33 @@ pub struct Event {
     pub pam_retval: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Effective enforcement mode at the time the event was produced
+    /// (DESIGN §16.1). `audit` means a block rule would have fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    /// Policy document that owns the rule (annotation or file stem).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    /// Rung that made the decision (`lsm`, `fmod_ret`, `kprobe_override`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_method: Option<String>,
+    /// `comm` before an exec replaced the process image (DESIGN §5.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_comm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
+    /// Container-escape signal name (DESIGN §21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// Free-form detail for drift/escape events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<DriftInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<PortInfo>,
 }
 
 impl Event {
@@ -256,6 +321,16 @@ impl Event {
             pam_func: None,
             pam_retval: None,
             message: None,
+            mode: None,
+            policy: None,
+            enforce_method: None,
+            previous_comm: None,
+            owner: None,
+            runbook: None,
+            signal: None,
+            detail: None,
+            drift: None,
+            port: None,
         }
     }
 }
@@ -277,6 +352,26 @@ pub fn would_block(
     !blocked
         && action != crate::policy::RuleAction::Observe
         && (mode == crate::policy::Mode::Audit || downgraded || break_glass)
+}
+
+/// Mode to record on an event: what the kernel actually did, not what the agent's
+/// mode is when user space gets round to the record. A runtime switch can land between
+/// the kernel verdict and the ring-buffer read, so a `Blocked` record always reports
+/// `enforce` and a break-glass record always reports `audit`; otherwise the current
+/// per-rule mode is the best information available.
+#[must_use]
+pub fn effective_event_mode(
+    blocked: bool,
+    break_glass: bool,
+    current: crate::policy::Mode,
+) -> crate::policy::Mode {
+    if blocked {
+        crate::policy::Mode::Enforce
+    } else if break_glass {
+        crate::policy::Mode::Audit
+    } else {
+        current
+    }
 }
 
 /// User-visible name for `oxmoat_common::file_event_op`.
@@ -472,6 +567,27 @@ mod tests {
         assert_eq!(file_op_name(file_event_op::CHOWN), "chown");
         assert_eq!(file_op_name(file_event_op::TRUNCATE), "truncate");
         assert_eq!(file_op_name(file_event_op::CHMOD), "chmod");
+    }
+
+    #[test]
+    fn effective_event_mode_follows_the_kernel_verdict() {
+        use crate::policy::Mode;
+        // A block that raced a switch to audit still reports enforce.
+        assert_eq!(
+            effective_event_mode(true, false, Mode::Audit),
+            Mode::Enforce
+        );
+        assert_eq!(effective_event_mode(true, true, Mode::Audit), Mode::Enforce);
+        // Break-glass records were observed, whatever the configured mode.
+        assert_eq!(
+            effective_event_mode(false, true, Mode::Enforce),
+            Mode::Audit
+        );
+        assert_eq!(
+            effective_event_mode(false, false, Mode::Enforce),
+            Mode::Enforce
+        );
+        assert_eq!(effective_event_mode(false, false, Mode::Audit), Mode::Audit);
     }
 
     #[test]

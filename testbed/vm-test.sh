@@ -176,7 +176,8 @@ cleanup() {
     /tmp/oxmoat-croot.* /tmp/oxmoat-croot-run.* /tmp/oxmoat-ssh-run.* \
     /tmp/oxmoat-systemd.* /tmp/oxmoat-container.* /tmp/oxmoat-install.* \
     /tmp/oxmoat-health.* /tmp/oxmoat-memory.* /tmp/oxmoat-degraded.* \
-    /tmp/oxmoat-coverage.* /tmp/oxmoat-matrix.*; do
+    /tmp/oxmoat-coverage.* /tmp/oxmoat-matrix.* \
+    /tmp/oxmoat-modes.* /tmp/oxmoat-drift.* /tmp/oxmoat-escape.* /tmp/oxmoat-ports.* /tmp/oxmoat-fault-m11.*; do
     [ -d "$dir" ] || continue
     safe_rm_rf "$dir" 2>/dev/null || true
   done
@@ -860,7 +861,7 @@ run_enforce_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --log-level info --log-format json
+    --policy policies/test-enforce.yaml --mode enforce --log-level info --log-format json
 
   if $SUDO cat "$secret" >/dev/null 2>&1; then
     fail_scenario "$name" "cat read the blocked file" "$events"
@@ -1084,7 +1085,7 @@ run_enforce_downgrade_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --attach-override files=kprobe \
+    --policy policies/test-enforce.yaml --mode enforce --attach-override files=kprobe \
     --log-level info --log-format json
 
   if ! $SUDO cat "$secret" >/dev/null 2>&1; then
@@ -1121,7 +1122,7 @@ run_enforce_kprobe_override_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --attach-override syscalls=kprobe \
+    --policy policies/test-enforce.yaml --mode enforce --attach-override syscalls=kprobe \
     --log-level info --log-format json
 
   $SUDO sleep 30 &
@@ -1177,7 +1178,7 @@ run_kill_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-kill.yaml --log-level info --log-format json
+    --policy policies/test-kill.yaml --mode enforce --log-level info --log-format json
 
   status=0
   $SUDO python3 -c 'import ctypes; ctypes.CDLL(None, use_errno=True).syscall(280, 0, 0, 0)' \
@@ -2148,6 +2149,296 @@ run_degraded_scenario() {
   echo "==> [$name] PASS (events: $events)"
 }
 
+# M11: per-rule mode resolution (DESIGN §16.1). One audit policy and one
+# enforce policy in the same run: the enforce rule blocks, the audit rule only
+# reports would_block. Then a runtime switch promotes the audit policy over the
+# root-only socket.
+run_modes_scenario() {
+  local name="modes"
+  skip_unless "$name" lsm tracepoint || return 0
+  local work events log port
+  port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-modes.XXXXXX")"
+  mkdir -p "$work/p" "$work/data" "$work/run"
+  events="$work/run/events.jsonl"
+  log="$work/run/agent.log"
+  echo secret >"$work/data/enforce"
+  echo secret >"$work/data/audit"
+  cat >"$work/p/enforce.yaml" <<POLICY
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: enforce
+files:
+  - name: enforce-read
+    paths: ["$work/data/enforce"]
+    ops: [read]
+    action: block
+POLICY
+  cat >"$work/p/audit.yaml" <<POLICY
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+files:
+  - name: audit-read
+    paths: ["$work/data/audit"]
+    ops: [read]
+    action: block
+POLICY
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" \
+    --policy "$work/p/enforce.yaml" --policy "$work/p/audit.yaml" --mode enforce \
+    --mode-socket "$work/run/mode.sock" --log-format json --listen "127.0.0.1:$port"
+
+  if $SUDO cat "$work/data/enforce" >/dev/null 2>&1; then
+    fail_scenario "$name" "the enforce policy's file was readable" "$events"
+  fi
+  $SUDO cat "$work/data/audit" >/dev/null 2>&1 \
+    || fail_scenario "$name" "the audit policy's file was blocked" "$events"
+  sleep 1
+  jq_e 'select(.kind == "file" and .rule == "enforce-read" and .action == "blocked"
+            and .mode == "enforce" and .policy == "enforce" and .enforce_method != null)' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no blocked enforce-read event with mode/policy/rung" "$events"
+  jq_e 'select(.kind == "file" and .rule == "audit-read" and .would_block == true
+            and .mode == "audit" and .policy == "audit")' \
+    "$events" >/dev/null \
+    || fail_scenario "$name" "no would_block audit-read event with mode audit" "$events"
+
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" >"$work/metrics.txt" || true
+  python3 - "$work/metrics.txt" <<'PY'
+import sys
+seen = set()
+help_seen = set()
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    if line.startswith("# HELP "):
+        name = line.split()[2]
+        if name in help_seen:
+            raise SystemExit(f"duplicate HELP {name}")
+        help_seen.add(name)
+    elif line.startswith("#"):
+        continue
+    else:
+        key = line.rsplit(" ", 1)[0]
+        if key in seen:
+            raise SystemExit(f"duplicate series {key}")
+        seen.add(key)
+PY
+  grep -qE '^oxmoat_mode\{mode="audit",policy="audit",rule="audit-read"\} 1' "$work/metrics.txt" \
+    || fail_scenario "$name" "the mode metric lacks the per-rule audit mode" "$events"
+  grep -q '^oxmoat_policies_loaded 2$' "$work/metrics.txt" \
+    || fail_scenario "$name" "oxmoat_policies_loaded is not 2" "$events"
+
+  local nonroot=""
+  if [ "$(id -u)" -ne 0 ]; then
+    nonroot="$BIN"
+  elif id nobody >/dev/null 2>&1; then
+    nonroot="$SUDO -u nobody $BIN"
+  fi
+  if [ -n "$nonroot" ] && $nonroot mode get --socket "$work/run/mode.sock" >/dev/null 2>&1; then
+    fail_scenario "$name" "the root-only mode socket answered a non-root client" "$events"
+  fi
+  body="$($SUDO "$BIN" mode get --socket "$work/run/mode.sock")" \
+    || fail_scenario "$name" "oxmoat mode get failed" "$events"
+  echo "$body" | jq_e '.rules["audit-read"] == "audit" and .rules["enforce-read"] == "enforce"' >/dev/null \
+    || fail_scenario "$name" "mode get does not show per-rule modes: $body" "$events"
+  $SUDO "$BIN" mode set enforce --policy audit --socket "$work/run/mode.sock" >/dev/null \
+    || fail_scenario "$name" "mode set --policy audit failed" "$events"
+  if $SUDO cat "$work/data/audit" >/dev/null 2>&1; then
+    fail_scenario "$name" "the promoted audit policy did not block" "$events"
+  fi
+  sleep 1
+  jq_e 'select(.kind == "agent" and .rule == "mode_switch")' "$events" >/dev/null \
+    || fail_scenario "$name" "no agent mode_switch event" "$events"
+  $SUDO "$BIN" mode set audit --socket "$work/run/mode.sock" >/dev/null \
+    || fail_scenario "$name" "global mode set audit failed" "$events"
+  $SUDO cat "$work/data/enforce" >/dev/null 2>&1 \
+    || fail_scenario "$name" "global audit did not stop enforcement" "$events"
+
+  stop_agent
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M11: process snapshot and drift (DESIGN §20).
+run_drift_scenario() {
+  local name="drift"
+  skip_unless "$name" tracepoint || return 0
+  local work events log baseline learned
+  work="$(mktemp -d "/tmp/oxmoat-drift.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  baseline="$work/baseline.yaml"
+  learned="$work/learned.yaml"
+  echo "==> [$name] capturing a baseline"
+  "$BIN" snapshot -o "$baseline" >/dev/null \
+    || fail_scenario "$name" "snapshot failed" /dev/null
+  grep -q 'version: 1' "$baseline" \
+    || fail_scenario "$name" "baseline has no version" /dev/null
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+    --baseline "detect=$baseline" --log-format json
+  /bin/true
+  sleep 1
+  jq_e 'select(.kind == "process_drift" and .drift.reason == "new_exe")' "$events" >/dev/null \
+    || fail_scenario "$name" "no process_drift event for /bin/true" "$events"
+  stop_agent
+
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent in learn mode"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+    --baseline "learn=$learned" --learn-for 10s --log-format json
+  /bin/true
+  sleep 2
+  [ -s "$learned" ] || fail_scenario "$name" "learn mode wrote no baseline" "$events"
+  grep -q '/bin/true' "$learned" || fail_scenario "$name" "learned baseline lacks /bin/true" "$events"
+  if jq -e 'select(.kind == "process_drift")' "$events" >/dev/null 2>&1; then
+    fail_scenario "$name" "learning emitted a drift event" "$events"
+  fi
+  stop_agent
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M11: container-escape detector (DESIGN §21). A process in a new mount
+# namespace calls unshare again; the detector reports a host-namespace signal.
+run_escape_scenario() {
+  local name="escape"
+  skip_unless "$name" raw_tp || return 0
+  local work events log
+  work="$(mktemp -d "/tmp/oxmoat-escape.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/default.yaml --log-format json
+  $SUDO unshare --mount --fork sh -c 'unshare --mount true' >/dev/null 2>&1 || true
+  sleep 1
+  jq_e 'select(.kind == "container_escape" and .signal == "host_namespace")' "$events" >/dev/null \
+    || fail_scenario "$name" "no host_namespace container_escape event" "$events"
+  stop_agent
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# M11: listening-port inventory (DESIGN §22). One loopback and one wildcard
+# listener must both appear in /ports and produce port_listen events.
+run_ports_scenario() {
+  local name="ports"
+  local work events log port lpid wpid
+  port="$(free_port)"
+  work="$(mktemp -d "/tmp/oxmoat-ports.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] starting agent (events: $events, logs: $log)"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+    --ports-interval 1 --log-format json --listen "127.0.0.1:$port"
+  sleep 1
+  python3 - <<'PY' &
+import socket, time
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+sock.listen(1)
+print("loopback", sock.getsockname()[1], flush=True)
+time.sleep(6)
+PY
+  lpid=$!
+  python3 - <<'PY' &
+import socket, time
+sock = socket.socket()
+sock.bind(("0.0.0.0", 0))
+sock.listen(1)
+print("wildcard", sock.getsockname()[1], flush=True)
+time.sleep(6)
+PY
+  wpid=$!
+  sleep 3
+  body="$(curl -sS --max-time 2 "http://127.0.0.1:$port/ports" || true)"
+  echo "$body" | jq_e '([.entries[] | select(.exposure == "loopback")] | length) >= 1' >/dev/null \
+    || fail_scenario "$name" "/ports has no loopback listener: $body" "$events"
+  echo "$body" | jq_e '([.entries[] | select(.exposure == "wildcard")] | length) >= 1' >/dev/null \
+    || fail_scenario "$name" "/ports has no wildcard listener: $body" "$events"
+  jq_e 'select(.kind == "port_listen" and .port.exposure == "wildcard")' "$events" >/dev/null \
+    || fail_scenario "$name" "no wildcard port_listen event" "$events"
+  jq_e 'select(.kind == "port_listen" and .port.exposure == "loopback")' "$events" >/dev/null \
+    || fail_scenario "$name" "no loopback port_listen event" "$events"
+  curl -sS --max-time 2 "http://127.0.0.1:$port/metrics" | grep -q '^oxmoat_listening_ports' \
+    || fail_scenario "$name" "no listening-port metric" "$events"
+  kill "$lpid" "$wpid" 2>/dev/null || true
+  wait "$lpid" "$wpid" 2>/dev/null || true
+  stop_agent
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS (events: $events)"
+}
+
+# L6 contract: every required log message, event field and metric series
+# (OBSERVABILITY.md), on this kernel.
+run_obs_check_scenario() {
+  local name="obs-check"
+  skip_unless "$name" lsm tracepoint || return 0
+  echo "==> [$name] running the observability contract"
+  if OXMOAT_BIN="$BIN" ./testbed/obs-check.sh; then
+    echo "==> [$name] PASS"
+  else
+    echo "[$name] FAIL" >&2
+    exit 1
+  fi
+}
+
+# L8: corrupt baseline refuses startup; abusive control-socket input does not
+# take the agent down.
+run_m11_fault_scenario() {
+  local name="fault-m11"
+  local work bad events log
+  work="$(mktemp -d "/tmp/oxmoat-fault-m11.XXXXXX")"
+  bad="$work/bad.yaml"
+  printf 'version: 1\nentries:\n  - exe: relative/path\n' >"$bad"
+  if timeout 10 "$BIN" run --policy policies/test-smoke.yaml --baseline "detect=$bad"       --listen off >/dev/null 2>"$work/bad.log"; then
+    fail_scenario "$name" "a corrupt baseline was accepted" /dev/null
+  fi
+  grep -qiE "baseline|exe|absolute" "$work/bad.log"     || fail_scenario "$name" "the corrupt-baseline error does not name the problem" /dev/null
+  if pgrep -x oxmoat >/dev/null 2>&1; then
+    fail_scenario "$name" "an agent stayed running after the corrupt baseline" /dev/null
+  fi
+
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml     --mode-socket "$work/mode.sock" --log-format json
+  python3 - "$work/mode.sock" <<'PY' || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall(b"x" * 8192 + b"\n")
+try:
+    print(s.recv(4096).decode())
+except OSError:
+    pass
+PY
+  $SUDO "$BIN" mode get --socket "$work/mode.sock" >/dev/null     || fail_scenario "$name" "the agent stopped answering after a 8 KiB request" "$events"
+  $SUDO kill -0 "$AGENT_PID" 2>/dev/null     || fail_scenario "$name" "the agent died on a long socket request" "$events"
+  stop_agent
+  safe_rm_rf "$work"
+  echo "==> [$name] PASS"
+}
+
 if [ "${OXMOAT_VMTEST_SOURCE_ONLY:-0}" = 1 ]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -2177,6 +2468,12 @@ run_fault_scenarios
 run_attach_matrix
 run_attach_coverage_scenario
 run_degraded_scenario
+run_modes_scenario
+run_drift_scenario
+run_escape_scenario
+run_ports_scenario
+run_obs_check_scenario
+run_m11_fault_scenario
 run_systemd_scenario
 run_container_image_scenario
 

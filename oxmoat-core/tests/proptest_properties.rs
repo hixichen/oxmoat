@@ -8,6 +8,7 @@ use oxmoat_core::caps::{
     config_flag, detect_syscall_prefix, error_injection_has, has_symbol, lsm_has_bpf,
     parse_tracepoint_id, parse_uname_release,
 };
+use oxmoat_core::control::parse_request;
 use oxmoat_core::decode::decode;
 use oxmoat_core::http::{parse_request_head, Method, Route};
 use oxmoat_core::metrics::Registry;
@@ -107,6 +108,15 @@ proptest! {
                     }
                 }
             }
+        }
+    }
+
+    // Control-socket messages never panic; a successful parse is stable.
+    #[test]
+    fn control_request_never_panics(text in yaml_text()) {
+        if let Ok(first) = parse_request(&text) {
+            let second = parse_request(&text).expect("same request parses twice");
+            prop_assert_eq!(first, second);
         }
     }
 

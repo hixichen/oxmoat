@@ -109,7 +109,26 @@ Measured result: **51.3 MiB glibc / 14.3 MiB static, flat under load** — the 6
 Numbers in this file are updated each time they are re-measured. DESIGN.md §11.1 and §24.1 hold the
 design rationale.
 
-## 6. Performance and soak (M10)
+## 6. M11 detection features
+
+The M11 features are user-space observers with bounded state:
+
+| Feature | State | Bound |
+|---|---|---|
+| Process baseline | one entry per distinct (scope, exe, parent, user, container); YAML file loaded once | operator-controlled file; dedup LRU 4,096 reported identities |
+| Drift detection | baseline + dedup | 4,096 identities + the baseline file |
+| Container escape | none (pure function per event) | — |
+| Listening ports | inventory rebuilt from `/proc` every 60 s (`--ports-interval`) | one entry per listening socket; no growth between scans |
+| Mode state | one bit per policy (≤64) + one mode per rule | rule count from the policy |
+
+There is no new BPF map: per-rule mode is packed into the existing `WATCH_INODES`,
+`CONTAINER_PATH_RULES`, `ENFORCE`/`LSM_ENFORCE` entries and one 8-byte `POLICY_MASK`
+array. Measured on 6.8 with the `test-smoke` policy (M11 `memory` scenario, idle and
+after the storm): **release 47.2 MiB RSS + 3.0 MiB BPF = 50.2 MiB**, **static
+12.9 + 3.0 = 15.9 MiB**; flat under load (the full M11 vm-test suite, 52/52 PASS). Both remain inside the 64 MiB goal and far
+inside the 256 MiB hard limit.
+
+## 7. Performance and soak (M10)
 
 `testbed/perf.sh` (6.8 aarch64, glibc release, 4 CPUs, median of 5 runs; `syscall` =
 200k `getpid`, `open` = 200k open/close, `exec` = 300 fork+exec+wait):

@@ -1,0 +1,103 @@
+# Oxmoat observability contract
+
+`oxmoat` emits JSON Lines events on its sinks, JSON `tracing` logs on stderr
+(unless `--log-format text`), and Prometheus text on `/metrics`. This file is
+the contract; `testbed/obs-check.sh` runs the whole lifecycle on every kernel
+in the test bed and fails when any item below is missing, duplicated, or not
+valid JSON.
+
+## Lifecycle logs (stable `message` strings)
+
+| Message | Level | Key fields | When |
+|---|---|---|---|
+| `policy loaded` | INFO | `policy`, `source`, `format`, `mode`, `effective_rules`, `sha256` | once per policy document |
+| `mode resolution` | INFO | `requested`, `policies`, `rules` | once, after the attach plan |
+| `attach plan` | INFO | `plan`, per-feature methods | once |
+| `feature attached` | INFO | `feature`, `method`, `degraded`, `programs` | once per feature with programs |
+| `feature has no attached programs` | WARN | `feature`, `method`, `degraded` | a needed feature is blind |
+| `rule downgraded to observe …` | WARN | `rule` | capability or `min-enforcement` downgrade |
+| `enforcement was requested but no rule resolves to enforce` | WARN | – | startup |
+| `policy-level audit downgraded enforcement …` | WARN | `policy`, `rules` | an enforce request meets an audit policy |
+| `break glass engaged` | WARN | `signal`, `state` | first `SIGUSR1` |
+| `break glass already engaged; enforcement stays off until restart` | WARN | `signal` | every later `SIGUSR1` |
+| `enforcement mode changed` | INFO | `scope`, `policy`, `old`, `new`, `mask`, `peer_pid`, `peer_uid` | every `oxmoat mode set` |
+| `shutdown summary` | INFO | `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` | `SIGINT`/pump stop |
+| `health and metrics endpoint listening` | INFO | `address` | after bind |
+| `oxmoat started` | INFO | `mode`, rule/program counts | once |
+
+A line that is not valid JSON on stderr with `--log-format json` is a contract
+violation. Events never appear on stderr.
+
+## Events
+
+Every event carries `mode` (the effective §16.1 mode at emission). Blocked and
+`would_block` events also carry `rule`, `policy`, and `enforce_method`.
+Exec events report the **new** image: `process.comm` is the basename of the
+executed file, and the pre-exec comm is `previous_comm`.
+
+| Kind | Extra required fields |
+|---|---|
+| `exec` | `exec.filename`, `exec.vpid`, `exec.flags`, `process.comm` = new image |
+| `file` | `op`, `path`, `rule`, `mode`, `policy`, `enforce_method` |
+| `syscall` | `syscall`, `args`, `rule` (when a policy covers it) |
+| `container_exec` | `via`, `parent`, `exec_session_id` |
+| `ssh_auth` / `ssh_session` | `result`, `user`, `rhost`, `pam_func`, `pam_retval` |
+| `agent` `started` | `message.policies[]` with `name`, `mode`, `sha256`, `source` |
+| `agent` `capabilities` | `message.capabilities`, `message.plan` |
+| `agent` `mode_switch` | `message` with `scope`, `policy`, `old`, `new`, `mask`, peers |
+| `agent` `break_glass` | `message` |
+| `process_drift` | `drift.reason` (`new_exe`, `new_parent`, `new_user`, `exe_replaced`), `drift.scope`, `drift.exe` |
+| `container_escape` | `signal` (`host_namespace`, `container_mount`, `host_control_write`, …), `detail` |
+| `port_listen` / `port_close` | `port.{proto,family,addr,port,exposure,netns,allowed}` |
+
+Both formats (`--event-format oxmoat|tetragon`) carry the same information; the
+Tetragon subset puts Oxmoat-only fields under `"oxmoat"`.
+
+## Metrics
+
+All names are `oxmoat_*`. No series may repeat a `(name, labelset)`; HELP and
+TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `build_info` | `version, commit, target, static` | build facts |
+| `start_time_seconds`, `kernel_info` | – / `release,arch` | identity |
+| `events_total` | `kind,action,source,severity` | events emitted |
+| `events_dropped_total` | `reason=ringbuf\|rate_limit\|sink` | losses |
+| `kernel_events_total`, `kernel_matches_total` | – | kernel counters |
+| `verdicts_total` | `rule,action=blocked\|killed\|would_block\|observed` | per-rule verdicts |
+| `attach_method` | `feature,method,degraded` | chosen rung |
+| `programs_attached` | `feature,method` | attached programs (labeled) |
+| `programs_attached_total` | – | sum |
+| `feature_available` | `feature` | 0/1 |
+| `feature_programs` | `feature` | attached programs (0 = blind) |
+| `attach_failures_total` | `feature,method` | failed attach attempts |
+| `enforce_method` | `rule,method` | chosen rung per enforce rule |
+| `policies_loaded` | – | documents |
+| `policy_load_errors_total` | `reason` | load failures |
+| `policy_rules` | `action` | compiled rules |
+| `mode` | `policy,rule,mode` | effective mode |
+| `mode_requested` | `policy,mode` | policy-level request |
+| `agent_mode` | `mode` | agent-level mode |
+| `mode_switches_total` | `scope` | runtime switches |
+| `break_glass` | – | 0/1 |
+| `watched_inodes` | – | inode watch size |
+| `process_cache_entries` | – | /proc cache |
+| `sink_errors_total` | `sink` | write failures |
+| `http_requests_total` | `path,code` | health/metrics requests |
+| `event_loop_last_tick_seconds` | – | liveness |
+| `memory_rss_bytes`, `bpf_map_memory_bytes` | – | footprint |
+| `drift_total` | `reason,scope` | baseline drift |
+| `container_escape_total` | `signal` | escape signals |
+| `listening_ports` | `proto,exposure,netns_kind` | inventory |
+| `ports_unexpected` | – | wildcard listeners not allow-listed |
+
+## Endpoints
+
+- `GET /healthz` — 200 while the event loop and reader tick.
+- `GET /readyz` — 200 with the attach plan JSON, including `mode`,
+  `policy_modes` and `rule_modes`.
+- `GET /metrics` — the exposition above.
+- `GET /ports` — the listening-socket inventory as JSON.
+- A `POST` (or any non-GET) is answered 405 and counted in
+  `http_requests_total{path="method",code="405"}`.

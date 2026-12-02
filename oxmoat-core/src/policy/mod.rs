@@ -6,7 +6,7 @@
 mod compile;
 pub mod tetragon;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,61 @@ impl fmt::Display for Mode {
         f.write_str(match self {
             Self::Audit => "audit",
             Self::Enforce => "enforce",
+        })
+    }
+}
+
+/// Weakest acceptable enforcement rung for a policy
+/// (`oxmoat.dev/min-enforcement`, DESIGN §15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MinEnforcement {
+    /// `lsm` (strong).
+    Lsm,
+    /// `fmod_ret` (strong).
+    FmodRet,
+    /// `kprobe` + `bpf_override_return` (weak).
+    Override,
+    /// kill-only.
+    Kill,
+}
+
+impl MinEnforcement {
+    /// Parse one annotation value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "lsm" => Some(Self::Lsm),
+            "fmod_ret" => Some(Self::FmodRet),
+            "override" | "kprobe" => Some(Self::Override),
+            "kill" => Some(Self::Kill),
+            _ => None,
+        }
+    }
+
+    /// Whether `method` meets this minimum.
+    #[must_use]
+    pub const fn satisfied_by(self, method: crate::caps::EnforceMethod) -> bool {
+        use crate::caps::EnforceMethod;
+        match self {
+            Self::Lsm => matches!(method, EnforceMethod::Lsm),
+            Self::FmodRet => matches!(method, EnforceMethod::Lsm | EnforceMethod::FmodRet),
+            Self::Override => matches!(
+                method,
+                EnforceMethod::Lsm | EnforceMethod::FmodRet | EnforceMethod::KprobeOverride
+            ),
+            Self::Kill => !matches!(method, EnforceMethod::Audit),
+        }
+    }
+}
+
+impl fmt::Display for MinEnforcement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Lsm => "lsm",
+            Self::FmodRet => "fmod_ret",
+            Self::Override => "override",
+            Self::Kill => "kill",
         })
     }
 }
@@ -246,6 +301,48 @@ fn default_output() -> Vec<Output> {
     vec![Output::Stdout(StdoutSink::Stdout)]
 }
 
+/// One-based policy bit for a zero-based document index. The kernel mask is a
+/// `u64`, so at most 64 policy documents may be loaded at once.
+#[must_use]
+pub fn policy_bit(index: usize) -> u64 {
+    1u64 << index
+}
+
+/// Set `policy_bits` on every rule owned by a document and enable enforcement
+/// only where the selector/policy mode is `enforce`.
+pub fn set_policy_bits(policy: &mut Policy, index: usize) {
+    let bit = policy_bit(index);
+    // A rule is eligible to enforce unless it observes or its selector is
+    // explicitly audit. The policy-level mode is applied by the runtime mask,
+    // so `oxmoat mode set --policy enforce` can promote a policy without a
+    // restart; selector-audit rules always stay audit (DESIGN §16.1).
+    let apply = |selector_mode: Option<Mode>, action: RuleAction| -> u64 {
+        if action == RuleAction::Observe || selector_mode == Some(Mode::Audit) {
+            0
+        } else {
+            bit
+        }
+    };
+    for rule in &mut policy.syscalls.rules {
+        rule.policy_bits = apply(rule.selector_mode, rule.action);
+        rule.min_enforcement = policy.min_enforcement;
+    }
+    for rule in &mut policy.files {
+        rule.policy_bits = apply(rule.selector_mode, rule.action);
+        rule.min_enforcement = policy.min_enforcement;
+    }
+    for rule in &mut policy.container_paths {
+        rule.policy_bits = apply(rule.selector_mode, rule.action);
+        rule.min_enforcement = policy.min_enforcement;
+    }
+    policy.container_exec.policy_bits = apply(
+        policy.container_exec.selector_mode,
+        policy.container_exec.action,
+    );
+    policy.container_exec.min_enforcement = policy.min_enforcement;
+    policy.ssh_policy_bits = if policy.ssh.config { bit } else { 0 };
+}
+
 /// `syscalls` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +405,17 @@ pub struct SyscallRule {
     /// Tetragon `NoPost`: evaluate the rule but emit no event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress: bool,
+    /// Selector/policy mode before the agent level is applied (DESIGN §16.1).
+    /// `None` means "use the document's mode".
+    #[serde(skip)]
+    pub selector_mode: Option<Mode>,
+    /// Bitmask of policies that require this rule to enforce; `0` means the
+    /// rule can never enforce (audit selector). Written to the kernel maps.
+    #[serde(skip)]
+    pub policy_bits: u64,
+    /// `oxmoat.dev/min-enforcement` for the policy that owns the rule.
+    #[serde(skip)]
+    pub min_enforcement: Option<MinEnforcement>,
 }
 
 /// A host file watch rule.
@@ -334,6 +442,12 @@ pub struct FileRule {
     /// Tetragon `NoPost`: evaluate the rule but emit no event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress: bool,
+    #[serde(skip)]
+    pub selector_mode: Option<Mode>,
+    #[serde(skip)]
+    pub policy_bits: u64,
+    #[serde(skip)]
+    pub min_enforcement: Option<MinEnforcement>,
 }
 
 /// A path-prefix rule evaluated inside containers (DESIGN §5.5).
@@ -348,6 +462,12 @@ pub struct ContainerPathRule {
     pub severity: Severity,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress: bool,
+    #[serde(skip)]
+    pub selector_mode: Option<Mode>,
+    #[serde(skip)]
+    pub policy_bits: u64,
+    #[serde(skip)]
+    pub min_enforcement: Option<MinEnforcement>,
 }
 
 /// `ssh` section.
@@ -374,6 +494,19 @@ pub struct ContainerExec {
     /// These executables are exempt (Tetragon `matchBinaries NotIn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_binaries: Vec<String>,
+    #[serde(skip)]
+    pub selector_mode: Option<Mode>,
+    #[serde(skip)]
+    pub policy_bits: u64,
+    #[serde(skip)]
+    pub min_enforcement: Option<MinEnforcement>,
+}
+
+impl ContainerExec {
+    #[must_use]
+    pub const fn action_mode(&self) -> Option<Mode> {
+        self.selector_mode
+    }
 }
 
 /// The parsed policy document.
@@ -403,6 +536,36 @@ pub struct Policy {
     /// available attach methods (DESIGN §14.2).
     #[serde(default, rename = "requireEnforcement")]
     pub require_enforcement: bool,
+    /// Policy identity assigned when documents are merged (1-based bit).
+    #[serde(skip)]
+    pub policy_id: u64,
+    /// `metadata.name` (Tetragon) or the policy file stem.
+    #[serde(skip)]
+    pub name: Option<String>,
+    /// Source path, for logs and `mode get`.
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
+    /// `oxmoat.dev/owner`, copied into events.
+    #[serde(skip)]
+    pub owner: Option<String>,
+    /// `oxmoat.dev/runbook`, copied into events.
+    #[serde(skip)]
+    pub runbook: Option<String>,
+    /// `oxmoat.dev/min-enforcement`.
+    #[serde(skip)]
+    pub min_enforcement: Option<MinEnforcement>,
+    /// `vnative` or `tetragon`.
+    #[serde(skip)]
+    pub format: String,
+    /// SHA-256 of the source document.
+    #[serde(skip)]
+    pub sha256: String,
+    /// Policy bits for the built-in SSH config rule.
+    #[serde(skip)]
+    pub ssh_policy_bits: u64,
+    /// Per-document identity, populated by [`merge_documents`].
+    #[serde(skip)]
+    pub policies: Vec<PolicyInfo>,
 }
 
 impl Default for Policy {
@@ -419,6 +582,16 @@ impl Default for Policy {
             ssh: Ssh::default(),
             container_exec: ContainerExec::default(),
             require_enforcement: false,
+            policy_id: 0,
+            name: None,
+            source: None,
+            owner: None,
+            runbook: None,
+            min_enforcement: None,
+            format: "native".to_owned(),
+            sha256: String::new(),
+            ssh_policy_bits: 0,
+            policies: Vec::new(),
         }
     }
 }
@@ -647,6 +820,9 @@ pub(super) fn ssh_file_rule() -> FileRule {
         action: RuleAction::Observe,
         severity: Severity::High,
         suppress: false,
+        selector_mode: None,
+        policy_bits: 0,
+        min_enforcement: None,
     }
 }
 
@@ -815,6 +991,87 @@ impl PolicyDocument {
             Self::Tetragon(translation) => translation.report.mode,
         }
     }
+
+    /// The translated/native policy.
+    #[must_use]
+    pub fn policy(&self) -> &Policy {
+        match self {
+            Self::Native(policy) => policy,
+            Self::Tetragon(translation) => &translation.policy,
+        }
+    }
+
+    fn policy_mut(&mut self) -> &mut Policy {
+        match self {
+            Self::Native(policy) => policy,
+            Self::Tetragon(translation) => &mut translation.policy,
+        }
+    }
+
+    /// `(rule name, selector mode)` for every rule the document contributes.
+    #[must_use]
+    pub fn rule_modes(&self) -> Vec<(String, Mode)> {
+        let policy = self.policy();
+        let fallback = policy.mode;
+        let mut out = Vec::new();
+        for rule in &policy.syscalls.rules {
+            out.push((rule.name.clone(), rule.selector_mode.unwrap_or(fallback)));
+        }
+        for rule in &policy.files {
+            out.push((rule.name.clone(), rule.selector_mode.unwrap_or(fallback)));
+        }
+        for rule in &policy.container_paths {
+            out.push((rule.name.clone(), rule.selector_mode.unwrap_or(fallback)));
+        }
+        if policy.ssh.config {
+            out.push((
+                ssh_file_rule().name,
+                ssh_file_rule().selector_mode.unwrap_or(fallback),
+            ));
+        }
+        if policy.container_exec.action != RuleAction::Observe {
+            out.push((
+                "container-exec".to_owned(),
+                policy.container_exec.action_mode().unwrap_or(fallback),
+            ));
+        }
+        out
+    }
+
+    fn name(&self, index: usize) -> String {
+        match self {
+            Self::Native(policy) => policy
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("native-{index}")),
+            Self::Tetragon(translation) => translation.report.policy.clone(),
+        }
+    }
+}
+
+/// One loaded policy document's identity and effective policy-level mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyInfo {
+    /// One-based bit index in rule `policy_bits` masks.
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
+    pub format: String,
+    pub mode: Mode,
+    pub require_enforcement: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_enforcement: Option<MinEnforcement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
+    pub sha256: String,
+    /// Compiled rule names owned by this document.
+    pub rules: Vec<String>,
+    /// Rule counts by action (`observe`, `block`, `kill`).
+    #[serde(default)]
+    pub rule_counts: BTreeMap<String, u64>,
 }
 
 /// Rule policies loaded from files and directories, merged for the loader.
@@ -824,6 +1081,10 @@ pub struct LoadedPolicies {
     /// Mode of every document, combined with the agent level by the caller.
     pub document_modes: Vec<Mode>,
     pub reports: Vec<tetragon::TranslationReport>,
+    /// Identity, format, source hash, and rule ownership per document.
+    pub policies: Vec<PolicyInfo>,
+    /// Rule name → owning policy name.
+    pub rule_policies: BTreeMap<String, String>,
 }
 
 /// Parse every document in a multi-document YAML string.
@@ -843,7 +1104,8 @@ pub fn parse_documents(text: &str) -> Result<Vec<PolicyDocument>, PolicyError> {
             .ok_or_else(|| invalid("document has no kind"))?;
         match kind {
             KIND => {
-                let policy: Policy = serde_yaml::from_value(value)?;
+                let mut policy: Policy = serde_yaml::from_value(value)?;
+                policy.format = "native".to_owned();
                 policy.validate()?;
                 documents.push(PolicyDocument::Native(policy));
             }
@@ -915,6 +1177,20 @@ pub fn load_path(path: &Path) -> Result<Vec<PolicyDocument>, PolicyError> {
             }
             other => other,
         })?;
+        let digest = crate::sha256::hex_digest(text.as_bytes());
+        let stem = file
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("policy")
+            .to_owned();
+        for document in &mut parsed {
+            let policy = document.policy_mut();
+            policy.source = Some(file.clone());
+            policy.sha256.clone_from(&digest);
+            if policy.name.is_none() {
+                policy.name = Some(stem.clone());
+            }
+        }
         documents.append(&mut parsed);
     }
     Ok(documents)
@@ -927,33 +1203,86 @@ pub fn load_path(path: &Path) -> Result<Vec<PolicyDocument>, PolicyError> {
 /// # Errors
 /// Duplicate rule names after merging, or an invalid merged document.
 pub fn merge_documents(documents: &[PolicyDocument]) -> Result<LoadedPolicies, PolicyError> {
+    if documents.len() > 64 {
+        return Err(invalid(format!(
+            "{} policy documents exceed the limit of 64 (policy bitmask)",
+            documents.len()
+        )));
+    }
     let mut merged = Policy::default();
     let mut modes = Vec::new();
     let mut reports = Vec::new();
+    let mut policies = Vec::new();
+    let mut rule_policies = BTreeMap::new();
     let mut output_seen = false;
-    for document in documents {
-        modes.push(document.mode());
-        match document {
-            PolicyDocument::Native(policy) => {
-                if !output_seen && policy.output != default_output() {
-                    merged.output = policy.output.clone();
-                    output_seen = true;
-                }
-                merged.merge_from(policy)?;
-            }
-            PolicyDocument::Tetragon(translation) => {
-                reports.push(translation.report.clone());
-                merged.merge_from(&translation.policy)?;
-            }
+    for (index, document) in documents.iter().enumerate() {
+        let mut name = document.name(index);
+        if policies.iter().any(|info: &PolicyInfo| info.name == name) {
+            name = format!("{name}-{index}");
         }
+        let mut policy = document.policy().clone();
+        policy.policy_id = index as u64 + 1;
+        policy.name = Some(name.clone());
+        set_policy_bits(&mut policy, index);
+        let rules: Vec<String> = document
+            .rule_modes()
+            .into_iter()
+            .map(|(rule, _)| rule)
+            .collect();
+        let mut rule_counts = BTreeMap::<String, u64>::new();
+        let mut add = |action: RuleAction| {
+            if action != RuleAction::Observe {
+                *rule_counts.entry(action.to_string()).or_insert(0) += 1;
+            }
+        };
+        for rule in &policy.syscalls.rules {
+            add(rule.action);
+        }
+        for rule in &policy.files {
+            add(rule.action);
+        }
+        for rule in &policy.container_paths {
+            add(rule.action);
+        }
+        add(policy.container_exec.action);
+        for rule in &rules {
+            rule_policies.insert(rule.clone(), name.clone());
+        }
+        policies.push(PolicyInfo {
+            id: index as u64 + 1,
+            name,
+            source: policy.source.clone(),
+            format: policy.format.clone(),
+            mode: document.mode(),
+            require_enforcement: policy.require_enforcement,
+            min_enforcement: policy.min_enforcement,
+            owner: policy.owner.clone(),
+            runbook: policy.runbook.clone(),
+            sha256: policy.sha256.clone(),
+            rules,
+            rule_counts,
+        });
+        modes.push(document.mode());
+        if !output_seen && policy.output != default_output() {
+            merged.output = policy.output.clone();
+            output_seen = true;
+        }
+        if let PolicyDocument::Tetragon(translation) = document {
+            reports.push(translation.report.clone());
+        }
+        merged.merge_from(&policy)?;
     }
-    // DESIGN §16.1: the most conservative level wins.
+    // DESIGN §16.1: the agent level is applied later; the merged document keeps
+    // the most conservative policy level for `policy check` and logs.
     merged.mode = modes.iter().copied().min().unwrap_or(Mode::Audit);
+    merged.policies.clone_from(&policies);
     merged.validate()?;
     Ok(LoadedPolicies {
         policy: merged,
         document_modes: modes,
         reports,
+        policies,
+        rule_policies,
     })
 }
 
@@ -974,10 +1303,22 @@ impl Policy {
             .extend(other.container_paths.iter().cloned());
         self.ssh.config |= other.ssh.config;
         self.ssh.auth |= other.ssh.auth;
+        self.ssh_policy_bits |= other.ssh_policy_bits;
         self.require_enforcement |= other.require_enforcement;
         // Strongest action wins; lists are unioned.
         if other.container_exec.action > self.container_exec.action {
             self.container_exec.action = other.container_exec.action;
+        }
+        self.container_exec.policy_bits |= other.container_exec.policy_bits;
+        if self.container_exec.selector_mode.is_none() {
+            self.container_exec.selector_mode = other.container_exec.selector_mode;
+        }
+        if let Some(min) = other.container_exec.min_enforcement {
+            self.container_exec.min_enforcement = Some(
+                self.container_exec
+                    .min_enforcement
+                    .map_or(min, |current| current.max(min)),
+            );
         }
         self.container_exec
             .ignore_parent_comm

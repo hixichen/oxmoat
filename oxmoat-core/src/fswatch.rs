@@ -39,8 +39,9 @@ pub enum WatchError {
 /// Inodes selected by a set of globs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Expansion {
-    /// Matched files/directories plus the parent directory of every match, so
-    /// a file renamed into a watched directory is attributable via its parent.
+    /// Matched files and directories. Directories matched by a recursive glob
+    /// (for example `dir/**`) are watched, which also catches new entries
+    /// created below them; an exact-file pattern watches only that inode.
     pub inodes: BTreeSet<InodeKey>,
     /// Reverse map used by user space to fill `FileEvent.path` (the kernel
     /// path is best-effort and the watched inode set is refreshed on events).
@@ -244,11 +245,10 @@ fn walk(root: &Path, set: &GlobSet, excludes: Option<&GlobSet>, expansion: &mut 
                 let key = inode_key(&metadata);
                 expansion.inodes.insert(key);
                 expansion.paths.insert(key, path.clone());
-                // Watch the parent directory too: new files created or renamed
-                // into a matched directory have inodes that are not in the set
-                // yet, but the parent is.
-                expansion.inodes.insert(dir_key);
-                expansion.paths.insert(dir_key, dir.clone());
+                // Do not add the parent of a matched file: the LSM fallback
+                // would then match every sibling in that directory for
+                // read/write (and block unrelated files). Recursive globs
+                // already match their directories explicitly.
             }
             if file_type.is_dir() && depth < MAX_DEPTH {
                 stack.push((path, depth + 1));
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_file_pattern_includes_parent_directory() {
+    fn exact_file_pattern_does_not_watch_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let auth = dir.path().join("home/alice/.ssh/authorized_keys");
         write(&auth);
@@ -368,7 +368,7 @@ mod tests {
         let pattern = format!("{}/home/*/.ssh/authorized_keys", dir.path().display());
         let expansion = expand(&[pattern]).unwrap();
         assert!(expansion.inodes.contains(&key(&auth)));
-        assert!(expansion
+        assert!(!expansion
             .inodes
             .contains(&key(&dir.path().join("home/alice/.ssh"))));
     }

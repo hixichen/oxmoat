@@ -2,6 +2,10 @@ apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
   name: container-runtime-sockets
+  annotations:
+    oxmoat.dev/mode: audit
+    oxmoat.dev/severity: high
+    oxmoat.dev/owner: platform-security
 spec:
   lsmhooks:
     - hook: file_open

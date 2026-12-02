@@ -81,6 +81,7 @@ pub enum Route {
     Healthz,
     Readyz,
     Metrics,
+    Ports,
 }
 
 impl Route {
@@ -93,6 +94,7 @@ impl Route {
             "/healthz" => Some(Self::Healthz),
             "/readyz" => Some(Self::Readyz),
             "/metrics" => Some(Self::Metrics),
+            "/ports" => Some(Self::Ports),
             _ => None,
         }
     }

@@ -517,6 +517,17 @@ pub struct AttachPlan {
     /// but blind" state: `/readyz` reports these and readiness fails).
     #[serde(default)]
     pub unavailable: Vec<String>,
+    /// Agent-level mode and per-rule effective modes (DESIGN §16.1). Filled by
+    /// the loader before `/readyz` serves the plan.
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub rule_modes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub policy_modes: BTreeMap<String, String>,
+    /// `(feature, method)` attach attempts that failed.
+    #[serde(default)]
+    pub attach_failures: Vec<(String, String)>,
 }
 
 /// Operator-forced lower rungs (`--attach-override files=kprobe,exec=tp`).
@@ -774,6 +785,10 @@ pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
         downgraded_rules,
         attached: BTreeMap::new(),
         unavailable: Vec::new(),
+        mode: String::new(),
+        rule_modes: BTreeMap::new(),
+        policy_modes: BTreeMap::new(),
+        attach_failures: Vec::new(),
     }
 }
 

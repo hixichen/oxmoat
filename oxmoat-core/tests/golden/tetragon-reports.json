@@ -3,7 +3,7 @@
     "file": "bpf-override.yaml",
     "policy": "bpf-override",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "bpf-override",
       "selectors": [
         {
@@ -20,10 +20,130 @@
     }
   },
   {
+    "file": "container-escape.yaml",
+    "policy": "container-escape",
+    "report": {
+      "mode": "audit",
+      "policy": "container-escape",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "sys_setns",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/0",
+          "scope": "containers",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_unshare",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/1",
+          "scope": "containers",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_mount",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/2",
+          "scope": "containers",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_open_by_handle_at",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/3",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_init_module",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/4",
+          "scope": "containers",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_finit_module",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/5",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_bpf",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/6",
+          "scope": "containers",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_kexec_load",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/7",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_keyctl",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/8",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_userfaultfd",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "container-escape/9",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "security_file_open",
+          "hook_kind": "lsmhook",
+          "ladder": "lsm -> fentry -> kprobe (observe)",
+          "rule": "container-escape/10",
+          "scope": "all",
+          "selector": 0,
+          "target": "file rule [\"read\", \"write\"] on \"security_file_open\""
+        }
+      ]
+    }
+  },
+  {
     "file": "container-paths.yaml",
     "policy": "container-paths",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "container-paths",
       "selectors": [
         {
@@ -43,7 +163,7 @@
     "file": "container-runtime-sockets.yaml",
     "policy": "container-runtime-sockets",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "container-runtime-sockets",
       "selectors": [
         {
@@ -63,7 +183,7 @@
     "file": "k8s-kubeconfig.yaml",
     "policy": "k8s-kubeconfig",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "k8s-kubeconfig",
       "selectors": [
         {
@@ -83,7 +203,7 @@
     "file": "k8s-pki.yaml",
     "policy": "k8s-pki",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "k8s-pki",
       "selectors": [
         {
@@ -103,7 +223,7 @@
     "file": "kernel-module.yaml",
     "policy": "kernel-module",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "kernel-module",
       "selectors": [
         {
@@ -123,7 +243,7 @@
     "file": "kubectl-exec.yaml",
     "policy": "kubectl-exec",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "kubectl-exec",
       "selectors": [
         {
@@ -147,7 +267,7 @@
     "file": "mount-detect.yaml",
     "policy": "mount-detect",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "mount-detect",
       "selectors": [
         {
@@ -167,7 +287,7 @@
     "file": "mount-override.yaml",
     "policy": "mount-override",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "mount-override",
       "selectors": [
         {
@@ -187,7 +307,7 @@
     "file": "ptrace-sigkill.yaml",
     "policy": "ptrace-sigkill",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "ptrace-sigkill",
       "selectors": [
         {
@@ -207,7 +327,7 @@
     "file": "read-only-kubelet.yaml",
     "policy": "read-only-kubelet",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "read-only-kubelet",
       "selectors": [
         {
@@ -227,7 +347,7 @@
     "file": "sensitive-files.yaml",
     "policy": "sensitive-files",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "sensitive-files",
       "selectors": [
         {
@@ -247,7 +367,7 @@
     "file": "serviceaccount-token.yaml",
     "policy": "serviceaccount-token",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "serviceaccount-token",
       "selectors": [
         {
@@ -267,7 +387,7 @@
     "file": "ssh-auth.yaml",
     "policy": "ssh-auth",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "ssh-auth",
       "selectors": [
         {
@@ -287,7 +407,7 @@
     "file": "sshd-config.yaml",
     "policy": "sshd-config",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "sshd-config",
       "selectors": [
         {
@@ -317,7 +437,7 @@
     "file": "unshare-syscall.yaml",
     "policy": "unshare-syscall",
     "report": {
-      "mode": "enforce",
+      "mode": "audit",
       "policy": "unshare-syscall",
       "selectors": [
         {

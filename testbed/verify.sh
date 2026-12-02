@@ -111,6 +111,7 @@ coverage() {
 vm_test_release() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/vm-test.sh; }
 vm_test_static() { OXMOAT_BIN="$STATIC_BIN" ./testbed/vm-test.sh; }
 benign() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/benign.sh; }
+obs_check() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/obs-check.sh; }
 
 run_step fmt fmt
 run_step clippy clippy
@@ -125,7 +126,8 @@ if [ "$SKIP_COVERAGE" != 1 ]; then
   run_step coverage coverage
 fi
 if [ "$QUICK" != 1 ]; then
-  run_step vm-test-release vm_test_release
+  run_step obs-check obs_check
+run_step vm-test-release vm_test_release
   run_step vm-test-static vm_test_static
   run_step benign benign
 fi

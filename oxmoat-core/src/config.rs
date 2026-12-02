@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::detect::container_escape::ContainerEscape;
 use crate::policy::{ContainerExec, Mode, Output, Ssh};
 
 /// The only accepted `apiVersion`.
@@ -67,6 +68,30 @@ pub struct Detectors {
     pub container_exec: Option<ContainerExec>,
     #[serde(default)]
     pub ssh: Option<Ssh>,
+    /// Container-escape signals (DESIGN §21). Enabled by default, observe.
+    #[serde(default)]
+    pub container_escape: Option<ContainerEscape>,
+}
+
+/// Listening-port policy (DESIGN §22).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Ports {
+    #[serde(default)]
+    pub allow: Vec<PortAllow>,
+}
+
+/// One allowed wildcard listener. Omitted fields match anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PortAllow {
+    pub port: u16,
+    #[serde(default)]
+    pub proto: Option<String>,
+    #[serde(default)]
+    pub exe: Option<String>,
+    #[serde(default)]
+    pub addr: Option<String>,
 }
 
 /// The parsed agent configuration document.
@@ -96,6 +121,8 @@ pub struct AgentConfig {
     pub require_enforcement: bool,
     #[serde(default)]
     pub detectors: Detectors,
+    #[serde(default)]
+    pub ports: Ports,
 }
 
 impl AgentConfig {
@@ -163,6 +190,24 @@ impl AgentConfig {
                 )));
             }
         }
+        for (index, entry) in self.ports.allow.iter().enumerate() {
+            if let Some(proto) = &entry.proto {
+                if proto != "tcp" && proto != "udp" {
+                    return Err(invalid(format!(
+                        "ports.allow[{index}].proto must be tcp or udp"
+                    )));
+                }
+            }
+            if entry
+                .exe
+                .as_deref()
+                .is_some_and(|exe| !exe.starts_with('/'))
+            {
+                return Err(invalid(format!(
+                    "ports.allow[{index}].exe must be an absolute path"
+                )));
+            }
+        }
         if let Some(dir) = &self.policies_dir {
             if dir.as_os_str().is_empty() || !dir.to_string_lossy().starts_with('/') {
                 return Err(invalid(format!(
@@ -194,6 +239,8 @@ mod tests {
         assert!(!config.require_enforcement);
         assert!(config.detectors.container_exec.is_none());
         assert!(config.detectors.ssh.is_none());
+        assert!(config.detectors.container_escape.is_none());
+        assert!(config.ports.allow.is_empty());
     }
 
     #[test]
@@ -214,6 +261,12 @@ detectors:
   ssh:
     config: true
     auth: true
+  containerEscape:
+    enabled: true
+ports:
+  allow:
+    - port: 22
+      proto: tcp
 "#,
         );
         assert_eq!(config.mode, Mode::Enforce);
@@ -229,6 +282,8 @@ detectors:
             config.detectors.container_exec.unwrap().action,
             crate::policy::RuleAction::Block
         );
+        assert!(config.detectors.container_escape.unwrap().enabled);
+        assert_eq!(config.ports.allow[0].port, 22);
     }
 
     #[test]

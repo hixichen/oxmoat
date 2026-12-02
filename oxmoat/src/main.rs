@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod attach_probe;
+#[cfg(target_os = "linux")]
+mod baseline;
 mod cli;
 #[cfg(target_os = "linux")]
 mod enrich;
@@ -18,6 +20,10 @@ mod loader;
 mod logging;
 #[cfg(target_os = "linux")]
 mod memory;
+#[cfg(target_os = "linux")]
+mod mode_socket;
+#[cfg(target_os = "linux")]
+mod ports;
 #[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]

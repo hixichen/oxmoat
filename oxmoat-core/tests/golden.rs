@@ -19,6 +19,10 @@ const TETRAGON: &[(&str, &str)] = &[
         include_str!("../../policies/tetragon/bpf-override.yaml"),
     ),
     (
+        "container-escape.yaml",
+        include_str!("../../policies/tetragon/container-escape.yaml"),
+    ),
+    (
         "container-paths.yaml",
         include_str!("../../policies/tetragon/container-paths.yaml"),
     ),
@@ -253,18 +257,90 @@ fn exec_event() -> Event {
     event
 }
 
+fn mode_drift_event() -> Event {
+    let mut event = Event::new(
+        EventKind::ProcessDrift,
+        "golden-host",
+        Process {
+            pid: 900,
+            ppid: 1,
+            tid: None,
+            comm: "bash".to_owned(),
+            exe: Some("/bin/bash".to_owned()),
+            uid: Some(0),
+            gid: Some(0),
+            cmdline: None,
+            cgroup_id: None,
+            pid_ns: None,
+            mnt_ns: None,
+        },
+    );
+    event.ts = "2026-01-01T00:00:02.000Z".to_owned();
+    event.mode = Some(oxmoat_core::policy::Mode::Audit);
+    event.severity = Some(oxmoat_core::event::Severity::High);
+    event.rule = Some("baseline".to_owned());
+    event.detail = Some("process identity outside the baseline".to_owned());
+    event.drift = Some(oxmoat_core::event::DriftInfo {
+        reason: "new_exe".to_owned(),
+        scope: "host".to_owned(),
+        exe: "/bin/bash".to_owned(),
+        parent_exe: None,
+        user: Some(0),
+        container: None,
+    });
+    event
+}
+
+fn escape_event() -> Event {
+    let mut event = mode_drift_event();
+    event.kind = EventKind::ContainerEscape;
+    event.ts = "2026-01-01T00:00:03.000Z".to_owned();
+    event.rule = Some("container-escape".to_owned());
+    event.signal = Some("host_namespace".to_owned());
+    event.detail = Some("setns from a container".to_owned());
+    event.drift = None;
+    event
+}
+
+fn port_event() -> Event {
+    let mut event = mode_drift_event();
+    event.kind = EventKind::PortListen;
+    event.ts = "2026-01-01T00:00:04.000Z".to_owned();
+    event.rule = Some("ports".to_owned());
+    event.drift = None;
+    event.port = Some(oxmoat_core::event::PortInfo {
+        proto: "tcp".to_owned(),
+        family: "v4".to_owned(),
+        addr: "0.0.0.0".to_owned(),
+        port: 8080,
+        exposure: "wildcard".to_owned(),
+        netns: Some("host".to_owned()),
+        allowed: false,
+    });
+    event
+}
+
 #[test]
 fn both_event_formats_are_stable() {
     let file = file_event();
     let exec = exec_event();
+    let drift = mode_drift_event();
+    let escape = escape_event();
+    let port = port_event();
     let actual = serde_json::to_string_pretty(&json!({
         "oxmoat": {
             "file": file,
             "exec": exec,
+            "drift": drift,
+            "escape": escape,
+            "port": port,
         },
         "tetragon": {
             "file": tetragon::render(&file, "golden-node"),
             "exec": tetragon::render(&exec, "golden-node"),
+            "drift": tetragon::render(&drift, "golden-node"),
+            "escape": tetragon::render(&escape, "golden-node"),
+            "port": tetragon::render(&port, "golden-node"),
         },
     }))
     .expect("serializing events");

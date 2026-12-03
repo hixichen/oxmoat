@@ -177,6 +177,19 @@ fn build_ebpf() {
     // `cargo::warning`. Suppress its progress output so a successful build has
     // no warning lines; rustc diagnostics still arrive via `--message-format=json`.
     std::env::set_var("CARGO_TERM_QUIET", "true");
+    // The kernel object must never be instrumented. `cargo llvm-cov` injects
+    // `-C instrument-coverage` through `RUSTC_WRAPPER`, which the nested eBPF
+    // build would inherit (aya-build only unsets RUSTC and
+    // RUSTC_WORKSPACE_WRAPPER); `bpfel-unknown-none` has no profiler runtime,
+    // so the agent crate's coverage run failed to build at all.
+    std::env::remove_var("RUSTC_WRAPPER");
+    let coverage_vars: Vec<String> = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| key.starts_with("__CARGO_LLVM_COV") || key == "CARGO_LLVM_COV")
+        .collect();
+    for key in coverage_vars {
+        std::env::remove_var(key);
+    }
     std::env::set_var("CARGO_TERM_COLOR", "never");
     let manifest_dir = match std::env::var("CARGO_MANIFEST_DIR") {
         Ok(value) => value,

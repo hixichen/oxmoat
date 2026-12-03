@@ -137,9 +137,12 @@ coverage() {
     echo "SKIP: cargo-llvm-cov is not installed (rustup component add llvm-tools-preview; cargo install cargo-llvm-cov)"
     return 0
   fi
-  # Gate: oxmoat-core >= 85 % lines. The agent binary is reported, not gated.
+  # Gate: oxmoat-core >= 85 % lines. The agent binary and the shared types are
+  # reported, not gated on a threshold, but the run itself must succeed: an
+  # `|| true` here hid that the agent's coverage build never worked.
   cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85
-  cargo llvm-cov -p oxmoat --summary-only || true
+  cargo llvm-cov -p oxmoat-common --summary-only
+  cargo llvm-cov -p oxmoat --summary-only
 }
 vm_test_release() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/vm-test.sh; }
 vm_test_static() { OXMOAT_BIN="$STATIC_BIN" ./testbed/vm-test.sh; }

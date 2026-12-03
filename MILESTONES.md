@@ -29,7 +29,7 @@ vm-test suites on all seven test-bed kernels (`testbed/matrix/run-targets.sh`); 
 | M12 | Multi-arch hardening, 64-bit only (x86_64 + aarch64), 32-bit guard, CI deadlines | Done | `e8a00c7` | 2026-12-02 |
 | M13 | Real CO-RE in C: exec, file, syscall programs; one merged BPF object, no pins | Done | `66624c1` | 2026-12-02 |
 | M14 | gVisor runtime monitoring source (seccheck remote sink, like Falco) | Done | `58d53ea` | 2026-12-02 |
-| M15 | Firecracker jailer escape detection | Done | — | 2026-12-02 |
+| M15 | Firecracker jailer escape detection | Done | `77d9495` | 2026-12-02 |
 
 M0–M6 and M3.5 landed together in the initial commit. M14 and M13 were swapped from the
 original order at the user's request.
@@ -93,7 +93,7 @@ x86_64 CI fully green at `96c78c9`: the C programs load on the runner's kernel 7
 Follow-up `e0fac84`: the watched-inode scan walked far beyond its patterns (19 s of a 35 s
 startup on the x86 CI runner); now bounded, and event-triggered rescans are rate-limited.
 
-### M15 (pending commit)
+### M15 (`77d9495`)
 
 - Ten detector signals (`F1`…`F10`) plus a jailer-config finding; `firecracker_escape` in both
   event formats; `oxmoat firecracker list`; `/readyz` + four metrics.

@@ -189,9 +189,16 @@ jobs:
           set +e
           set -uo pipefail
           bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
+          : >/tmp/vm-test.log
+          # If this step's own shell is signalled (exit 143 with no other
+          # annotation was seen once), still publish the tail of the log.
+          log_tail() { grep -v '^{' /tmp/vm-test.log | tail -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}'; }
+          trap 'echo "::error title=vm-test step got SIGTERM::$(log_tail)"; exit 143' TERM
           # A hang must surface as a failure with a readable reason: check-run
-          # annotations are public, raw job logs are not.
-          timeout -k 30 40m sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" \
+          # annotations are public, raw job logs are not. `setsid` puts the
+          # suite in its own session, so no group-wide signal from a scenario
+          # can reach this shell.
+          timeout -k 30 40m setsid sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" \
             ./testbed/vm-test.sh 2>&1 | tee /tmp/vm-test.log
           rc=${PIPESTATUS[0]}
           slow=$(grep -F 'slow startup' /tmp/vm-test.log | head -25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')

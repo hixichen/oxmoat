@@ -105,20 +105,24 @@ SUITE=0 testbed/matrix/run-targets.sh  # boot + doctor + verifier report only
 in the VM, and writes per-kernel `host.txt`, `doctor.txt`, `load-all.txt`, `suite.log` plus
 `summary.tsv` to `$OUT`. `summary.tsv` counts PASS, SKIP and FAIL separately.
 
-M13 results (static binary, `testbed/matrix/run-targets.sh`; `doctor --load-all` count includes the
-five cgroup programs, 11 fmod_ret programs where they attach, and the four
-`c:oxmoat_exec_*` CO-RE programs):
+M15 results (static binary, full suites; `doctor --load-all` was `ok` on every target).
+History per milestone, including per-target verifier maxima: [MILESTONES.md](../MILESTONES.md)
+and DESIGN §19.1.
 
-| Target | kernel | loaded / skipped / failed | max processed insns | vm-test PASS/SKIP/FAIL |
-|---|---|---|---|---|
-| ubuntu22-5.15 | 5.15.0 | 21 / 21 / 0 | not exposed before 5.16 | 33 / 21 / 0 |
-| debian12-6.1 | 6.1.0 | 21 / 21 / 0 | 474,510 (47.5 %) | 33 / 21 / 0 |
-| ubuntu24-6.8 | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
-| ubuntu24-6.8-nolsm | 6.8.0 | 41 / 11 / 0 | 258,393 (25.8 %) | 43 / 11 / 0 |
-| rocky10-6.12 | 6.12.0 | 51 / 1 / 0 | 354,124 (35.4 %) | 51 / 3 / 0 |
-| al2023-6.18 | 6.18.62 | 52 / 0 / 0 | 386,478 (38.6 %) | 52 / 2 / 0 |
-| ubuntu26-7.0 | 7.0.0 | 41 / 11 / 0 | 389,920 (39.0 %) | 43 / 11 / 0 |
-| 6.8 dev VM (release + static) | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
+| Target | kernel | vm-test PASS / SKIP / FAIL |
+|---|---|---|
+| ubuntu22-5.15 | 5.15.0-204 | 36 / 26 / 0 |
+| debian12-6.1 | 6.1.0-57 | 36 / 26 / 0 |
+| ubuntu24-6.8 | 6.8.0-151 | 60 / 2 / 0 |
+| ubuntu24-6.8-nolsm | 6.8.0-151 | 46 / 16 / 0 |
+| rocky10-6.12 | 6.12.0-264 | 55 / 7 / 0 |
+| al2023-6.18 | 6.18.62 | 58 / 4 / 0 |
+| ubuntu26-7.0 | 7.0.0-44 | 59 / 3 / 0 |
+
+On 6.8 the agent loads 54 programs with at most 258,393 processed instructions (25.8 % of the
+verifier budget). The fake-VMM `firecracker` scenario needs a C compiler, which the static
+target images lack, so it SKIPs there and runs in the dev VM and `verify.sh`, and on x86_64 CI when its prerequisites are present (the CI scenario notice lists every SKIP);
+`firecracker-real` needs `/dev/kvm` and runs on `oxmoat-fc`.
 
 The `gvisor` scenario PASSes where the pinned `runsc` platform runs and SKIPs with
 runsc's own error otherwise; it never changes the host kernel or installs runsc.
@@ -170,6 +174,11 @@ the static binary run every scenario.
 | `cgroup-enforcement` | cgroup v2 egress deny (connect on a loopback port) and device deny (a temp `char 1:3` node) for a process moved into a temp cgroup; sampled `egress`/`device` events; detach after SIGINT; passes on LSM-less kernels; no cgroup/temp file left |
 | `preflight-compare` | (inside `testbed/matrix/run.sh`) every `expect feature=1` from `preflight.sh` has `[ok] feature` in `doctor`; summary.tsv has a `preflight` column |
 | `gvisor` | M14: downloads the pinned `runsc` release into a mktemp dir (sha512), starts the agent with `--gvisor-socket`, runs a workload that execs `cat`, opens a watched path, connects to loopback and ptraces; asserts `source=gvisor` events and that the inner exec is absent from host eBPF events; SKIPs with the runsc error when the kernel cannot run a platform |
+| `container-paths-enforce` | the `container-paths` checks in enforce mode: truncated paths and bind-mounted files never block |
+| `no-pin` | M13: the agent shares maps through one statically linked ELF; no `/sys/fs/bpf/oxmoat*` exists while it runs or after a SIGKILL that skips cleanup |
+| `compat-noise` | io_uring task work sets x86 `TIF_NOTIFY_SIGNAL` (flags bit 17); a 64-bit task doing it produces zero `compat_syscall` events and is never killed in enforce mode |
+| `memory` | M8.5 budget: VmRSS plus summed map memlock, idle and after an event storm; fails above 256 MiB, warns above 64 MiB |
+| `firecracker-real` | M15: real Firecracker v1.17.0 under the real pinned jailer boots a busybox initramfs (from the jail root and from a bind-mounted directory) with zero findings; `--no-seccomp` produces F7. SKIPs without `/dev/kvm` (runs on `oxmoat-fc`) |
 | `fault-*` | L8: SIGKILL mid-enforce, one-page ring-buffer overflow (drops counted), simulated missing LSM/BTF/ring buffer, unreadable policy, occupied port, sink write error → fail open (or refuse cleanly), WARN/metric, no leaked program |
 
 ## Reading a failure
@@ -181,6 +190,17 @@ Each scenario prints its PASS line with the directory that holds its evidence:
   `"message":"stats"`, `"health and metrics endpoint listening"`, and the
   attach plan line.
 - `.log.pid` — the agent pid used to deliver `SIGINT`.
+
+On a FAIL, `fail_scenario` prints `[name] FAIL: reason`, then one plain line per recorded event
+(`  ev: kind op=… path=… action=… src=…`), then the raw JSON. Every agent start prints
+`agent started in N ms`; a start over 5 s also prints the slow phases
+(`slow startup: +Xs before <log message>`). CI turns the FAIL lines, the slow-startup lines and
+the non-JSON tail into check-run annotations (they are public; raw job logs are not).
+
+Useful knobs: `OXMOAT_VMTEST_ONLY="name1 name2"` runs only those scenarios;
+`OXMOAT_STARTUP_SECS` (default 60) is the agent startup deadline; `OXMOAT_SCENARIO_TIMEOUT`
+(default 300) the per-scenario watchdog; `OXMOAT_STRESS=1` enables the 5-minute stress run;
+`OXMOAT_BIN` selects the agent binary (required under `sudo`, where `cargo` is not on `PATH`).
 
 `testbed/verify.sh` keeps one log per step under the `/tmp/oxmoat-verify.*`
 directory it prints in the summary. A failed step's last 30 lines are echoed.

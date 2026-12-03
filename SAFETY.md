@@ -99,7 +99,7 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | cgroup egress/device rules deny only what the config names | `AgentConfig` requires an absolute `egress.cgroup`/`devices.cgroup` when rules exist (`cgroup::compile` rejects a missing or relative path; there is no root-cgroup default). Scope is per cgroup; the host's own traffic is untouched. |
 | a mode switch cannot change what a record says | `header_flags::ENFORCED_RULE` is set by the kernel at decision time; user space does not infer the mode from its current state, so a blocked read followed by `mode set audit` still reports `enforce` (vm-test race in `obs-check`). |
 | Firecracker detectors fire on escapes and not on a real VMM | vm-test `firecracker` (real jailer + fake exec: F1–F10 once, benign 0) and `firecracker-real` on `oxmoat-fc` (real Firecracker boot: 0 findings, seccomp 2 on every thread; `--no-seccomp` → F7); `cargo test -p oxmoat-core firecracker::` and the `firecracker` proptest/fuzz target |
-| the test suite itself cannot damage the host | `testbed/vm-test.sh` refuses to run if real `/etc/kubernetes/pki` exists, deletes only `mktemp` dirs under `/tmp/oxmoat-*` via `safe_rm_rf` (no mounts below, `--one-file-system`), never bind-mounts host system directories |
+| the test suite itself cannot damage the host | `testbed/vm-test.sh` refuses to run if real `/etc/kubernetes/pki` exists, deletes only `mktemp` dirs under `/tmp/oxmoat-*` via `safe_rm_rf` (no mounts below, `--one-file-system`), never bind-mounts host system directories, and moves a process between cgroups only after validating it is the test's own process (numeric pid > 1, expected comm and uid: an unvalidated write once moved host PID 1 out of `init.scope`) |
 
 Verifier report on the 6.8 baseline (`sudo oxmoat doctor --load-all`,
 54 program variants — the Rust main object including the five cgroup programs, the 11
@@ -115,7 +115,7 @@ attaching):
 | max jited size | 19,360 B | — |
 | max translated (xlated) size | 30,200 B | — |
 
-Matrix (`testbed/matrix/run-targets.sh`, static binary, M13 part 2 `doctor --load-all`; counts
+Matrix, measured at M13 (`testbed/matrix/run-targets.sh`, static binary, `doctor --load-all`; counts
 include the five cgroup programs and the CO-RE C programs): Ubuntu 22.04 5.15
 21 loaded / 21 skipped / 0 failed (no `verified_insns` before 5.16; C kprobe/tp load), full
 vm-test 34/22/0; Debian 12 6.1 21/21/0, max 195,853 (19.6 %), full vm-test 34/22/0;
@@ -125,6 +125,9 @@ max 386,470 (38.6 %); Ubuntu 26.04 7.0 41/11/0, max 389,920 (39.0 %). Every targ
 most 39.0 % of the 1M-instruction budget. Kernels before 5.16 do not expose `verified_insns`,
 so 5.15 reports no count. Every SKIP names the missing capability; there are no unexpected
 load failures. The dev VM's 6.8 runs the full suite with both release and static binaries (56/0/0 each).
+At M15 every target still loads every planned program (`load_all ok` on all seven; 54 programs
+on 6.8, max 258,393 processed instructions); current per-target suite results are in
+[MILESTONES.md](MILESTONES.md).
 
 The instruction count comes from `bpf_prog_info.verified_insns` (kernel ≥5.16);
 `oxmoat-core::verifier` also parses the verifier log's `processed N insns
@@ -171,7 +174,8 @@ expose it; the kernel's 512 B limit remains the hard bound.
 - On 5.15 the kernel prints a one-time `WARNING: ... trace type BPF program uses run-time
   allocation` stack trace at load, because tracing programs reference `BPF_F_NO_PREALLOC` hash maps.
   Oxmoat's programs only *look up* those maps (no in-kernel allocation), so this is noise, not a
-  hazard — but it alarms operators; TODO: preallocate those maps on kernels < 6.1.
+  hazard — but it alarms operators. Known limitation, not yet fixed: preallocating those maps on
+  kernels < 6.1 would remove the warning (tracked in [MILESTONES.md](MILESTONES.md) open items).
 - `path_chmod` events carry `(dev, ino)`; user space resolves the path from the watched-inode map
   instead of the kernel calling `bpf_d_path` (not legal outside sleepable hooks on 6.3–6.7).
 - Verified end-to-end (full vm-test suite): 6.8 aarch64 (Ubuntu 24.04), with and without BPF LSM;

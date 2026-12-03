@@ -27,6 +27,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                 # core + common + agent unit tests (any OS)
 cargo run -p oxmoat -- policy check policies/default.yaml
+# x86_64 codegen (Rust + the x86 C object); must fail only at the final Linux link:
+cargo build -p oxmoat --target x86_64-unknown-linux-gnu
 ```
 blaze only targets the native host (and wasm64): it cannot build the `bpfel-unknown-none`
 eBPF object, cross/musl binaries or release artifacts. Those, clippy and CI always use cargo.
@@ -75,3 +77,14 @@ Work through DESIGN.md §13 in order, one milestone per commit. Each milestone m
 `cargo fmt --check`, `cargo clippy` and `cargo test --workspace` green on macOS.
 `MILESTONES.md` tracks status, commit, verification results and open items for every
 milestone: update it in the same commit that lands a milestone or changes its status.
+
+## Skills
+Project skills live in `.claude/skills/` (Claude Code and omp both load them):
+`oxmoat-rust` for user-space Rust, `oxmoat-ebpf` for the kernel programs (Rust and C).
+They hold the coding rules and the regressions behind them; read the matching one before
+changing that kind of code.
+
+## Coverage
+`testbed/verify.sh` gates `oxmoat-core` at ≥ 85 % lines and reports `oxmoat-common` and
+`oxmoat` (unit tests only; the agent's kernel-facing code is covered by vm-test scenarios,
+which cargo coverage does not count).

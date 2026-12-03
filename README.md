@@ -6,7 +6,9 @@ See every syscall. Block the ones that matter.
 Oxmoat is a node agent built on [Aya](https://aya-rs.dev) (pure-Rust eBPF). It watches
 security-relevant kernel activity and can block it using BPF LSM.
 
-> Status: early development (design v0.1). See [DESIGN.md](DESIGN.md).
+> Status: milestones M0–M15 are implemented and verified on seven kernels (5.15–7.0) and x86_64
+> CI; not yet released. Design: [DESIGN.md](DESIGN.md). Progress and test results:
+> [MILESTONES.md](MILESTONES.md).
 
 ## Features
 
@@ -25,6 +27,7 @@ security-relevant kernel activity and can block it using BPF LSM.
 | Per-container egress deny by CIDR/port and device deny, without BPF LSM (`AgentConfig egress:`/`devices:`) | ✅ sampled events + counters | ✅ (`cgroup/connect*`, `sendmsg*`, `cgroup/dev`) |
 | 32-bit compat syscall guard (`builtin-no-32bit`: one `compat_syscall` event; no 32-bit model) | ✅ | ✅ SIGKILL from `sys_enter`; an attached LSM/fmod_ret hook also denies the operation |
 | gVisor sandboxes (`runsc` seccheck remote sink): exec/file/network/syscall points, same policy rules and detectors | ✅ (audit only) | — inside gVisor; `would_block` + `reason: gvisor_async` (DESIGN §26) |
+| Firecracker jailer escape (exec, files outside the jail, namespace/mount and dangerous syscalls, seccomp off/SIGSYS, cgroup/namespace drift, host tampering) | ✅ `firecracker_escape` | ✅ exec/file deny (LSM), namespace syscalls SIGKILL (DESIGN §27) |
 
 Enforcement defaults to **audit mode** (`would_block: true` in events). It is switched on per rule or globally.
 
@@ -56,24 +59,30 @@ checked-in reference `vmlinux.h` headers make the build hermetic; regenerate the
 Supported: **x86_64 and aarch64, 64-bit only** (little-endian). Other
 architectures are refused at startup.
 
-Kernel matrix (`testbed/matrix/run-targets.sh`, aarch64, real distro/cloud kernels):
+Full vm-test suite per kernel (`testbed/matrix/run-targets.sh`, aarch64, real distro/cloud
+kernels) at M15. Pass / skip / fail; skips are capability-aware and print their reason:
 
-| Target | Status |
-|---|---|
-| Ubuntu 24.04 (6.8, `lsm=bpf`) | full end-to-end suite **54/0/0** with both binaries; 52/52 programs verify (max 258,401, 25.8 %) |
-| Ubuntu 24.04 (6.8, no `lsm=bpf`) | **43 PASS / 11 SKIP / 0 FAIL** (`enforce-fmod-ret` and `cgroup-enforcement` PASS); 41/11/0 programs |
-| Debian 12 (6.1) | LSM/fentry/fmod_ret load but cannot attach (ENOTSUPP); the try-attach probe selects kprobe file hooks, `attach-coverage` proves file/exec/syscall events, blocking rules are downgraded. **33 / 21 / 0**, max 474,510 (47.5 %) |
-| Ubuntu 22.04 (5.15) | no BPF trampolines: kprobe/tracepoint paths, **33 PASS / 21 SKIP / 0 FAIL**; 21/21/0 programs |
-| Rocky 10 (6.12) | **51 PASS / 3 SKIP / 0 FAIL** (no `override_return`, no sshpass) |
-| Amazon Linux 2023 (6.18) | **52 PASS / 2 SKIP / 0 FAIL** (image has no podman/sshpass); cgroup egress enforced, device link not invoked (SKIP with reason) |
-| Ubuntu 26.04 (7.0) | no `lsm=bpf`: **43 PASS / 11 SKIP / 0 FAIL**, observe via fentry/kprobe, cgroup egress PASS |
-| x86_64 | CI `e2e (x86_64)` job (real x86_64 runner): static build, `doctor`, `doctor --load-all`, capability-aware vm-test and the `32-bit syscall guard` step (killed in enforce with `action: killed`, alerted in audit; SKIP when the kernel lacks compat) |
+| Target | Pass / Skip / Fail | Notes |
+|---|---|---|
+| Ubuntu 22.04 (5.15) | 36 / 26 / 0 | no BPF trampolines on arm64 < 6.0: kprobe/tracepoint paths |
+| Debian 12 (6.1) | 36 / 26 / 0 | LSM/fentry load but cannot attach; the attach probe selects kprobe hooks |
+| Ubuntu 24.04 (6.8, `lsm=bpf`) | 60 / 2 / 0 | full LSM enforcement |
+| Ubuntu 24.04 (6.8, no `lsm=bpf`) | 46 / 16 / 0 | file/exec enforcement via `fmod_ret`, cgroup egress/device |
+| Rocky 10 (6.12) | 55 / 7 / 0 | no `override_return`, no sshpass |
+| Amazon Linux 2023 (6.18) | 58 / 4 / 0 | no podman/sshpass in the image |
+| Ubuntu 26.04 (7.0) | 59 / 3 / 0 | |
+| x86_64 (CI `e2e (x86_64)`) | green | static build, `doctor --load-all`, vm-test, and the 32-bit guard: `int 0x80` killed in enforce, alerted in audit |
+
+History per milestone: [MILESTONES.md](MILESTONES.md). The real-Firecracker scenario runs on a
+nested-KVM VM (`oxmoat-fc`); the fake-VMM `firecracker` scenario needs a C compiler and runs in the
+dev VM and `verify.sh`, and on x86_64 CI when its prerequisites are present (the CI scenario
+notice lists every SKIP).
 
 The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
 reports the degraded feature, so these are coverage limits, not stability risks (see
 [SAFETY.md](SAFETY.md)). The CO-RE C programs (exec, file, syscall) load on every target (LSM/fentry
-variants are probe-skipped where trampolines are missing); `doctor --load-all` reports them as
-`c:oxmoat_exec_*` with 490–681 processed instructions.
+variants are probe-skipped where trampolines are missing); `doctor --load-all` loads all 54
+program variants with at most 258,393 processed instructions (25.8 % of the verifier budget).
 
 Memory (6.8, 4 CPUs, measured, flat under load): **13.1 MiB user RSS + 3.0 MiB kernel BPF maps =
 16.1 MiB** for the static binary, and **45.2 + 3.0 = 48.2 MiB** for the glibc build (glibc retains
@@ -83,29 +92,32 @@ that limit). Details: [MEMORY.md](MEMORY.md).
 
 ## Roadmap
 
-Designed in [DESIGN.md](DESIGN.md); milestones through M12 are implemented:
-- **M9 (done)** Tetragon `TracingPolicy`-compatible policies and translation report (§15), Tetragon
-  event format, `AgentConfig`, policy directories, and the per-rule enforcement ladder with
-  `fmod_ret` so file blocking works without `lsm=bpf` (§16).
-- **M10 (done)** comprehensive tests: property, fuzz, golden, fault injection, false-positive,
-  performance, soak, kernel matrix, coverage, 32-bit syscall guard (§12.1).
-- **M11 (done)** process snapshot & drift (§20), container-escape detection (§21), listening-port
-  monitoring (§22), and per-rule audit ↔ enforce switching over `/run/oxmoat.sock` with a
-  promotion report (§16.1). Observability contract: [OBSERVABILITY.md](OBSERVABILITY.md).
-- **M12 (done)** 64-bit-only targets (x86_64/aarch64) with one blunt 32-bit syscall guard instead of compat tables (§23), footprint
-  budget and hot-path cuts, cgroup egress/device enforcement for hosts without BPF LSM,
-  `testbed/preflight.sh`, and the opt-in Tetragon comparison (§24).
-- **M13 (done)** real CO-RE in C for the struct-walking exec programs
-  (`oxmoat-ebpf-c`, §25): clang/`preserve_access_index` relocations, shared maps, `--btf`,
-  ABI drift test. File/syscall/fmod_ret stay on the Rust path.
+Designed in [DESIGN.md](DESIGN.md) §13; status, commits and test results per milestone are in
+[MILESTONES.md](MILESTONES.md). Implemented:
+- **M0–M6** policy engine, exec/process tracking, file and syscall monitoring, enforcement,
+  container paths, SSH auth; **M3.5** capability probing and attach fallback (§14).
+- **M7–M8.5** packaging (static musl, systemd, container image, Helm), operability
+  (health/metrics/logs, test bed), kernel matrix 5.15–7.0 and the memory budget.
+- **M9** Tetragon `TracingPolicy` compatibility and the `fmod_ret` enforcement ladder (§15–16).
+- **M10** test layers L2–L11 (property, fuzz, golden, fault, perf, soak, coverage).
+- **M11** process drift, container escape, listening ports, per-rule modes (§16.1, §20–22).
+- **M12** 64-bit only (x86_64/aarch64) with one 32-bit syscall guard, footprint cuts, cgroup
+  egress/device enforcement (§23–24).
+- **M13** every struct-walking program (exec, file, syscall) in CO-RE C, linked into one BPF
+  object with the Rust programs; no bpffs pins (§25).
+- **M14** gVisor runtime monitoring through the seccheck remote sink (§26).
+- **M15** Firecracker jailer escape detection (§27).
 
 ## Build
 
 ```bash
 rustup toolchain install nightly --component rust-src
 cargo install bpf-linker            # 0.13.0; CI downloads the pinned prebuilt instead
-sudo apt-get install -y clang llvm bpftool  # CO-RE C objects + static link (DESIGN §25)
-cargo build --release               # builds both eBPF objects and embeds them in the agent
+sudo apt-get install -y clang llvm linux-tools-generic  # CO-RE C objects + bpftool (DESIGN §25)
+# Ubuntu has no `bpftool` package; point the build at the linux-tools copy if the
+# /usr/sbin/bpftool wrapper does not match the running kernel:
+export BPFTOOL="$(ls /usr/lib/linux-tools/*/bpftool | sort -V | tail -1)"
+cargo build --release               # builds the Rust and C eBPF objects and embeds them
 ```
 
 Fully static musl binaries (eBPF object embedded, `.BTF` retained for verifier logs):
@@ -125,6 +137,8 @@ On macOS (or any non-Linux machine), only the platform-independent crates build:
 ```bash
 cargo test -p oxmoat-core -p oxmoat-common
 cargo run -p oxmoat -- policy check policies/default.yaml
+# x86_64 codegen check (Rust + the x86 C object); fails only at the final Linux link:
+cargo build -p oxmoat --target x86_64-unknown-linux-gnu
 ```
 
 ## Testing
@@ -145,6 +159,7 @@ sudo testbed/soak.sh 15                                  # L10
 testbed/matrix/run.sh                                    # L11 (7 kernels)
 MATRIX_VM=oxmoat-debian12 testbed/matrix/run.sh current  # distro kernels
 testbed/check-matrix.sh                                  # feature ID coverage
+sudo oxmoat selftest bpf                                 # BPF_PROG_TEST_RUN cases for the C programs
 cargo llvm-cov -p oxmoat-core --summary-only --fail-under-lines 85
 ```
 
@@ -261,6 +276,18 @@ because the remote sink is asynchronous: a matching block rule records
 must use gVisor's own seccomp/`runsc` options. The source is off unless
 `--gvisor-socket` (or `gvisor.enabled: true` in the AgentConfig) is set.
 See DESIGN §26 and `deploy/gvisor/`.
+
+### Firecracker hosts
+
+Oxmoat detects jailer escapes without configuration changes on a node that
+runs Firecracker. The default `firecracker:` section watches `/srv/jailer`
+(configurable with `chrootBaseDirs`) and recognises the jail from the pivoted
+root in `/proc/<pid>/mountinfo`, the `--id` argv, and the namespace/uid drop.
+`oxmoat firecracker list [--json]` shows live jails and their per-thread
+seccomp state; `/readyz` and `/metrics` expose the same. F1 (exec), F3 (file
+access outside the jail root) and F5 (namespace/root change) can enforce on
+kernels with BPF LSM; everything else is audit-only. See DESIGN.md §27 and
+SAFETY.md for the exact limits.
 
 ### Install with Helm
 
@@ -430,7 +457,8 @@ Events are written as JSON Lines:
 | Crate | Purpose |
 |---|---|
 | `oxmoat-common` | `no_std` types shared between the kernel and user space |
-| `oxmoat-ebpf` | eBPF programs (tracepoints, LSM, kprobes, uprobes) |
+| `oxmoat-ebpf` | Rust eBPF programs: fork/exit tracepoints, kprobe override rung, libpam uprobes, cgroup egress/device |
+| `oxmoat-ebpf-c` | CO-RE C programs: exec, file and syscall hooks (LSM/fentry/kprobe/tracepoint variants), statically linked with the Rust object |
 | `oxmoat-ebpf-fmod` | `fmod_ret/security_*` variants loaded by the raw BPF syscall loader |
 | `oxmoat-core` | Platform-independent logic: policy, decoding, detectors, gVisor wire/event mapping |
 | `oxmoat` | Agent and CLI (including the gVisor `SOCK_SEQPACKET` listener) |
@@ -444,15 +472,3 @@ argument is [SAFETY.md](SAFETY.md).
 ## License
 
 Dual-licensed: the user-space code is Apache-2.0 or MIT; the eBPF programs are GPL-2.0, which the kernel requires for LSM and helper access.
-
-## Firecracker hosts
-
-Oxmoat detects jailer escapes without configuration changes on a node that
-runs Firecracker. The default `firecracker:` section watches `/srv/jailer`
-(configurable with `chrootBaseDirs`) and recognises the jail from the pivoted
-root in `/proc/<pid>/mountinfo`, the `--id` argv, and the namespace/uid drop.
-`oxmoat firecracker list [--json]` shows live jails and their per-thread
-seccomp state; `/readyz` and `/metrics` expose the same. F1 (exec), F3 (file
-access outside the jail root) and F5 (namespace/root change) can enforce on
-kernels with BPF LSM; everything else is audit-only. See DESIGN.md §27 and
-SAFETY.md for the exact limits.

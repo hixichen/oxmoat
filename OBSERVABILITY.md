@@ -57,7 +57,7 @@ executed file, and the pre-exec comm is `previous_comm`.
 | `agent` `capabilities` | `message.capabilities`, `message.plan` |
 | `agent` `mode_switch` | `message` with `scope`, `policy`, `old`, `new`, `mask`, peers |
 | `agent` `break_glass` | `message`, `reason=break_glass`, `mode: "audit"` |
-| `agent` `stopped` | `message` JSON with `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` |
+| `agent` `stopped` | `message` JSON with `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached`. On SIGINT the pump first drains every record the kernel already emitted, then writes a final `agent` stats event, then `stopped`, so a kill or block that happened just before shutdown is never lost |
 | `container` (gVisor) | `op: start`, `container{id,runtime:gvisor}`, `path` (cwd), `gvisor.point` |
 | `process` (gVisor) | `op: clone\|fork`, `process`, `detail`, `gvisor.point` |
 | `network` (gVisor) | `op: connect\|bind\|listen\|accept\|socket\|socketpair`, `net{family,proto,addr,port}`, `syscall` |

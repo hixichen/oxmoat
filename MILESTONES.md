@@ -64,7 +64,13 @@ original order at the user's request.
 
 Post-push CI fixes: `e70c92f` (bpftool from linux-tools), `1481deb` (x86 inline asm syntax),
 `fbf7d57` (sshd on runners), `3cf9be0`/`db69a05` (readable CI failure annotations),
-`91dddd6`/`891b3cd` (startup waits), `5a0aa32` (32-bit enforce check).
+`91dddd6`/`891b3cd` (startup waits), `5a0aa32` (32-bit enforce check), `79263c4` (agent
+drains the ring buffer before stopping: kill records were lost on SIGINT), `96c78c9`
+(`sys_enter` attached whenever the 32-bit guard can fire, so audit mode alerts).
+
+x86_64 CI fully green at `96c78c9`: the C programs load on the runner's kernel 7.0, the
+`[kill]` scenario passes, and `testbed/x86_64-compat.sh` shows `int 0x80` SIGKILLed with an
+`action: killed` event in enforce mode and the ptrace (nr 26) alert in audit mode.
 
 ### M14 (`58d53ea`)
 - Fuzzing of the wire decoder: 392,983 runs, 0 crashes. 20 concurrent fake sandboxes at
@@ -91,7 +97,6 @@ startup on the x86 CI runner); now bounded, and event-triggered rescans are rate
 
 | Item | Milestone | Notes |
 |---|---|---|
-| x86_64 CI e2e fully green | M13 | The 32-bit guard kill is proven on x86 (`[kill]` PASS, helper SIGKILLed); last check fixed in `5a0aa32`, awaiting CI. |
 | gVisor socket parent directory permissions | M14 | A pre-existing socket directory's mode is not checked. Low risk: `bind` refuses existing paths. |
 | No-LSM coverage on 7.0 | test bed | ubuntu26 auto-updated to 7.0.0-44 with BPF LSM active; no-LSM is now covered by ubuntu24-6.8-nolsm only. |
 | Fuzz corpus in git history | M10 | Rewriting history needs a force push and the owner's consent. |

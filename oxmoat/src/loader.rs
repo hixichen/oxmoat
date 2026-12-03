@@ -1250,17 +1250,11 @@ fn run_pump(
         stats_interval,
     } = options;
     loop {
-        if shutdown.load(Ordering::SeqCst) {
-            let (events, drops, would_block) = telemetry.summary();
-            handler.stopped(
-                started.elapsed().as_secs(),
-                "SIGINT",
-                events,
-                drops,
-                would_block,
-            )?;
-            return Ok(());
-        }
+        // Read the flag before draining: everything the kernel emitted before
+        // SIGINT is handled by this pass, then the pump stops. Returning
+        // before the drain lost the last records, e.g. the kill record of a
+        // task that died just before the agent was stopped.
+        let stopping = shutdown.load(Ordering::SeqCst);
         telemetry.tick();
         // SIGUSR1 flips the flag; report exactly one WARN + agent event. The
         // per-record `break_glass` marker comes from the kernel header flag.
@@ -1321,6 +1315,20 @@ fn run_pump(
                     return Err(err);
                 }
             }
+        }
+        if stopping {
+            // Final counters: a run shorter than the first stats interval
+            // still reports them.
+            handler.report_stats(read_stats(&stats_map))?;
+            let (events, drops, would_block) = telemetry.summary();
+            handler.stopped(
+                started.elapsed().as_secs(),
+                "SIGINT",
+                events,
+                drops,
+                would_block,
+            )?;
+            return Ok(());
         }
         if last_kernel.elapsed() >= Duration::from_secs(1) {
             handler.publish_stats(read_stats(&stats_map));

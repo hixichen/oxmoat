@@ -73,6 +73,26 @@ original order at the user's request.
 
 ## Verification records
 
+### Post-0.2.0 hardening (`7994418` and the leak-check fix after it)
+rustix instead of libc FFI, `bpf_sys`, explicit struct padding, kernel-stability checks
+(`churn`, kernel log + taint), capability-only container scenario, standard Helm chart.
+
+| Check | Result |
+|---|---|
+| CI on `7994418` | all 8 jobs green (incl. new helm job, x86_64 e2e, container image) |
+| `testbed/verify.sh` (dev VM, 6.8) | 17/17 PASS |
+| Full suites + 5-minute stress, seven targets | all pass after the test-bed fix below; RSS flat 12.8–13.9 MB |
+| `churn` (25 cycles, 5 by SIGKILL) | PASS on all seven kernels; no programs or maps left, log and taint clean |
+
+The first seven-kernel run reported two false leaks; both were test-bed bugs, not agent leaks:
+- ubuntu26 (systemd 258): systemd's `restrict_filesystems` LSM program and networkd's
+  `sysctl_monitor` were loaded mid-suite. The leak checks now ignore objects held open by a
+  process other than the agent (`bpftool -j ... show` holder pids).
+- rocky10 / al2023: the `libbpf_global` / `libbpf_det_bind` maps were bpftool's own libbpf
+  feature probes, created with fresh ids by every snapshot. Maps named `libbpf_*` / `pid_iter*`
+  are ignored; failures now print the id and name of every surviving map.
+
+
 ### M12 (`e8a00c7`)
 - Event mode follows the kernel verdict; obs-check on all targets; vm-test deadlines
   everywhere; supported targets are exactly x86_64 and aarch64, 64-bit little-endian.

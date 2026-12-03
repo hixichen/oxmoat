@@ -393,19 +393,31 @@ skip_unless() {
 
 # Programs as "id name"; systemd/podman cgroup programs (sd_*) are loaded when
 # a unit/container starts and are not the agent's (filtered from leak checks).
-bpf_prog_entries() {
+# "id name" for every BPF object of a kind (prog|map) that no process other than
+# the agent holds open. A system service can load programs and maps mid-suite
+# (systemd's RestrictFileSystems= LSM program, systemd-networkd's
+# sysctl_monitor, their maps); those stay held by the service, while an object
+# the agent leaked would have no holder or an oxmoat one. Holder pids need a
+# bpftool built with skeletons; without them only the name filters apply.
+bpf_object_entries() {
   command -v bpftool >/dev/null 2>&1 || return 0
   # A kernel/VM without bpftool access must not abort the suite under pipefail;
   # the leak check then simply has no baseline (and says so).
-  $SUDO bpftool prog list 2>/dev/null | awk '
-    /^[0-9]+:/ {
-      id = $1
-      sub(":", "", id)
-      name = ""
-      for (i = 1; i <= NF; i++) if ($i == "name") name = $(i + 1)
-      print id, name
-    }' | sort -n || true
+  if ! command -v jq >/dev/null 2>&1; then
+    $SUDO bpftool "$1" list 2>/dev/null | awk '
+      /^[0-9]+:/ {
+        id = $1; sub(":", "", id); name = ""
+        for (i = 1; i <= NF; i++) if ($i == "name") name = $(i + 1)
+        print id, name
+      }' | sort -n || true
+    return 0
+  fi
+  $SUDO bpftool -j "$1" show 2>/dev/null | jq -r '
+    .[] | select([(.pids // [])[] | select(.comm != "oxmoat")] | length == 0)
+    | "\(.id) \(.name // "")"' 2>/dev/null | sort -n || true
 }
+
+bpf_prog_entries() { bpf_object_entries prog; }
 BASELINE_PROGS="$(bpf_prog_entries)"
 
 # Kernel health (SAFETY.md §1.1): eBPF cannot crash the kernel by design, but a
@@ -1743,13 +1755,14 @@ PY
 # leaked maps are checked afterwards.
 # Ids of named BPF maps, excluding systemd's (`sd_*`); every agent map is
 # named, while systemd may create unnamed maps for units started mid-test.
-bpf_named_map_ids() {
-  $SUDO bpftool map list 2>/dev/null | awk '
-    /^[0-9]+:/ {
-      id = $1; sub(":", "", id); name = ""
-      for (i = 1; i <= NF; i++) if ($i == "name") name = $(i + 1)
-      if (name != "" && name !~ /^sd_/) print id
-    }' | sort || true
+# "id name" of every named map that only the agent (or nothing) holds. Not the
+# agent's: systemd's (`sd_*`), and the ones bpftool creates while it takes the
+# snapshot itself (a bpftool built with skeletons loads `pid_iter` to find map
+# holders, and libbpf's feature probes create `libbpf_global`/`libbpf_det_bind`
+# with fresh ids on every run). The agent loads through aya, never libbpf.
+bpf_named_maps() {
+  bpf_object_entries map |
+    awk '$2 != "" && $2 !~ /^(sd_|libbpf_|pid_iter)/' | sort || true
 }
 
 run_churn_scenario() {
@@ -1760,7 +1773,7 @@ run_churn_scenario() {
   log="$work/agent.log"
   since="$(kernel_log_lines)"
   before_progs="$(bpf_prog_entries)"
-  before_maps="$(bpf_named_map_ids)"
+  before_maps="$(bpf_named_maps)"
   for i in $(seq 1 25); do
     : >"$events"
     : >"$log"
@@ -1778,14 +1791,21 @@ run_churn_scenario() {
     fi
   done
   assert_no_new_progs "$name" "$before_progs" "$(bpf_prog_entries)" "$events"
-  local after_maps leaked_maps _
-  for _ in $(seq 1 50); do
-    after_maps="$(bpf_named_map_ids)"
-    leaked_maps="$(comm -13 <(printf '%s\n' "$before_maps") <(printf '%s\n' "$after_maps") | sed '/^$/d' | wc -l)"
-    [ "$leaked_maps" -eq 0 ] && break
+  # Same bounded grace as assert_no_new_progs: a map can stay listed briefly
+  # after its last reference drops (freed through RCU/workqueues).
+  local after_maps leaked_maps waited=0
+  while :; do
+    after_maps="$(bpf_named_maps)"
+    leaked_maps="$(comm -13 <(printf '%s\n' "$before_maps") <(printf '%s\n' "$after_maps") | sed '/^$/d')"
+    [ -z "$leaked_maps" ] && break
+    [ "$waited" -ge 50 ] && break
     sleep 0.1
+    waited=$((waited + 1))
   done
-  [ "$leaked_maps" -eq 0 ] || fail_scenario "$name" "$leaked_maps BPF maps left behind after 25 start/stop cycles" "$events"
+  if [ -n "$leaked_maps" ]; then
+    fail_scenario "$name" "BPF maps (id name) still present 5 s after 25 start/stop cycles: $(printf '%s' "$leaked_maps" | tr '\n' ';')" "$events"
+  fi
+  echo "==> [$name] map teardown settled after $((waited * 100)) ms"
   kernel_health_check "$name" "$since" || fail_scenario "$name" "kernel log or taint changed during churn" "$events"
   echo "==> [$name] PASS (25 start/stop cycles, 5 by SIGKILL; no leaked programs or maps; kernel log and taint clean)"
   safe_rm_rf "$work" || true

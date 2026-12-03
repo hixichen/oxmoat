@@ -7,6 +7,7 @@
 //! macOS.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 
 /// Standard locations for `libpam.so.0`, checked when no sshd process is
 /// running yet (the file is loaded lazily by sshd, so `/proc/<pid>/maps` is
@@ -158,8 +159,97 @@ fn parse_hex_addr(text: &str) -> Option<String> {
     }
 }
 
+/// Bounds the per-event TCP-peer lookup for SSH events.
+///
+/// Finding the remote host reads and parses the whole `/proc/<pid>/net/tcp`
+/// (and `tcp6`) table, which is megabytes on a busy node. SSH auth events are
+/// attacker-triggered (a brute force produces them as fast as it likes), so an
+/// unbounded lookup per event is a CPU amplification. Lookups beyond the
+/// budget leave `rhost` empty and are counted; the user lookup is cheap and
+/// always runs.
+#[derive(Debug, Clone)]
+pub struct PeerLookupLimiter {
+    tokens: u32,
+    burst: u32,
+    interval: Duration,
+    last: Instant,
+}
+
+impl PeerLookupLimiter {
+    /// Default budget: a burst of 20 lookups, then 10 per second.
+    pub const BURST: u32 = 20;
+    pub const PER_SECOND: u32 = 10;
+
+    #[must_use]
+    pub fn new(now: Instant) -> Self {
+        Self::with_rate(Self::BURST, Self::PER_SECOND, now)
+    }
+
+    #[must_use]
+    pub fn with_rate(burst: u32, per_second: u32, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            burst,
+            interval: Duration::from_secs(1) / per_second.max(1),
+            last: now,
+        }
+    }
+
+    /// Take one lookup token if available.
+    pub fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last);
+        let refill = elapsed.as_nanos() / self.interval.as_nanos().max(1);
+        if refill > 0 {
+            let refill = u32::try_from(refill).unwrap_or(u32::MAX);
+            let tokens = self.tokens.saturating_add(refill);
+            if tokens >= self.burst {
+                self.tokens = self.burst;
+                self.last = now;
+            } else {
+                // Advance by whole tokens only: resetting to `now` would drop
+                // the fractional interval and starve a steady caller.
+                self.tokens = tokens;
+                self.last += self.interval * refill;
+            }
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_lookups_are_bounded_under_a_brute_force() {
+        let start = Instant::now();
+        let mut limiter = PeerLookupLimiter::new(start);
+        // A burst of auth events at one instant: only the burst is looked up.
+        let allowed = (0..1000).filter(|_| limiter.allow(start)).count();
+        assert_eq!(allowed, PeerLookupLimiter::BURST as usize);
+        // One second later the refill allows exactly PER_SECOND more.
+        let later = start + Duration::from_secs(1);
+        let allowed = (0..1000).filter(|_| limiter.allow(later)).count();
+        assert_eq!(allowed, PeerLookupLimiter::PER_SECOND as usize);
+    }
+
+    #[test]
+    fn peer_lookups_refill_for_a_steady_caller() {
+        // Calls every 60 ms (slower than one token per 100 ms would need two
+        // calls per token): the clock must advance by whole tokens, so a
+        // steady caller keeps getting lookups instead of starving.
+        let start = Instant::now();
+        let mut limiter = PeerLookupLimiter::with_rate(1, 10, start);
+        assert!(limiter.allow(start));
+        let allowed = (1..=50)
+            .filter(|i| limiter.allow(start + Duration::from_millis(60 * i)))
+            .count();
+        // 3 s of calls at 10 tokens/s: about 30 lookups, never zero.
+        assert!((25..=31).contains(&allowed), "allowed {allowed}");
+    }
+
     use super::*;
 
     #[test]

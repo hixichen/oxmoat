@@ -219,17 +219,21 @@ pub struct DriftParts {
 /// A stream socket would get `EPROTOTYPE` from a live seqpacket listener and
 /// look "stale", so the probe must use the real type.
 fn connect_socket(path: &Path) -> io::Result<OwnedFd> {
+    // SAFETY: socket() takes no pointers; the returned descriptor is checked before use.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the descriptor was just returned by the kernel and checked non-negative above; nothing else owns it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = path.as_os_str().as_encoded_bytes();
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes.iter()) {
         *slot = *byte as libc::c_char;
     }
+    // SAFETY: `address` is a fully initialised sockaddr_un and the length passed is its size; the result is checked.
     let result = unsafe {
         libc::connect(
             fd.as_raw_fd(),
@@ -301,6 +305,7 @@ fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
         }
     }
 
+    // SAFETY: socket() takes no pointers; the returned descriptor is checked before use.
     let fd = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -312,7 +317,9 @@ fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
         return Err(io::Error::last_os_error())
             .context("creating the gVisor SOCK_SEQPACKET socket");
     }
+    // SAFETY: the descriptor was just returned by the kernel and checked non-negative above; nothing else owns it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = socket.as_os_str().as_encoded_bytes();
@@ -326,6 +333,7 @@ fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes.iter()) {
         *slot = *byte as libc::c_char;
     }
+    // SAFETY: `address` is a fully initialised sockaddr_un and the length passed is its size; the result is checked.
     let bind_result = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -340,6 +348,7 @@ fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("setting {} to 0660", socket.display()))?;
     if config.socket_gid != 0 {
+        // SAFETY: `path` is a NUL-terminated CString that outlives the call; the result is checked.
         let result = unsafe {
             libc::chown(
                 std::ffi::CString::new(socket.as_os_str().as_encoded_bytes())
@@ -354,6 +363,7 @@ fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
                 .with_context(|| format!("chgrp {} to {}", socket.display(), config.socket_gid));
         }
     }
+    // SAFETY: listen() on a descriptor we own; no pointers.
     if unsafe { libc::listen(fd.as_raw_fd(), 128) } != 0 {
         return Err(io::Error::last_os_error())
             .with_context(|| format!("listening on {}", socket.display()));
@@ -387,6 +397,7 @@ async fn accept_loop(listener: AsyncFd<OwnedFd>, state: Arc<Runtime>) -> io::Res
 }
 
 fn accept_one(fd: i32) -> io::Result<OwnedFd> {
+    // SAFETY: accept4 allows null address pointers; the result is checked before it is wrapped.
     let accepted = unsafe {
         libc::accept4(
             fd,
@@ -398,12 +409,15 @@ fn accept_one(fd: i32) -> io::Result<OwnedFd> {
     if accepted < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the descriptor was just returned by the kernel and checked non-negative above; nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(accepted) })
 }
 
 fn peer_credentials(fd: i32) -> io::Result<libc::ucred> {
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are live locals and `len` is the size of `cred`; the result is checked.
     let result = unsafe {
         libc::getsockopt(
             fd,
@@ -808,6 +822,7 @@ async fn read_packet_into(afd: &AsyncFd<OwnedFd>, small: &mut [u8]) -> io::Resul
 
 fn peek_length(fd: i32) -> io::Result<usize> {
     let mut byte = [0u8; 1];
+    // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
     let length = unsafe {
         libc::recv(
             fd,
@@ -831,6 +846,7 @@ fn recv_packet(fd: i32, small: &mut [u8]) -> io::Result<Option<Packet>> {
         // Consume and discard the oversized datagram so the stream stays in
         // sync; neither the header nor the payload is allocated.
         let mut discard = [0u8; 1];
+        // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
         let consumed = unsafe {
             libc::recv(
                 fd,
@@ -851,6 +867,7 @@ fn recv_packet(fd: i32, small: &mut [u8]) -> io::Result<Option<Packet>> {
         ));
     }
     if length <= small.len() {
+        // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
         let read = unsafe { libc::recv(fd, small.as_mut_ptr().cast(), small.len(), 0) };
         if read < 0 {
             return Err(io::Error::last_os_error());
@@ -858,6 +875,7 @@ fn recv_packet(fd: i32, small: &mut [u8]) -> io::Result<Option<Packet>> {
         return Ok(Some(Packet::Small(read as usize)));
     }
     let mut exact = vec![0u8; length];
+    // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
     let read = unsafe { libc::recv(fd, exact.as_mut_ptr().cast(), exact.len(), 0) };
     if read < 0 {
         return Err(io::Error::last_os_error());
@@ -870,6 +888,7 @@ async fn write_packet(afd: &AsyncFd<OwnedFd>, bytes: &[u8]) -> io::Result<()> {
     loop {
         let mut guard = afd.writable().await?;
         match guard.try_io(|inner| {
+            // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
             let written = unsafe {
                 libc::send(
                     inner.get_ref().as_raw_fd(),

@@ -7,9 +7,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 ---
 # Source: oxmoat/templates/serviceaccount.yaml
 apiVersion: v1
@@ -20,9 +20,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 # The agent uses no Kubernetes API; do not project a token.
 automountServiceAccountToken: false
 ---
@@ -35,9 +35,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 data:
   oxmoat.yaml: |
     apiVersion: oxmoat.dev/v1alpha1
@@ -66,9 +66,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 data:
   default.yaml: |
     apiVersion: oxmoat.dev/v1alpha1
@@ -147,9 +147,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 spec:
   clusterIP: None
   type: ClusterIP
@@ -171,9 +171,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 spec:
   selector:
     matchLabels:
@@ -189,8 +189,8 @@ spec:
         app.kubernetes.io/name: oxmoat
         app.kubernetes.io/instance: oxmoat
       annotations:
-        checksum/policies: c41524e9feee834f5f27febf1e0afca276b0d9b30ef41a9bf787228d0ca41bb0
-        checksum/config: ee1471415034b7f95879285d2b01bfd91069f134feac7bcc0e146853cb755dc4
+        checksum/policies: 82e150c2d9be37a1b5bf3445ca6f9629a4dc6c68792c872b0a682cc9447ec07c
+        checksum/config: 1f0cacf94df084077d6f94cb9ce119d357079a41a619f3277c67591ec9e288b4
     spec:
       hostPID: true
       serviceAccountName: oxmoat
@@ -203,7 +203,7 @@ spec:
         - operator: Exists
       containers:
         - name: oxmoat
-          image: ghcr.io/hixichen/oxmoat:0.1.0
+          image: ghcr.io/hixichen/oxmoat:0.2.0
           imagePullPolicy: IfNotPresent
           command: ["/oxmoat"]
           args:

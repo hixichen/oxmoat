@@ -204,6 +204,7 @@ pub struct Handler {
     escape: ContainerEscape,
     drift: Option<DriftState>,
     firecracker: crate::firecracker::State,
+    ssh_peer_limiter: oxmoat_core::ssh::PeerLookupLimiter,
     sink: Arc<Mutex<Sink>>,
     telemetry: Arc<Telemetry>,
 }
@@ -322,6 +323,7 @@ impl Handler {
             modes,
             escape,
             drift,
+            ssh_peer_limiter: oxmoat_core::ssh::PeerLookupLimiter::new(std::time::Instant::now()),
             firecracker: crate::firecracker::State::new(
                 firecracker,
                 host_mnt_ns,
@@ -604,7 +606,8 @@ impl Handler {
             self.emit_firecracker(&finding, event.process.clone())?;
         }
         if ssh_session {
-            let identity = crate::ssh::identify(ppid);
+            let with_peer = self.ssh_peer_lookup_allowed();
+            let identity = crate::ssh::identify(ppid, with_peer);
             let mut session = Event::new(EventKind::SshSession, &host, session_process);
             session.mode = Some(self.current_agent_mode());
             session.source = source_name(exec.hdr.source).map(str::to_owned);
@@ -622,6 +625,15 @@ impl Handler {
         Ok(())
     }
 
+    /// Take one TCP-peer lookup from the per-agent budget, counting a skip.
+    fn ssh_peer_lookup_allowed(&mut self) -> bool {
+        let allowed = self.ssh_peer_limiter.allow(std::time::Instant::now());
+        if !allowed {
+            self.telemetry.inc_ssh_peer_lookup_skipped();
+        }
+        allowed
+    }
+
     /// G5: libpam result, correlated to the sshd login user and TCP peer.
     fn handle_ssh_auth(&mut self, auth: SshAuthEvent) -> Result<()> {
         if auth.hdr.pid == self.agent_tgid {
@@ -629,7 +641,8 @@ impl Handler {
         }
         let process = self.enricher.process(&auth.hdr);
         let host = self.enricher.host().to_owned();
-        let identity = crate::ssh::identify(auth.hdr.pid);
+        let with_peer = self.ssh_peer_lookup_allowed();
+        let identity = crate::ssh::identify(auth.hdr.pid, with_peer);
         let mut event = Event::new(EventKind::SshAuth, &host, process);
         event.mode = Some(self.current_agent_mode());
         event.source = source_name(auth.hdr.source).map(str::to_owned);

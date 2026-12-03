@@ -89,7 +89,7 @@ for k in "${kernels[@]}"; do
     vmsh 'sudo /tmp/oxmoat-bin doctor --load-all' > "$d/load-all.txt" 2>&1 && la=ok || la=FAIL
   else la=n/a; fi
   if [ "${SUITE:-1}" = 1 ]; then
-    vmsh "cd /oxmoat && t=testbed/vm-test.sh; [ -f \$t ] || t=scripts/vm-test.sh; sudo env OXMOAT_BIN=/tmp/oxmoat-bin OXMOAT_STRESS=${OXMOAT_STRESS:-0} ./\$t" > "$d/suite.log" 2>&1 || true
+    vmsh "cd /oxmoat && t=testbed/vm-test.sh; [ -f \$t ] || t=scripts/vm-test.sh; sudo env OXMOAT_BIN=/tmp/oxmoat-bin OXMOAT_STRESS=${OXMOAT_STRESS:-0} OXMOAT_VMTEST_ONLY='${OXMOAT_VMTEST_ONLY:-}' ./\$t" > "$d/suite.log" 2>&1 || true
   else : > "$d/suite.log"; fi
   pass=$(grep -c '\] PASS' "$d/suite.log" || true)
   skip=$(grep -c '\] SKIP' "$d/suite.log" || true)

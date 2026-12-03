@@ -1129,22 +1129,19 @@ pub struct TokenBucket {
 
 // ---------------------------------------------------------------------------
 // `aya::Pod` (user space only; aya is Linux-only)
+//
+// SAFETY: `Pod` promises that every bit pattern is a valid value, because aya
+// copies raw map bytes into these types. Every type below is `#[repr(C)]` and
+// made only of integers and integer arrays (no bool, char, enum, reference or
+// niche), each with a compile-time size assert and a C-layout test
+// (`tests/abi.rs`), so any bytes the kernel writes are a valid value. Enums
+// (`EventKind`, `Action`, `Mode`, `Scope`) are deliberately NOT `Pod`: an
+// undefined discriminant read from a map would be undefined behaviour, so the
+// shared structs carry them as raw `u8`/`u16`.
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for EventHeader {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for EventKind {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for Action {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for Mode {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for Scope {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for SyscallEvent {}

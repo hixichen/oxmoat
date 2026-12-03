@@ -849,7 +849,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oxmoat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -874,14 +874,14 @@ dependencies = [
 
 [[package]]
 name = "oxmoat-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "oxmoat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya-obj",
  "globset",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "oxmoat-ebpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya-ebpf",
  "aya-log-ebpf",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "oxmoat-ebpf-fmod"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya-ebpf",
  "aya-log-ebpf",

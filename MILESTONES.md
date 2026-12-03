@@ -34,6 +34,43 @@ vm-test suites on all seven test-bed kernels (`testbed/matrix/run-targets.sh`); 
 M0–M6 and M3.5 landed together in the initial commit. M14 and M13 were swapped from the
 original order at the user's request.
 
+## Releases
+
+| Version | Contents |
+|---|---|
+| 0.2.0 | M0–M15, plus a review of the whole codebase against the `oxmoat-rust` / `oxmoat-ebpf` skills (see below) |
+| 0.1.0 | Initial workspace version (M0–M6) |
+
+0.2.0 review fixes (beyond M15):
+- SSH TCP-peer lookups are budgeted (burst 20, then 10/s): each SSH auth event re-parsed the whole
+  `/proc/<pid>/net/tcp` table, so a brute force could make the agent burn CPU. Skips are counted
+  in `oxmoat_ssh_peer_lookups_skipped_total`.
+- `aya::Pod` removed from the four shared enums (`EventKind`, `Action`, `Mode`, `Scope`): an
+  undefined discriminant read from a map would be undefined behaviour. The shared structs carry
+  them as raw integers.
+- `fmod_ret` loading reports extern/call relocation failures instead of ignoring them.
+- Every `unsafe` block in user space states its invariant (`// SAFETY:`), and `fork_child`
+  documents its single-thread requirement.
+- Test bed: the `stress` load generator forks explicitly and the scenario asserts the work it
+  did (on Python 3.14 the default `forkserver` start method crashed the generator and the
+  scenario passed in 4 s with no load); the leak check ignores unnamed programs (Ubuntu 22.04's
+  systemd attaches unnamed cgroup programs mid-suite; every agent program is named);
+  `run-targets.sh` honours an explicit `OXMOAT_STRESS` and `run.sh` forwards
+  `OXMOAT_VMTEST_ONLY`.
+
+0.2.0 verification:
+
+| Check | Result |
+|---|---|
+| macOS gates | fmt, clippy `-D warnings`, 383 tests |
+| `testbed/verify.sh` (dev VM, 6.8) | all steps PASS after re-rendering the Helm goldens for the new version |
+| Full suites, seven targets | 0 failures (same per-target counts as M15) |
+| 5-minute enforce-mode stress, all seven targets | no blocks/kills/compat events, no ERROR logs, 0 kernel drops, RSS flat (~13 MB) |
+| Fuzzing, 9 targets x 60 s | ~27.8 M executions, 0 crashes |
+| 15-minute soak | RSS +170 KiB between halves (plateau), fds and map memory flat, 0 drops |
+| Crash scan of every agent log | no panic, segfault or core dump |
+| Coverage | oxmoat-core 89.87 %, oxmoat-common 64.00 %, oxmoat 18.35 % (unit tests) |
+
 ## Verification records
 
 ### M12 (`e8a00c7`)

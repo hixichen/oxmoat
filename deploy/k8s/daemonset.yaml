@@ -6,9 +6,9 @@ metadata:
   labels:
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.2.0"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.1.0
+    helm.sh/chart: oxmoat-0.2.0
 spec:
   selector:
     matchLabels:
@@ -24,8 +24,8 @@ spec:
         app.kubernetes.io/name: oxmoat
         app.kubernetes.io/instance: oxmoat
       annotations:
-        checksum/policies: c41524e9feee834f5f27febf1e0afca276b0d9b30ef41a9bf787228d0ca41bb0
-        checksum/config: 76879ce9acd2df6c3db2e646bcd62cae45e25ea02ef6d7ae8aea529b9c00e61b
+        checksum/policies: 96d4128c013487a90e638af64b3f980f854c4e5e271d4acaa5501c5571e371d7
+        checksum/config: 1f0cacf94df084077d6f94cb9ce119d357079a41a619f3277c67591ec9e288b4
     spec:
       hostPID: true
       serviceAccountName: oxmoat
@@ -38,7 +38,7 @@ spec:
         - operator: Exists
       containers:
         - name: oxmoat
-          image: ghcr.io/hixichen/oxmoat:0.1.0
+          image: ghcr.io/hixichen/oxmoat:0.2.0
           imagePullPolicy: IfNotPresent
           command: ["/oxmoat"]
           args:

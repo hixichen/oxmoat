@@ -92,7 +92,10 @@ pub fn attach(
         attached.reason = Some(format!("relocating fmod_ret maps: {err}"));
         return attached;
     }
-    let _ = object.relocate_externs();
+    if let Err(err) = object.relocate_externs() {
+        attached.reason = Some(format!("relocating fmod_ret externs: {err}"));
+        return attached;
+    }
     if let Err(err) = object.relocate_calls(&text_sections) {
         attached.reason = Some(format!("relocating fmod_ret calls: {err}"));
         return attached;
@@ -258,7 +261,9 @@ fn self_map_fds() -> io::Result<HashMap<String, LiveMap>> {
         let Ok(fd) = name.parse::<RawFd>() else {
             continue;
         };
+        // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
         let mut info = unsafe { std::mem::zeroed::<bpf_map_info>() };
+        // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
         let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
         attr.info.bpf_fd = fd as u32;
         attr.info.info_len = size_of::<bpf_map_info>() as u32;
@@ -286,6 +291,7 @@ fn self_map_fds() -> io::Result<HashMap<String, LiveMap>> {
 }
 
 fn load_btf(bytes: &[u8]) -> io::Result<OwnedFd> {
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
     attr.__bindgen_anon_7.btf = bytes.as_ptr().cast::<u8>() as u64;
     attr.__bindgen_anon_7.btf_size = bytes.len() as u32;
@@ -304,6 +310,7 @@ fn load_program(
         CString::new(license).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let func_info = function.func_info.func_info_bytes();
     let line_info = function.line_info.line_info_bytes();
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
     {
         attr.__bindgen_anon_3.prog_type = BPF_PROG_TYPE_TRACING as u32;
@@ -438,8 +445,23 @@ pub fn verify(btf: &Btf, caps: &Capabilities) -> Vec<VerifyReport> {
         });
         return reports;
     }
-    let _ = object.relocate_externs();
-    let _ = object.relocate_calls(&text_sections);
+    let relocated = object
+        .relocate_externs()
+        .map_err(|err| format!("relocating externs: {err}"))
+        .and_then(|()| {
+            object
+                .relocate_calls(&text_sections)
+                .map_err(|err| format!("relocating calls: {err}"))
+        });
+    if let Err(reason) = relocated {
+        reports.push(VerifyReport {
+            name: "fmod_ret object".to_owned(),
+            status: "failed",
+            processed_insns: None,
+            reason: Some(reason),
+        });
+        return reports;
+    }
     object.sanitize_functions(|| true);
     let btf_fd = match object.fixup_and_sanitize_btf(|| Some(|_feature| true)) {
         Ok(Some(btf)) => load_btf(&btf.to_bytes()).ok(),
@@ -501,7 +523,9 @@ pub fn verify(btf: &Btf, caps: &Capabilities) -> Vec<VerifyReport> {
 }
 
 fn program_info(fd: RawFd) -> Option<aya_obj::generated::bpf_prog_info> {
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut info = unsafe { std::mem::zeroed::<aya_obj::generated::bpf_prog_info>() };
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
     attr.info.bpf_fd = fd as u32;
     attr.info.info_len = size_of::<aya_obj::generated::bpf_prog_info>() as u32;

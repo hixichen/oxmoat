@@ -92,6 +92,7 @@ TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
 | `kernel_events_total`, `kernel_matches_total` | – | kernel counters |
 | `kernel_blocked_total`, `kernel_killed_total` | – | kernel-side denials/kills (all rules) |
 | `kernel_path_truncated_total` | – | in-container paths the dentry walk could not complete; the matching `path_truncated` event is rate-limited (DESIGN §5.4) |
+| `ssh_peer_lookups_skipped_total` | – | SSH events whose remote-host lookup was skipped by the lookup budget (burst 20, then 10/s); `rhost` is empty on those events |
 | `verdicts_total` | `rule,action=blocked\|killed\|would_block\|observed` | **policy-rule** outcomes only; agent/drift/escape/port/cgroup events are not counted. Before the first verdict one zero sample `{rule="none",action="observed"}` keeps the family visible (`none` is a sentinel, never an event rule) |
 | `attach_method` | `feature,method,degraded` | chosen rung |
 | `programs_attached` | `feature,method` | attached programs (labeled) |

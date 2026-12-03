@@ -114,15 +114,18 @@ pub fn pam_func_name(func: u32) -> &'static str {
 }
 
 /// Correlate an sshd pid (or its ancestor chain) to login user and peer.
+///
+/// `with_peer` gates the expensive TCP-table lookup (see
+/// `oxmoat_core::ssh::PeerLookupLimiter`); without it `rhost` is `None`.
 #[must_use]
-pub fn identify(pid: u32) -> Identity {
+pub fn identify(pid: u32, with_peer: bool) -> Identity {
     let chain = ancestors(pid);
     let user = chain.iter().find_map(|pid| {
         sshd_login_user(
             &std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default(),
         )
     });
-    let rhost = peer_of(&chain);
+    let rhost = if with_peer { peer_of(&chain) } else { None };
     Identity { user, rhost }
 }
 

@@ -112,6 +112,7 @@ pub struct Telemetry {
     gvisor_dropped: AtomicU64,
     gvisor_decode_errors: Mutex<BTreeMap<String, u64>>,
     gvisor_unknown: AtomicU64,
+    ssh_peer_lookups_skipped: AtomicU64,
     gvisor_refused: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -155,6 +156,7 @@ impl Telemetry {
             gvisor_dropped: AtomicU64::new(0),
             gvisor_decode_errors: Mutex::new(BTreeMap::new()),
             gvisor_unknown: AtomicU64::new(0),
+            ssh_peer_lookups_skipped: AtomicU64::new(0),
             gvisor_refused: Mutex::new(BTreeMap::new()),
         }
     }
@@ -265,6 +267,12 @@ impl Telemetry {
 
     pub fn inc_gvisor_unknown(&self) {
         self.gvisor_unknown.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An SSH event whose TCP-peer lookup was skipped by the per-agent budget.
+    pub fn inc_ssh_peer_lookup_skipped(&self) {
+        self.ssh_peer_lookups_skipped
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_gvisor_refused(&self, reason: &str) {
@@ -958,6 +966,12 @@ impl Telemetry {
                     );
                 }
             }
+            registry.counter(
+                "oxmoat_ssh_peer_lookups_skipped_total",
+                "SSH events whose remote-host lookup was skipped by the lookup budget (rhost left empty).",
+                &[],
+                self.ssh_peer_lookups_skipped.load(Ordering::Relaxed),
+            );
             registry.counter(
                 "oxmoat_gvisor_unknown_messages_total",
                 "Wire messages whose type this build does not know.",

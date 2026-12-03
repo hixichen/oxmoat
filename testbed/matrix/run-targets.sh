@@ -32,6 +32,10 @@ while read -r id vm token _; do
   case "$id" in
     ubuntu24-6.8|al2023-6.18) stress=1 ;;
   esac
+  # An explicit OXMOAT_STRESS=1 (or 0) from the caller overrides the default.
+  case "${OXMOAT_STRESS:-}" in
+    0 | 1) stress="$OXMOAT_STRESS" ;;
+  esac
   OXMOAT_STRESS="$stress" MATRIX_VM="$vm" OUT="$OUT/$id" "$here/run.sh" "$token" </dev/null > "$OUT/$id.log" 2>&1 || true
   tail -n +2 "$OUT/$id/summary.tsv" 2>/dev/null | cut -f2- | sed "s/^/$id\t/" >> "$OUT/summary.tsv" \
     || printf '%s\tRUN-FAIL\t-\t-\t-\t-\t0\t0\t0\n' "$id" >> "$OUT/summary.tsv"

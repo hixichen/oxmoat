@@ -285,8 +285,10 @@ fn btf_global_funcs(btf: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut offset = start;
     while offset + 12 <= end {
-        let name_off = u32::from_le_bytes(btf[offset..offset + 4].try_into().unwrap()) as usize;
-        let info = u32::from_le_bytes(btf[offset + 4..offset + 8].try_into().unwrap());
+        let (Some(name_off), Some(info)) = (u32_at(offset), u32_at(offset + 4)) else {
+            break;
+        };
+        let name_off = name_off as usize;
         let kind = (info >> 24) & 0x1f;
         let vlen = (info & 0xffff) as usize;
         let extra = match kind {

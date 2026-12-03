@@ -298,6 +298,7 @@ fn boot_ns() -> u64 {
         tv_nsec: 0,
     };
     // CLOCK_BOOTTIME matches bpf_ktime_get_boot_ns().
+    // SAFETY: clock_gettime writes one timespec to a live local; CLOCK_BOOTTIME is always supported.
     unsafe {
         libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts);
     }
@@ -311,6 +312,7 @@ fn run_bpf_test_run(prog_fd: i32, ctx: &mut [u64; 12]) -> Result<()> {
         ctx_in: ctx.as_mut_ptr() as u64,
         ..TestRunAttr::default()
     };
+    // SAFETY: bpf(2) with an attribute struct that lives across the call and whose exact size is passed; every pointer inside it refers to live memory; the result is checked.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -334,6 +336,7 @@ fn run_bpf_test_run(prog_fd: i32, ctx: &mut [u64; 12]) -> Result<()> {
 #[cfg(target_arch = "x86_64")]
 fn run_bpf_test_run_compat(prog_fd: i32, ctx: &mut [u64; 12]) -> Result<()> {
     const PAGE: usize = 4096;
+    // SAFETY: an anonymous private mapping with no address hint; MAP_FAILED is checked before use.
     let base = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -348,7 +351,9 @@ fn run_bpf_test_run_compat(prog_fd: i32, ctx: &mut [u64; 12]) -> Result<()> {
         bail!("mmap(MAP_32BIT): {}", std::io::Error::last_os_error());
     }
     let attr_ptr = base.cast::<TestRunAttr>();
+    // SAFETY: `base` is a fresh 4 KiB mapping; offset 512 plus the 96-byte context stays inside it.
     let ctx_ptr = unsafe { base.cast::<u8>().add(512).cast::<u64>() };
+    // SAFETY: both destinations lie inside the fresh mapping (attr at 0, context at 512, page 4096); the source is a live 12-element array.
     unsafe {
         ctx_ptr.copy_from_nonoverlapping(ctx.as_ptr(), 12);
         std::ptr::write(
@@ -363,7 +368,9 @@ fn run_bpf_test_run_compat(prog_fd: i32, ctx: &mut [u64; 12]) -> Result<()> {
     }
     // i386 `__NR_bpf` = 357; bpf(cmd, attr, size). rbx holds the second
     // argument, and Rust's inline asm forbids rbx, so this tiny shim saves it.
+    // SAFETY: the shim issues i386 bpf(2) with an attribute below 4 GiB (MAP_32BIT) that stays mapped until after the call.
     let ret = unsafe { oxmoat_int80_bpf(attr_ptr as u32, size_of::<TestRunAttr>() as u32) };
+    // SAFETY: unmaps exactly the page mapped above, after its last use.
     unsafe {
         libc::munmap(base, PAGE);
     }
@@ -404,8 +411,15 @@ fn run_bpf_test_run_compat(_prog_fd: i32, _ctx: &mut [u64; 12]) -> Result<()> {
 
 /// Fork, run `child` in the new process, and return the wait status.
 ///
-/// The parent and child share the loaded maps and program fd. The harness is
-/// single-threaded, so running Rust code in the child before `_exit` is safe.
+/// The parent and child share the loaded maps and program fd.
+///
+/// # Safety
+///
+/// The calling process must be single-threaded: after `fork` only the calling
+/// thread exists in the child, so a lock held by another thread (allocator,
+/// stdio) would deadlock it. The selftest harness has no tokio runtime and
+/// spawns no threads. The child ends with `_exit`, never unwinding into the
+/// parent's destructors.
 unsafe fn fork_child(child: impl FnOnce() -> i32) -> Result<libc::c_int> {
     let pid = libc::fork();
     if pid < 0 {
@@ -766,6 +780,7 @@ fn native_kill(harness: &mut Harness) -> Result<Option<String>> {
     harness.set_filter(NR_OBSERVE, oxmoat_common::syscall_action::OBSERVE)?;
     PROG_FD.store(harness.prog_fd, std::sync::atomic::Ordering::Relaxed);
     let killed_before = harness.counter(stats::KILLED);
+    // SAFETY: the selftest harness is single-threaded (no tokio runtime), which is fork_child's documented requirement.
     let status = unsafe {
         fork_child(|| {
             // The child shares the maps and the program fd.
@@ -804,6 +819,7 @@ fn compat_kill(harness: &mut Harness) -> Result<Option<String>> {
     compat_rule(harness)?;
     PROG_FD.store(harness.prog_fd, std::sync::atomic::Ordering::Relaxed);
     let killed_before = harness.counter(stats::KILLED);
+    // SAFETY: the selftest harness is single-threaded (no tokio runtime), which is fork_child's documented requirement.
     let status = unsafe {
         fork_child(|| {
             let mut ctx = [0u64; 12];
@@ -878,6 +894,7 @@ fn start_boottime_ns(pid: u32) -> u64 {
         .nth(19)
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
+    // SAFETY: sysconf has no preconditions and touches no caller memory.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let hz = if hz > 0 { hz as u64 } else { 100 };
     ticks.saturating_mul(1_000_000_000 / hz)
@@ -916,6 +933,7 @@ fn update_jailed_fd(map_fd: i32, tgid: u32, start_boottime: u64) -> Result<()> {
         flags: 0,
         ..MapUpdateAttr::default()
     };
+    // SAFETY: bpf(2) with an attribute struct that lives across the call and whose exact size is passed; every pointer inside it refers to live memory; the result is checked.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -1013,6 +1031,7 @@ fn jail_namespace_kill(harness: &mut Harness) -> Result<Option<String>> {
         std::sync::atomic::Ordering::Relaxed,
     );
     let killed_before = harness.counter(stats::KILLED);
+    // SAFETY: the selftest harness is single-threaded (no tokio runtime), which is fork_child's documented requirement.
     let status = unsafe {
         fork_child(|| {
             let pid = libc::getpid() as u32;
@@ -1050,6 +1069,7 @@ fn jail_namespace_audit_no_kill(harness: &mut Harness) -> Result<Option<String>>
         harness.jailed.map().fd().as_fd().as_raw_fd(),
         std::sync::atomic::Ordering::Relaxed,
     );
+    // SAFETY: the selftest harness is single-threaded (no tokio runtime), which is fork_child's documented requirement.
     let status = unsafe {
         fork_child(|| {
             let pid = libc::getpid() as u32;
@@ -1095,6 +1115,7 @@ fn jail_namespace_break_glass_no_kill(harness: &mut Harness) -> Result<Option<St
         harness.jailed.map().fd().as_fd().as_raw_fd(),
         std::sync::atomic::Ordering::Relaxed,
     );
+    // SAFETY: the selftest harness is single-threaded (no tokio runtime), which is fork_child's documented requirement.
     let status = unsafe {
         fork_child(|| {
             let pid = libc::getpid() as u32;
@@ -1134,6 +1155,7 @@ fn jail_start_time_mismatch_no_kill(harness: &mut Harness) -> Result<Option<Stri
     );
     let forced_before = harness.counter(stats::FIRECRACKER_FORCED);
     let killed_before = harness.counter(stats::KILLED);
+    // SAFETY: the selftest harness is single-threaded (no tokio runtime), which is fork_child's documented requirement.
     let status = unsafe {
         fork_child(|| {
             let pid = libc::getpid() as u32;

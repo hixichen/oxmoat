@@ -128,6 +128,7 @@ fn load_trivial(
     let mut instructions = trivial_instructions();
     // `LICENSE` is a static NUL-terminated string valid for the syscall.
     static LICENSE: &[u8] = b"GPL\0";
+    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
     let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
     {
         // SAFETY: the union is zero-initialized and the program-load member is

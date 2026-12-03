@@ -988,7 +988,13 @@ run_stress_scenario() {
     --policy policies/test-stress-no-match.yaml --mode enforce --log-level info --log-format json
   rss_start="$(awk '/VmRSS:/ {print $2}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
 
-  python3 - "$base" 300 <<'PY' || true
+  # The generator must really produce load: a crashed generator once made this
+  # scenario PASS in 4 s (Python 3.14 defaults multiprocessing to forkserver,
+  # which cannot re-import a script read from stdin). It now forks explicitly,
+  # counts its work, and fails loudly; the scenario asserts minimum counts.
+  local load_out
+  load_out="$work/load.txt"
+  if ! python3 - "$base" 300 >"$load_out" 2>&1 <<'PY'; then
 import multiprocessing as mp
 import os
 import subprocess
@@ -999,6 +1005,9 @@ base = sys.argv[1]
 seconds = int(sys.argv[2])
 deadline = time.time() + seconds
 
+ctx = mp.get_context("fork")
+counts = {name: ctx.Value("q", 0) for name in ("files", "execs", "ioctls")}
+
 def file_worker(_):
     i = 0
     while time.time() < deadline:
@@ -1008,6 +1017,8 @@ def file_worker(_):
                 handle.write("x" * 4096)
             os.rename(path, path + ".r")
             os.unlink(path + ".r")
+            with counts["files"].get_lock():
+                counts["files"].value += 1
         except OSError:
             pass
         i += 1
@@ -1018,6 +1029,8 @@ def exec_worker(_):
     # producing millions of JSON lines (which would OOM the assertions).
     while time.time() < deadline:
         subprocess.run(["/bin/true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with counts["execs"].get_lock():
+            counts["execs"].value += 1
         time.sleep(0.05)
 
 def ioctl_worker(_):
@@ -1027,22 +1040,44 @@ def ioctl_worker(_):
             fd = os.open("/dev/null", os.O_RDONLY)
             try:
                 fcntl.ioctl(fd, 0x5401, b"\x00" * 4)  # TIOCGWINSZ -> ENOTTY
+            except OSError:
+                pass  # ENOTTY is the expected result; the syscall still ran
             finally:
                 os.close(fd)
+            with counts["ioctls"].get_lock():
+                counts["ioctls"].value += 1
         except OSError:
             pass
 
 workers = [
-    mp.Process(target=file_worker, args=(0,)),
-    mp.Process(target=file_worker, args=(1,)),
-    mp.Process(target=exec_worker, args=(0,)),
-    mp.Process(target=ioctl_worker, args=(0,)),
+    ctx.Process(target=file_worker, args=(0,)),
+    ctx.Process(target=file_worker, args=(1,)),
+    ctx.Process(target=exec_worker, args=(0,)),
+    ctx.Process(target=ioctl_worker, args=(0,)),
 ]
 for worker in workers:
     worker.start()
 for worker in workers:
     worker.join(timeout=seconds + 30)
+print(" ".join(f"{name}={value.value}" for name, value in counts.items()))
+failed = [w.exitcode for w in workers if w.exitcode != 0]
+if failed:
+    print(f"worker exit codes {failed}")
+    sys.exit(1)
 PY
+    cat "$load_out" >&2
+    stop_agent
+    fail_scenario "$name" "the load generator failed: $(tail -1 "$load_out")" "$events"
+  fi
+  # Minimum work over 300 s (expected: ~100k file ops, ~5k execs, ~1M ioctls).
+  local files execs ioctls
+  files="$(grep -o 'files=[0-9]*' "$load_out" | cut -d= -f2)"
+  execs="$(grep -o 'execs=[0-9]*' "$load_out" | cut -d= -f2)"
+  ioctls="$(grep -o 'ioctls=[0-9]*' "$load_out" | cut -d= -f2)"
+  if [ "${files:-0}" -lt 1000 ] || [ "${execs:-0}" -lt 100 ] || [ "${ioctls:-0}" -lt 1000 ]; then
+    stop_agent
+    fail_scenario "$name" "the load was too small: $(cat "$load_out")" "$events"
+  fi
   sleep 2
   rss_end="$(awk '/VmRSS:/ {print $2}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
   stop_agent
@@ -1066,7 +1101,7 @@ PY
   if [ "$rss_start" -gt 0 ] && [ "$rss_end" -gt $((rss_start + 32768)) ]; then
     fail_scenario "$name" "agent RSS grew from ${rss_start}kB to ${rss_end}kB" "$events"
   fi
-  echo "==> [$name] PASS (rss ${rss_start}kB -> ${rss_end}kB, events: $events)"
+  echo "==> [$name] PASS (load ${files} file ops, ${execs} execs, ${ioctls} ioctls; rss ${rss_start}kB -> ${rss_end}kB, events: $events)"
   safe_rm_rf "$base" || true
 }
 
@@ -1762,8 +1797,13 @@ new_bpf_progs() {
   while read -r id; do
     [ -n "$id" ] || continue
     name="$(printf '%s\n' "$after" | awk -v id="$id" '$1 == id { print $2; exit }')"
+    # Not the agent's: systemd's named cgroup programs (`sd_*`), and unnamed
+    # programs. Every agent program is loaded with a name (aya and the raw
+    # fmod_ret/attach-probe loaders all set `prog_name`), while older systemd
+    # (Ubuntu 22.04) attaches unnamed cgroup_device/cgroup_skb programs when a
+    # unit with device or IP accounting starts mid-suite.
     case "$name" in
-      sd_*) continue ;;
+      '' | sd_*) continue ;;
     esac
     printf '%s\n' "$id"
   done <<<"$new_ids"

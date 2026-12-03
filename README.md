@@ -6,8 +6,8 @@ See every syscall. Block the ones that matter.
 Oxmoat is a node agent built on [Aya](https://aya-rs.dev) (pure-Rust eBPF). It watches
 security-relevant kernel activity and can block it using BPF LSM.
 
-> Status: milestones M0–M15 are implemented and verified on seven kernels (5.15–7.0) and x86_64
-> CI; not yet released. Design: [DESIGN.md](DESIGN.md). Progress and test results:
+> Status: **v0.2.0**. Milestones M0–M15 are implemented and verified on seven kernels (5.15–7.0)
+> and x86_64 CI. Design: [DESIGN.md](DESIGN.md). Progress and test results:
 > [MILESTONES.md](MILESTONES.md).
 
 ## Features

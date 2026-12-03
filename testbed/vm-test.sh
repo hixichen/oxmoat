@@ -574,7 +574,31 @@ start_agent() {
       AGENT_PID="$(cat "$pidfile")"
     fi
     if grep -q "oxmoat started" "$log" 2>/dev/null; then
-      echo "==> [$name] agent started in $(( ($(date +%s%N) - started_ns) / 1000000 )) ms"
+      local startup_ms=$(( ($(date +%s%N) - started_ns) / 1000000 ))
+      echo "==> [$name] agent started in ${startup_ms} ms"
+      if [ "$startup_ms" -gt 5000 ] && command -v python3 >/dev/null 2>&1; then
+        # Name the slow startup phases (gaps between consecutive agent log
+        # lines) so a regression on a remote runner is diagnosable.
+        python3 - "$log" "$name" <<'SLOWPY' || true
+import json, sys
+from datetime import datetime
+prev = None
+for line in open(sys.argv[1], errors="replace"):
+    try:
+        record = json.loads(line)
+        ts = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+    except Exception:
+        continue
+    fields = record.get("fields", {})
+    if prev is not None and (ts - prev).total_seconds() > 0.5:
+        extra = {k: v for k, v in fields.items() if k != "message"}
+        print(f"==> [{sys.argv[2]}] slow startup: +{(ts - prev).total_seconds():.1f}s before "
+              f"{fields.get('message', '')} {str(extra)[:160]}")
+    prev = ts
+    if "oxmoat started" in fields.get("message", ""):
+        break
+SLOWPY
+      fi
       return 0
     fi
     # The agent runs as root, so only `sudo kill -0` can probe it; a plain
@@ -693,6 +717,12 @@ PY
 fail_scenario() {
   local name="$1" message="$2" events="$3"
   echo "[$name] FAIL: $message" >&2
+  # One plain line per event before the raw JSON dump: CI annotations keep
+  # only non-JSON lines, and the reason needs to show what was recorded.
+  if command -v jq >/dev/null 2>&1 && [ -s "$events" ]; then
+    jq -r 'select(.kind != null) | "  ev: \(.kind) op=\(.op // "-") syscall=\(.syscall // "-") path=\(.path // .exe // "-") action=\(.action // "-") src=\(.source // "-")"' \
+      "$events" 2>/dev/null | tail -40 >&2 || true
+  fi
   cat "$events" >&2
   exit 1
 }

@@ -192,6 +192,8 @@ jobs:
           timeout -k 30 40m sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" \
             ./testbed/vm-test.sh 2>&1 | tee /tmp/vm-test.log
           rc=${PIPESTATUS[0]}
+          slow=$(grep -F 'slow startup' /tmp/vm-test.log | head -25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          [ -n "$slow" ] && echo "::warning title=slow agent startup::$slow"
           if [ "$rc" -ne 0 ]; then
             last=$(grep -E '^==> \[' /tmp/vm-test.log | tail -1 || true)
             echo "::error title=vm-test rc=$rc::last scenario: ${last:-none}"

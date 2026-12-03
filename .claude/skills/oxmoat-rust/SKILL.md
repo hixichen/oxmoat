@@ -40,7 +40,18 @@ bound and must not do more work than its inputs can match.
   final stats, then exit. Losing records at shutdown lost kill records.
 
 ## Unsafe (M-UNSAFE, M-UNSOUND)
-- Every `unsafe` block has a `// SAFETY:` comment stating the invariant.
+- First choice: no `unsafe`. Use `std` or `rustix` (sockets, `SO_PEERCRED`, `sysconf`-style
+  values), never hand-written `libc` FFI. `oxmoat-core` is `#![forbid(unsafe_code)]`.
+- Raw `bpf(2)` goes through `oxmoat/src/bpf_sys.rs` only (`zeroed`, `bpf_call`, `bpf_fd`,
+  `object_info`, `attach_raw`, `set_prog_name`). Write union fields directly; never take
+  `&mut` to a union member.
+- Every `unsafe` block has a `// SAFETY:` comment directly above it stating the invariant;
+  `clippy::undocumented_unsafe_blocks` is denied in `oxmoat` and `oxmoat-common`.
+- A safe function must be sound for every input its signature allows. Bytes-to-struct helpers
+  take `T: Plain`, never `T: Copy` (an enum or `bool` from arbitrary bytes is UB).
+- Shared kernel/user structs have no implicit padding: add explicit `_pad` fields (mirrored in
+  `oxmoat_abi.h`) so every byte sent to a map is initialised. `oxmoat-common/tests/padding.rs`
+  fails otherwise. Enums never implement `Plain`/`aya::Pod`.
 - `fork()` is only safe from a single-threaded process: never from inside the tokio
   runtime. The child calls `_exit`, never returns into Rust destructors.
 - Inline asm: Rust defaults to Intel syntax. AT&T text needs `options(att_syntax)`.

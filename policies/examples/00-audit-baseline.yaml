@@ -1,0 +1,63 @@
+# Safe audit baseline for any Linux node.
+#
+# Why this file exists: every other sample is a focused policy. This one is the
+# "install it everywhere first" document: broad enough to show what the node
+# does, narrow enough that the event volume stays bounded by the per-tgid
+# syscall rate limiter (100 events/s, burst 100). It observes only: no verdict
+# is ever returned, so it is safe on a production host before any tuning.
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+
+# Audit is the default at every level. Keeping it explicit means a copy of this
+# file is still audit-only even if an operator later starts the agent with
+# --mode enforce: the per-policy cap stays audit until they promote this policy.
+mode: audit
+
+# Host and containers. `scope: containers` would hide the host's own ptrace /
+# module-load activity, which is exactly what an audit baseline wants to see.
+scope: all
+
+# The native default is `stdout`. Written explicitly because a daemon normally
+# overrides it from AgentConfig.output; keeping it here makes a manual
+# `oxmoat run --policy ...` show events immediately.
+output:
+  - stdout
+
+syscalls:
+  # Observed syscalls are added to the kernel's SYSCALL_FILTER map. The
+  # `sys_enter` hot path is an array lookup, and a non-zero entry returns after
+  # the scope/attribution checks, so this list is cheap compared with a file
+  # hook. These are the operations that most container escapes need.
+  observe:
+    - ptrace
+    - init_module
+    - finit_module
+    - bpf
+    - mount
+    - unshare
+    - setns
+    - kexec_load
+    - open_by_handle_at
+
+files:
+  # Host file rules are inode-based: user space expands the globs at load and
+  # rescans every 30 s (and after create/rename/unlink events under a watched
+  # directory). Watching four exact files is cheap; watching `/var/lib/**`
+  # would walk the whole tree and is not something a baseline should do.
+  - name: node-runtime-config
+    paths:
+      - /etc/docker/daemon.json
+      - /etc/containerd/config.toml
+      - /etc/crio/crio.conf
+      - /etc/kubernetes/kubelet.conf
+    # Write-side operations only. Reads of these files are normal for every
+    # container runtime and would only add noise to an audit baseline.
+    ops: [write, create, rename, unlink, chmod, chown]
+    action: observe
+    severity: high
+
+containerExec:
+  # Observe is the only safe first step for the exec-not-from-the-app-tree
+  # detector: it fires on every kubectl exec / docker exec, so promote it to
+  # block only after the parent-comm exclusions below are tuned for the node.
+  action: observe

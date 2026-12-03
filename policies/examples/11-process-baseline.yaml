@@ -1,0 +1,29 @@
+# Process baseline for drift detection.
+#
+# This is a baseline document, not a Policy: `oxmoat snapshot -o FILE` writes
+# it, `oxmoat run --baseline detect=FILE` checks every exec against it, and
+# `--baseline learn=FILE --learn-for 24h` extends it before switching to
+# detect. Entries are sorted and deduplicated by the loader.
+#
+# Generate the real file from the node instead of copying this one:
+#   oxmoat snapshot -o baseline.yaml
+# Every exe must be absolute. `exe_dev`/`exe_ino` detect a replaced binary at
+# the same path; `parent_exe`, `user` and `container` narrow the identity.
+version: 1
+generated: "2026-12-03T00:00:00Z"
+entries:
+  - scope: host
+    exe: /usr/sbin/sshd
+    parent_exe: /usr/sbin/sshd
+    user: 0
+  - scope: host
+    exe: /usr/bin/containerd
+    user: 0
+  - scope: host
+    exe: /usr/bin/kubelet
+    parent_exe: /usr/bin/systemd
+    user: 0
+  - scope: container
+    exe: /usr/local/bin/app
+    parent_exe: /usr/bin/tini
+    user: 0

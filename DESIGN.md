@@ -58,6 +58,7 @@ types, and first-class BPF-LSM support, which is the backbone of enforcement (G2
 | Syscall names | static table generated per arch in `oxmoat-core` (no runtime dep) |
 | BTF parsing | `aya-obj` (validated pure-Rust BTF parser); `object` for its endianness type |
 | gVisor seccheck protobuf (M14) | `prost` (decode); `protox` + `prost-build` build-dependencies compile the vendored `.proto` files without a system `protoc` |
+| Safe syscall wrappers (0.2.x) | `rustix` (`net`, `param`, `process`): Unix sockets, `SO_PEERCRED`, page size and clock ticks without hand-written libc FFI; already in the tree through `tempfile` |
 | Testing | built-in `#[test]`, `insta` (snapshot) optional, `tempfile` |
 
 ### Build tooling
@@ -561,9 +562,12 @@ oxmoat version
 - Kubernetes: `deploy/helm/oxmoat` is the source of truth; `deploy/k8s/` is its default render as
   plain YAML. It contains the namespace, a no-RBAC ServiceAccount (token not automounted), an agent
   config ConfigMap and a policies ConfigMap, a headless metrics Service, and a DaemonSet with
-  `hostPID: true`, `privileged: true`, host paths mounted read-only at their real paths, writable
-  `/sys/fs/bpf`, tolerations for all taints, resource limits, `httpGet` `/healthz` and `/readyz`
-  probes on port 9464 (`--listen 0.0.0.0:9464`) and events to stdout.
+  `hostPID: true`, a capability-only security context (`privileged: false`; `BPF`, `PERFMON`,
+  `SYS_ADMIN`, `SYS_RESOURCE`, `SYS_PTRACE`, `DAC_READ_SEARCH`, all others dropped; read-only root
+  filesystem; seccomp `Unconfined` for `bpf(2)`), host paths mounted read-only at their real paths
+  (including `/sys/fs/bpf`: the agent never pins), tolerations for all taints, resource limits,
+  startup/liveness/readiness probes on `/healthz` and `/readyz` (port 9464, `--listen
+  0.0.0.0:9464`) and events to stdout. `securityContext.privileged: true` is the escape hatch.
   The image is `deploy/Containerfile` (`FROM scratch`, exec-form entrypoint, policy baked in at
   `/etc/oxmoat/policy.yaml`). `deploy/k8s/*.yaml` is covered by Rust tests (security invariants,
   ConfigMap policy compilation for both arches).
@@ -1135,8 +1139,10 @@ with the TracingPolicies from `values.policies` (map name → YAML) plus `values
 headless metrics Service, optional `ServiceMonitor` (`metrics.serviceMonitor.enabled`),
 `httpGet` liveness/readiness probes on `/healthz`/`/readyz`, `mode` value (default `audit`),
 image/tag/pullPolicy, resources, tolerations (default all), nodeSelector, priorityClassName,
-`securityContext.privileged` (default true) with an alternative capability set, `hostMounts`
-list. A checksum annotation rolls pods when policies change. Verified with `helm lint`,
+`securityContext` defaulting to capability-only (`privileged: false`, the six capabilities above;
+`privileged: true` as an opt-in), `hostMounts` list (always read-only), a draft-07
+`values.schema.json` rejecting unknown keys and bad values, optional PodMonitor and NetworkPolicy,
+`NOTES.txt` and a `helm test` hook. A checksum annotation rolls pods when policies change. Verified with `helm lint`,
 `helm template` → golden file `deploy/helm/oxmoat/tests/golden/default.yaml` checked by the Rust
 manifest-invariant tests (same invariants as `deploy/k8s`), and the testbed compares a fresh render
 with the golden file. `deploy/k8s` is generated from the chart's default render.
@@ -1144,10 +1150,10 @@ with the golden file. `deploy/k8s` is generated from the chart's default render.
   `tests/golden/default.yaml`; `oxmoat/tests/deploy_manifests.rs` parses the golden render and the
   generated `deploy/k8s` files (same hostPID/capability/read-only-mount invariants, httpGet probes
   on the `metrics` port, checksum annotations, and the policy ConfigMap compiling for both arches).
-  **Deviation:** the agent accepts one `--policy` file, so the DaemonSet passes the entry selected
-  by `values.policyName`; all `values.policies`/`extraPolicies` entries are still rendered into the
-  mounted `oxmoat-policies` ConfigMap, and `values.policyName` switches between them until M9 adds
-  `--policy-dir`. The `oxmoat-config` ConfigMap is mounted for M9's `--config`.
+  Every rendered policy is loaded with `--policy-dir` (the M8 `values.policyName` deviation is
+  gone), and the agent config ConfigMap is passed with `--config`. The capability-only default is
+  exercised by the vm-test scenario `container-image-caps`, which runs the image with exactly the
+  chart's security context.
 
 ---
 

@@ -1,0 +1,52 @@
+# Tetragon-format equivalent of 02-container-kernel-guard.yaml.
+#
+# Same intent (deny ptrace, module loading and bpf from containers), written in
+# the documented TracingPolicy format so a Tetragon user can apply it without
+# rewriting. `Override` with a negative argError is translated to `block`;
+# Oxmoat always returns EPERM, so -1 is the only value without a translation
+# note. The hook names are semantic: `sys_ptrace` and `sys_bpf` have LSM hooks
+# (rung 1), while init_module/finit_module have no LSM/fmod_ret hook here and
+# use the kprobe override (rung 3).
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: container-kernel-guard
+  annotations:
+    oxmoat.dev/mode: audit
+    oxmoat.dev/severity: high
+    oxmoat.dev/owner: platform-security
+    oxmoat.dev/runbook: https://runbooks.example/container-kernel-guard
+    # Per-selector cap. Selector 0 is sys_ptrace below; even if the policy is
+    # promoted, this selector stays audit. Remove this line when the audit
+    # report shows no legitimate ptrace from containers.
+    oxmoat.dev/selector-modes: "0=audit"
+spec:
+  kprobes:
+    - call: sys_ptrace
+      syscall: true
+      selectors:
+        - matchNamespaces:
+            - {namespace: Mnt, operator: NotIn, values: ["4026531841"]}
+          matchActions:
+            - {action: Override, argError: -1}
+    - call: sys_init_module
+      syscall: true
+      selectors:
+        - matchNamespaces:
+            - {namespace: Mnt, operator: NotIn, values: ["4026531841"]}
+          matchActions:
+            - {action: Override, argError: -1}
+    - call: sys_finit_module
+      syscall: true
+      selectors:
+        - matchNamespaces:
+            - {namespace: Mnt, operator: NotIn, values: ["4026531841"]}
+          matchActions:
+            - {action: Override, argError: -1}
+    - call: sys_bpf
+      syscall: true
+      selectors:
+        - matchNamespaces:
+            - {namespace: Mnt, operator: NotIn, values: ["4026531841"]}
+          matchActions:
+            - {action: Override, argError: -1}

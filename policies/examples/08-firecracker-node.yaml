@@ -1,0 +1,56 @@
+# A node running Firecracker microVMs.
+#
+# Firecracker detection is an AgentConfig feature, not a per-rule policy: the
+# agent adds three built-in block rules (`builtin-firecracker-exec`,
+# `builtin-firecracker-file`, `builtin-firecracker-syscall`) owned by the
+# `builtin` policy. They start in audit with every other built-in; the kernel
+# still makes the decision, so events carry `would_block: true`.
+#
+# Guards executed by the jailer are identified by the chroot base directory,
+# the exec name, and a non-root uid/gid with a pivoted root. Keep this list in
+# sync with the VMM launcher; an empty/wrong chrootBaseDirs means no jail is
+# recognised and the detector fails open (no events, no blocks).
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: audit
+listen: 127.0.0.1:9464
+output:
+  - stdout
+
+# Rule documents (native Policy or Tetragon TracingPolicy) live here. This
+# config only enables the jailer detector; the rest of the node's rules are
+# loaded from the directory by `oxmoat run --config ...` without --policy.
+policiesDir: /etc/oxmoat/policies.d
+
+firecracker:
+  enabled: true
+  # The jailer's --chroot-base-dir. Nested bases are matched component-wise;
+  # paths must be absolute with no `.` or `..`.
+  chrootBaseDirs:
+    - /srv/jailer
+  # Accepted <exec_name> components inside the chroot base. Add the name your
+  # systemd unit uses if it is not `firecracker`.
+  execNames:
+    - firecracker
+  # Devices a jailed VMM may open outside its own root. /dev/kvm and
+  # /dev/net/tun are the normal set; add nitro-enclaves/userfaultfd only if
+  # this fleet uses them.
+  allowedDevices:
+    - /dev/kvm
+    - /dev/net/tun
+  # Extra operator allow-listed paths (e.g. a vsock directory). Empty means the
+  # device allow-list is the whole exception set.
+  allowPaths: []
+  # Set true only for snapshot/restore setups that need userfaultfd.
+  allowUserfaultfd: false
+  # Emit F7 when --no-seccomp appears in argv even if every thread filters.
+  requireSeccomp: true
+
+detectors:
+  # Observer-only signal table: setns/unshare, escaped mount namespaces,
+  # runtime sockets, host control writes, open_by_handle_at and kernel surface.
+  # The detector never blocks by itself; block rules remain the enforcement
+  # path. Keep this on even while the Firecracker guard is audit.
+  containerEscape:
+    enabled: true
+    action: observe

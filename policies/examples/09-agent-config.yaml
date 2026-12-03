@@ -1,0 +1,95 @@
+# Complete AgentConfig: mode, sinks, listen address, limits, policy directory,
+# detectors, listening-port allow-list and cgroup egress/device rules.
+#
+# Rule documents are separate files in policiesDir. This document only carries
+# node settings, so it can be managed by the platform team while application
+# teams own the rule policies.
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+
+# Agent-level cap. The default is audit; `--mode` overrides this value. Keep
+# enforce here only when at least one policy document is also marked enforce
+# (or you promote one at runtime with `oxmoat mode set`).
+mode: audit
+
+# stdout plus one JSON Lines file. File paths must be absolute; the sink
+# creates/appends the file, so point it at a logrotate-managed path.
+output:
+  - stdout
+  - file: /var/log/oxmoat/events.jsonl
+
+# GET-only health/metrics endpoint. Loopback by default; set 0.0.0.0:9464 for a
+# DaemonSet scrape. `off` disables it.
+listen: 127.0.0.1:9464
+
+# Periodic `stats` INFO log line, in seconds (minimum 1).
+statsInterval: 60
+
+# Event ring buffer. Power of two, at least one page. 2 MiB is the default;
+# kernel drops are counted and visible as `kernel_drops` in the stats line.
+ringbufSize: 2097152
+
+# Native Oxmoat schema. `tetragon` emits the compatible subset with
+# Oxmoat-only fields under `oxmoat{}`.
+eventFormat: oxmoat
+
+# Directory scanned for *.yaml / *.yml rule policies (multi-document allowed).
+policiesDir: /etc/oxmoat/policies.d
+
+# Refuse to start when a block/kill rule has no enforcement rung. Keep false
+# during rollout so a missing LSM rung degrades to observe with a warning
+# instead of taking the agent down.
+requireEnforcement: false
+
+detectors:
+  # Exec-not-from-the-app-tree. `block` is dormant until the agent and policy
+  # levels are enforce; the ignore list keeps runtime/CI execs out of the
+  # signal. Each comm is at most 15 bytes.
+  containerExec:
+    action: block
+    ignore_parent_comm:
+      - containerd-shim
+      - runc
+      - crun
+      - conmon
+      - dockerd
+      - kubelet
+
+  # sshd config/authorized_keys file watch plus libpam auth results.
+  ssh:
+    config: true
+    auth: true
+
+  # Container-escape signal table (observe only; enforcement stays with the
+  # corresponding syscall/file rules).
+  containerEscape:
+    enabled: true
+    action: observe
+
+ports:
+  # A wildcard listener on the host netns (including hostNetwork pods) that
+  # matches no entry is reported as `allowed: false`. Omitted fields match
+  # anything; proto is tcp or udp; exe must be absolute.
+  allow:
+    - {port: 22, proto: tcp}
+    - {port: 6443, proto: tcp, exe: /usr/local/bin/kube-apiserver}
+    - {port: 2379, proto: tcp, addr: 127.0.0.1}
+
+# Cgroup v2 egress rules. The cgroup is required when rules are present; there
+# is deliberately no host-wide default.
+egress:
+  cgroup: /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod123.slice
+  rules:
+    # Block the cloud metadata service from this workload. Each port in
+    # `ports` becomes its own kernel entry; the map holds 64 entries total.
+    - {cidr: 169.254.169.254/32, ports: [80, 443], action: block}
+
+# Cgroup device rules. runc/crun already attach a device program; cgroup v2
+# runs every attached program and denies if any denies, so verify the runtime
+# interaction before enabling block on a shared cgroup.
+devices:
+  cgroup: /sys/fs/cgroup/system.slice
+  rules:
+    # Deny NVIDIA device nodes in a CPU-only slice. major/minor accept a
+    # number or "*"; access is an rwm string; the map holds 32 rules.
+    - {kind: char, major: "195", minor: "*", access: rw, action: block}

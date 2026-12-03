@@ -1,0 +1,35 @@
+# A node running gVisor (runsc) sandboxes.
+#
+# Inside gVisor the host kernel never sees the workload's syscalls, so eBPF
+# alone cannot evaluate rules for those pods. The gVisor source is additive:
+# the sandbox serialises seccheck trace points over an AF_UNIX SOCK_SEQPACKET
+# socket, the agent maps them to the same event schema, and the existing
+# detectors and sinks process them (`source: "gvisor"`).
+#
+# The socket is created by the agent; the sandbox is the client. Keep it in a
+# directory only the runtime and the agent can reach, and restrict the peer uid.
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: audit
+listen: 127.0.0.1:9464
+output:
+  - stdout
+policiesDir: /etc/oxmoat/policies.d
+
+gvisor:
+  enabled: true
+  # Absolute path. The sandbox's seccheck `remote` sink points here.
+  socket: /run/oxmoat/gvisor.sock
+  # Peer uid accepted at SO_PEERCRED (0 = root; the sandbox runs as root in
+  # its own user namespace on most installations).
+  allowedUid: 0
+  # Group owner of the socket file, for runtimes that do not run as root.
+  socketGid: 0
+  # Bound on concurrent sandbox connections (1..=4096).
+  maxConnections: 256
+
+detectors:
+  # gVisor process points feed the same container-escape table as eBPF events.
+  containerEscape:
+    enabled: true
+    action: observe

@@ -1,0 +1,60 @@
+# Kubernetes control-plane key material.
+#
+# Threat model: a compromised workload or a stolen kubelet credential reads the
+# cluster CA key, an admin kubeconfig, or etcd's data directory. The `allow_exe`
+# list is evaluated in the kernel against the inode of `task->mm->exe_file`, so
+# a renamed copy of `cat` does not inherit the exemption.
+#
+# Audit first: control-plane components legitimately read and write these files
+# during certificate rotation. Enforce only after the audit log shows no
+# unexpected readers for a full rotation window.
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+output:
+  - stdout
+
+files:
+  # Cluster PKI plus every kubeconfig in /etc/kubernetes. `**` is expanded by
+  # fswatch at load and re-expanded after a rotation creates new inodes.
+  - name: k8s-pki
+    paths:
+      - /etc/kubernetes/pki/**
+      - /etc/kubernetes/*.conf
+    # `read` catches credential theft; the write-side ops catch tampering and
+    # replacement. `create` is included because cert rotation writes new files
+    # under the PKI directory before renaming them into place.
+    ops: [read, write, rename, unlink, chmod, chown, create]
+    # Exempt only the control-plane binaries that must read these files. Paths
+    # must be absolute; the match is by executable inode, not by argv[0].
+    allow_exe:
+      - /usr/local/bin/kube-apiserver
+      - /usr/local/bin/kube-controller-manager
+      - /usr/local/bin/kube-scheduler
+      - /usr/local/bin/etcd
+      - /usr/bin/kubelet
+      - /usr/bin/kubeadm
+    action: observe
+    severity: critical
+
+  # etcd's data directory. Writes by anything other than etcd itself are the
+  # interesting signal; reads are not watched here because backup tooling reads
+  # snapshots and would generate a large, low-value event stream.
+  - name: etcd-data
+    paths:
+      - /var/lib/etcd/**
+    ops: [write, rename, unlink, chmod, chown]
+    allow_exe:
+      - /usr/local/bin/etcd
+    action: observe
+    severity: high
+
+  # Kubelet serving/client certificates. Rotation is performed by kubelet, so
+  # there is intentionally no allow_exe: any write is worth seeing in audit.
+  - name: kubelet-pki
+    paths:
+      - /var/lib/kubelet/pki/**
+    ops: [write, rename, unlink, chmod, chown]
+    action: observe
+    severity: high

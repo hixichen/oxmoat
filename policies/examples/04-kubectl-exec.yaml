@@ -1,0 +1,48 @@
+# kubectl exec / docker exec / nsenter detection.
+#
+# The containerExec detector fires when a process inside a container runs an
+# executable that is not a descendant of the container's original entrypoint.
+# It is not a syscall rule: the kernel supplies the exec event and the app's
+# process tree is tracked in user space.
+#
+# `block` here is dormant while the policy mode is audit. Keep it audit until
+# the audit report shows that no legitimate init container, sidecar, or debug
+# workflow is caught.
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: containers
+output:
+  - stdout
+
+syscalls:
+  rules:
+    # nsenter does not necessarily exec a shell; it calls setns on the target
+    # namespace. Observe it so an exec that is missed by the detector still
+    # leaves a syscall record. Escalating this to block needs the same audit
+    # evidence as the container-exec rule.
+    - name: container-setns
+      syscalls: [setns]
+      action: observe
+
+containerExec:
+  action: block
+  # Parent comms that legitimately exec into containers. Each name must be a
+  # non-empty task comm of at most 15 bytes; these are the runtimes and the
+  # kubelet, not the shell the operator runs. Extend this list from the audit
+  # events rather than guessing.
+  ignore_parent_comm:
+    - containerd-shim
+    - runc
+    - crun
+    - conmon
+    - dockerd
+    - kubelet
+  # Only these executables are candidates. A container whose entrypoint is
+  # itself /bin/sh is excluded by the process-tree check, not by this list;
+  # `binaries` narrows the detector to interactive shells and nsenter.
+  binaries:
+    - /bin/sh
+    - /bin/bash
+    - /bin/dash
+    - /usr/bin/nsenter

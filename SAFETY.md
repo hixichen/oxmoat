@@ -55,6 +55,42 @@ Further structural guarantees of how Oxmoat uses eBPF:
   a missing field disables the guard with a doctor WARN. Reads are
   `bpf_probe_read_kernel`, so even a wrong offset yields wrong *data*, not a crash.
 
+### 1.1 Kernel stability: how we test that Oxmoat does not crash or destabilise the kernel
+
+The verifier rules out the classic crash: an eBPF program cannot dereference a bad pointer,
+loop forever or write kernel memory. What it cannot rule out is a **bug in the kernel itself**:
+in the verifier, a helper, a BPF link or trampoline, or the teardown of programs and maps. Those
+bugs exist (they are fixed in stable kernels every year) and they surface as an oops, a
+`WARNING:`, a lockup, an RCU stall or a tainted kernel. Oxmoat is therefore tested for kernel
+side effects, not only for its own behaviour:
+
+| Residual risk | Test | Runs on | Pass criterion |
+|---|---|---|---|
+| A program the kernel rejects or mis-verifies | `oxmoat doctor --load-all` loads every program variant | all 7 kernels (5.15–7.0) and x86_64 CI | every planned program loads; verifier instruction count and stack depth recorded per program |
+| Any oops, `BUG:`, `WARNING:`, soft/hard lockup, RCU stall, hung task, GPF, list/refcount corruption, KASAN/UBSAN report or panic message | kernel-health check: kernel log position and `/proc/sys/kernel/tainted` recorded at the start of every vm-test suite and compared at the end | every vm-test run (7 kernels, dev VM, `verify.sh`, x86_64 CI) | no new matching kernel line and no new taint bit; the one documented 5.15 warning is allowlisted |
+| Attach/detach and teardown bugs (links, trampolines, map and program freeing) | `churn`: 25 start/stop cycles in enforce mode, every fifth by `SIGKILL`, then the kernel-health check | every vm-test run | no leaked program or map, clean kernel log and taint mask |
+| Problems that only appear under sustained load | `stress`: 5 minutes of file, exec and ioctl load in enforce mode with a policy that matches nothing | all 7 kernels (`OXMOAT_STRESS=1`) | no block, kill or compat event; 0 kernel drops; RSS flat; clean kernel log |
+| Slow leaks and drift | `soak`: 15 minutes at a nominal event rate | dev VM | memory, file descriptors and map memory plateau; 0 drops |
+| A wrong decision in kernel code (a false kill or block) | `oxmoat selftest bpf`: `BPF_PROG_TEST_RUN` of the syscall program with crafted contexts; kill cases run in a forked child | all 7 kernels and x86_64 CI | 22 (aarch64) / 24 (x86_64) cases pass; only the child is killed |
+| Garbage reaching the kernel through maps | fuzzing of every user-space parser (9 targets); every shared struct proven padding-free (`oxmoat-common/tests/padding.rs`); Valgrind memcheck of the live agent | dev VM, test VM | 0 crashes; no implicit padding; no uninitialised bytes passed to `bpf(2)` |
+
+The checks have positive controls: a synthetic `WARNING:` written to the kernel log makes the
+kernel-health check fail, and a deliberate leak makes LeakSanitizer report it.
+
+**Not covered yet (honest gaps):** a run on a debug kernel with KASAN, KCSAN and lockdep (the
+strongest detector of kernel memory and locking bugs triggered by our programs; planned as an
+extra matrix target booted with `testbed/matrix/boot-kernel.sh`), kernels older than 5.15, and
+x86_64 kernels other than the CI runner's.
+
+Run it yourself:
+
+```bash
+sudo testbed/vm-test.sh                                    # includes churn and the kernel-health check
+sudo OXMOAT_VMTEST_ONLY="churn" testbed/vm-test.sh         # just the churn scenario
+OXMOAT_STRESS=1 testbed/matrix/run-targets.sh              # all seven kernels, with stress
+sudo testbed/soak.sh 15
+```
+
 ## 2. What can still go wrong, and the containment for each
 
 eBPF safety is about kernel *integrity*. Operational risk remains, mostly from enforcement:
@@ -205,3 +241,39 @@ expose it; the kernel's 512 B limit remains the hard bound.
   `/readyz` shows as zero connections.
 - eBPF guarantees kernel memory safety, not policy correctness: a policy that blocks a critical
   path in `enforce` mode will do exactly that. Always roll out in `audit` first.
+
+## 5. Rust `unsafe`
+
+**Why any `unsafe` exists.** Rust's safety guarantee stops at the kernel boundary. Each remaining
+`unsafe` block does one thing the type system cannot check, and states its invariant in a
+`// SAFETY:` comment:
+
+| Where | Sites | Why it cannot be safe Rust |
+|---|---|---|
+| Kernel programs (`oxmoat-ebpf`, `oxmoat-ebpf-fmod`, Rust) | 76 | Every aya-ebpf helper (`bpf_probe_read_kernel`, map access, context reads) is `unsafe` by API. The kernel verifier, not the Rust compiler, is the safety boundary here (§1). The CO-RE C programs are covered by the same verifier. |
+| `oxmoat/src/bpf_sys.rs` | 3 | The raw `bpf(2)` syscall for what aya cannot express (`fmod_ret` programs, the attach probe): zeroing a kernel ABI struct, the syscall, and owning the returned descriptor. One module, one invariant per helper. |
+| `oxmoat-common` | 3 | `Plain`/`aya::Pod` for the 24 shared structs (one macro), and `read_struct`/`as_bytes` over them. Sound because every shared struct is proven padding-free and integer-only. |
+| `oxmoat/src/gvisor.rs` | 2 | `tokio::AsyncFd::register`: tokio made it `unsafe` because it cannot prove the descriptor stays open; we pass an owned descriptor. |
+| `oxmoat/src/loader.rs` | 1 block | glibc `malloc_trim`, an `extern "C"` call with no safe wrapper. |
+| `oxmoat/src/selftest.rs` | 16 | The `oxmoat selftest bpf` harness only: `fork` (to run kill cases in a child), a 32-bit `mmap`, and the `int 0x80` shim that issues a real 32-bit syscall. Not on the agent's run path. |
+
+**What was removed.** The agent went from 70 to 23 `unsafe` sites, and `oxmoat-common` from 26 to 3.
+Hand-written libc socket code (the gVisor listener, the mode socket, peer credentials, page size,
+clock ticks) now uses the safe `rustix` wrappers. The duplicated raw `bpf(2)` helpers in
+`fmod.rs` and `attach_probe.rs` were merged into `bpf_sys.rs`, and union references were replaced
+by direct field writes. `aya::Pod` was removed from four enums, where an undefined discriminant
+read from a map would be undefined behaviour. `read_struct` and `as_bytes` were narrowed from
+`T: Copy` to the sealed `T: Plain`.
+
+**Enforced by the compiler, not by review.**
+- `oxmoat-core`, all the logic, is `#![forbid(unsafe_code)]`.
+- `oxmoat` and `oxmoat-common` deny `clippy::undocumented_unsafe_blocks`: an `unsafe` block or
+  impl without a `// SAFETY:` comment fails `cargo clippy`.
+- `oxmoat-common/tests/padding.rs` fails if any shared struct gains implicit padding. That test
+  found four structs with hidden padding bytes, which were copied into BPF maps uninitialised;
+  they now have explicit, zeroed `_pad` fields mirrored in `oxmoat_abi.h`.
+- Unit tests run under LeakSanitizer and the agent under Valgrind memcheck (`MILESTONES.md`).
+
+New `unsafe` follows `.claude/skills/oxmoat-rust/SKILL.md`: prefer a safe crate (`rustix`,
+`std`); otherwise isolate it in the smallest helper with one invariant.
+

@@ -1,0 +1,28 @@
+# sshd configuration, host keys, authorized_keys and PAM authentication.
+#
+# `ssh.config: true` adds one built-in observe-only file rule (named
+# `ssh-config`) for writes to:
+#   /etc/ssh/sshd_config, /etc/ssh/sshd_config.d/**,
+#   /etc/ssh/ssh_host_*,
+#   /root/.ssh/authorized_keys, /home/*/.ssh/authorized_keys,
+#   /etc/pam.d/sshd, /etc/pam.d/common-auth
+# The ops are write, rename, unlink, chmod and chown. Reads of host keys are
+# normal and are not watched.
+#
+# `ssh.auth: true` attaches uprobes to libpam (pam_authenticate and
+# pam_acct_mgmt) for sshd and emits ssh_auth events with the PAM result. It is
+# observe-only by construction: PAM sits after authentication, so there is no
+# safe verdict to return here.
+#
+# Audit by default: these files change during a normal OS upgrade, and the
+# first deployment needs to establish which tools do it on this fleet.
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: host
+output:
+  - stdout
+
+ssh:
+  config: true
+  auth: true

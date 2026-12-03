@@ -1,0 +1,43 @@
+# Block kernel attack surface from inside containers.
+#
+# Why block and not kill: `block` denies the syscall before the operation is
+# performed on an LSM or kprobe-override rung, so the container sees EPERM and
+# the node stays up. `kill` is available for the same syscalls but terminates
+# the task after the entry decision; use it only when a blocked container is
+# itself considered hostile.
+#
+# This sample starts in audit (the default), so every match is reported with
+# `would_block: true` and no verdict is returned. Promote it only after the
+# audit report shows no legitimate container workload using these calls.
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: containers
+output:
+  - stdout
+
+syscalls:
+  rules:
+    # ptrace is the classic cross-container inspection primitive. The LSM
+    # `ptrace_access_check` hook sees only PTRACE_MODE_ATTACH requests, so
+    # ordinary /proc namespace reads are not blocked.
+    - name: deny-ptrace-in-containers
+      syscalls: [ptrace]
+      action: block
+
+    # Loading a module needs CAP_SYS_MODULE, but a privileged or newly-escaped
+    # container should still not be able to change the host kernel. This agent
+    # has no LSM/fmod_ret hook for module loading, so the rule resolves to the
+    # kprobe override (weak, syscall entry) or is downgraded to audit where
+    # error injection is unavailable.
+    - name: deny-module-load-in-containers
+      syscalls: [init_module, finit_module]
+      action: block
+
+    # bpf(2) is both a container-escape primitive and a common observability
+    # tool inside privileged pods. Keep it audit-only until the node's
+    # eBPF-based agents are on the allow-list (scope is container-only; the
+    # host's own bpf activity is not matched).
+    - name: deny-bpf-in-containers
+      syscalls: [bpf]
+      action: block

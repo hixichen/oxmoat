@@ -1,0 +1,53 @@
+# Container binary drift and service-account token reads.
+#
+# Container path rules are prefix matches on the *in-container* path, evaluated
+# only when the task's mount namespace differs from the host's. They are
+# independent of the image: a workload that rewrites /usr/bin/curl at runtime
+# is drift regardless of which layer the file came from.
+#
+# Audit first. In particular, package installs at container start legitimately
+# write under /usr/bin; exclude those workloads or keep the rule observe-only.
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: containers
+output:
+  - stdout
+
+containerPaths:
+  # Binaries and shared libraries are immutable in a well-built image. The
+  # kernel hashes the walked dentry path and compares it against at most 12
+  # prefixes from the whole policy (kernel limit), so this list is deliberately
+  # short rather than every writable directory in the image.
+  - name: container-binary-drift
+    prefixes:
+      - /bin
+      - /sbin
+      - /usr/bin
+      - /usr/sbin
+      - /usr/local/bin
+      - /lib
+      - /lib64
+      - /usr/lib
+    # `write`/`create` catch replacement and new files; `rename` catches the
+    # atomic replace pattern used by package managers and malware alike;
+    # `chmod` catches making a dropped file executable.
+    ops: [write, create, rename, chmod]
+    action: observe
+    severity: high
+
+  # Every pod gets this token; reading it from a process that is not the app is
+  # a strong signal of lateral movement or a debug shell. Reads are cheap to
+  # evaluate (one prefix comparison per open in a container).
+  - name: serviceaccount-token-read
+    prefixes:
+      - /var/run/secrets/kubernetes.io/serviceaccount
+    ops: [read]
+    action: observe
+    severity: high
+
+containerExec:
+  # Pair the token rule with the exec detector: a new shell in the app's
+  # container is how the token is usually read. Observe until the parent-comm
+  # ignore list matches the node's runtime and CI tooling.
+  action: observe

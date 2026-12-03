@@ -408,6 +408,46 @@ bpf_prog_entries() {
 }
 BASELINE_PROGS="$(bpf_prog_entries)"
 
+# Kernel health (SAFETY.md §1.1): eBPF cannot crash the kernel by design, but a
+# kernel bug in a helper, a link or the verifier could still oops, warn, stall
+# or taint it. The suite records the kernel log position and taint mask at the
+# start and fails on any new oops/BUG/WARNING/lockup/stall/corruption line or
+# new taint bit at the end (and after the churn scenario).
+KLOG_PATTERN='BUG:|Oops|WARNING:|general protection fault|Unable to handle kernel|soft lockup|hard LOCKUP|rcu.*(stall|detected stalls)|blocked for more than|hung_task|Kernel panic|kernel BUG|refcount_t:|list_(add|del) corruption|use-after-free|KASAN|UBSAN|kmemleak'
+# Known, documented and harmless (SAFETY.md §4): 5.15 warns once that tracing
+# programs reference BPF_F_NO_PREALLOC hash maps.
+KLOG_ALLOW='trace type BPF program uses run-time allocation|bpf_check.*run-time allocation'
+kernel_log_lines() { $SUDO dmesg 2>/dev/null | wc -l || echo 0; }
+kernel_taint() { cat /proc/sys/kernel/tainted 2>/dev/null || echo 0; }
+KLOG_START="$(kernel_log_lines)"
+TAINT_START="$(kernel_taint)"
+
+# kernel_health_check <label> <since-line>: print new suspicious kernel lines
+# and new taint bits; return non-zero if any.
+kernel_health_check() {
+  local label="$1" since="$2" now new bad taint added
+  now="$(kernel_log_lines)"
+  if [ "$now" -lt "$since" ]; then
+    # The ring buffer wrapped: check everything that is still there.
+    since=0
+  fi
+  new="$($SUDO dmesg 2>/dev/null | tail -n "+$((since + 1))" || true)"
+  bad="$(printf '%s\n' "$new" | grep -E "$KLOG_PATTERN" | grep -vE "$KLOG_ALLOW" || true)"
+  taint="$(kernel_taint)"
+  added=$(( taint & ~TAINT_START ))
+  # A W (512) taint from the allowlisted 5.15 warning alone is accepted.
+  if [ "$added" -eq 512 ] && [ -z "$bad" ] &&
+      printf '%s\n' "$new" | grep -qE "$KLOG_ALLOW"; then
+    added=0
+  fi
+  if [ -n "$bad" ] || [ "$added" -ne 0 ]; then
+    echo "FAIL: kernel health after $label: new taint bits $added (was $TAINT_START, now $taint)" >&2
+    [ -n "$bad" ] && printf '  kernel: %s\n' "$bad" | head -40 >&2
+    return 1
+  fi
+  return 0
+}
+
 PID_NS="$(readlink "/proc/$$/ns/pid" | sed 's/.*\[\([0-9]*\)\]/\1/')"
 MNT_NS="$(readlink "/proc/$$/ns/mnt" | sed 's/.*\[\([0-9]*\)\]/\1/')"
 PPID_EXPECTED="$$"
@@ -1696,6 +1736,61 @@ PY
 }
 
 # `kill` syscall rule: bpf_send_signal(SIGKILL) from sys_enter.
+# Load/unload churn: attach and detach every planned program 25 times in
+# enforce mode, every fifth stop a SIGKILL (no cleanup path runs). Program and
+# map teardown, link release and RCU freeing are where kernel bugs in BPF
+# attach paths have shown up; the kernel log, taint mask, leaked programs and
+# leaked maps are checked afterwards.
+# Ids of named BPF maps, excluding systemd's (`sd_*`); every agent map is
+# named, while systemd may create unnamed maps for units started mid-test.
+bpf_named_map_ids() {
+  $SUDO bpftool map list 2>/dev/null | awk '
+    /^[0-9]+:/ {
+      id = $1; sub(":", "", id); name = ""
+      for (i = 1; i <= NF; i++) if ($i == "name") name = $(i + 1)
+      if (name != "" && name !~ /^sd_/) print id
+    }' | sort || true
+}
+
+run_churn_scenario() {
+  local name="churn"
+  local work events log since before_progs before_maps i
+  work="$(mktemp -d "/tmp/oxmoat-churn.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  since="$(kernel_log_lines)"
+  before_progs="$(bpf_prog_entries)"
+  before_maps="$(bpf_named_map_ids)"
+  for i in $(seq 1 25); do
+    : >"$events"
+    : >"$log"
+    chmod 666 "$events" "$log"
+    start_agent "$name" "$events" "$log" \
+      --policy policies/k8s-control-plane.yaml --mode enforce --log-format json
+    /bin/true
+    if [ $((i % 5)) -eq 0 ]; then
+      $SUDO kill -KILL "$AGENT_PID" 2>/dev/null || true
+      wait_pid "$PID" 10 || true
+      PID=""
+      AGENT_PID=""
+    else
+      stop_agent
+    fi
+  done
+  assert_no_new_progs "$name" "$before_progs" "$(bpf_prog_entries)" "$events"
+  local after_maps leaked_maps _
+  for _ in $(seq 1 50); do
+    after_maps="$(bpf_named_map_ids)"
+    leaked_maps="$(comm -13 <(printf '%s\n' "$before_maps") <(printf '%s\n' "$after_maps") | sed '/^$/d' | wc -l)"
+    [ "$leaked_maps" -eq 0 ] && break
+    sleep 0.1
+  done
+  [ "$leaked_maps" -eq 0 ] || fail_scenario "$name" "$leaked_maps BPF maps left behind after 25 start/stop cycles" "$events"
+  kernel_health_check "$name" "$since" || fail_scenario "$name" "kernel log or taint changed during churn" "$events"
+  echo "==> [$name] PASS (25 start/stop cycles, 5 by SIGKILL; no leaked programs or maps; kernel log and taint clean)"
+  safe_rm_rf "$work" || true
+}
+
 run_kill_scenario() {
   local name="kill"
   skip_unless "$name" syscalls || return 0
@@ -2127,8 +2222,31 @@ run_no_pin_scenario() {
 }
 
 # M7: the scratch image emulating the DaemonSet (no Kubernetes here).
+# run_container_image_scenario [name] [privileged|caps]
+# `caps` runs the image with the Helm chart's default security context
+# (deploy/helm/oxmoat values `securityContext`): no privileged container, all
+# capabilities dropped except the six the agent needs, seccomp unconfined
+# (bpf(2)/perf_event_open), no-new-privileges, a read-only root filesystem
+# with a tmpfs /run (the chart's emptyDir for the mode socket), and the
+# runtime's default AppArmor profile. It proves the default chart works, not
+# just the privileged escape hatch.
 run_container_image_scenario() {
-  local name="container-image"
+  local name="${1:-container-image}" security="${2:-privileged}"
+  local -a security_args
+  case "$security" in
+    privileged) security_args=(--privileged) ;;
+    caps)
+      security_args=(
+        --cap-drop=ALL
+        --cap-add=CAP_BPF,CAP_PERFMON,CAP_SYS_ADMIN,CAP_SYS_RESOURCE,CAP_SYS_PTRACE,CAP_DAC_READ_SEARCH
+        --security-opt seccomp=unconfined
+        --security-opt no-new-privileges
+        --read-only
+        --tmpfs /run
+      )
+      ;;
+    *) fail_scenario "$name" "unknown security mode $security" /dev/null ;;
+  esac
   if ! have_tool podman; then
     echo "==> [$name] SKIP: podman is not installed"
     return 0
@@ -2178,7 +2296,7 @@ run_container_image_scenario() {
     : >"$events"
     : >"$log"
     timeout 60 $SUDO podman rm -f "$PODMAN_CONTAINER" >/dev/null 2>&1 || true
-    $SUDO podman run --name "$PODMAN_CONTAINER" --pid=host --privileged \
+    $SUDO podman run --name "$PODMAN_CONTAINER" --pid=host "${security_args[@]}" \
       -p "127.0.0.1:$port:9464" \
       -v /sys/kernel/btf:/sys/kernel/btf:ro \
       -v /sys/kernel/debug:/sys/kernel/debug:ro \
@@ -4146,6 +4264,7 @@ run_timed enforce-audit run_enforce_audit_scenario
 run_timed enforce-kprobe-downgrade run_enforce_downgrade_scenario
 run_timed enforce-kprobe-override run_enforce_kprobe_override_scenario
 run_timed kill run_kill_scenario
+run_timed churn run_churn_scenario
 run_timed container-paths run_container_paths_scenario container-paths audit
 run_timed container-paths-enforce run_container_paths_scenario container-paths-enforce enforce
 run_timed ssh-auth run_ssh_auth_scenario
@@ -4164,11 +4283,15 @@ run_timed obs-check run_obs_check_scenario
 run_timed fault-m11 run_m11_fault_scenario
 run_timed no-pin run_no_pin_scenario
 run_timed systemd run_systemd_scenario
-run_timed container-image run_container_image_scenario
+run_timed container-image run_container_image_scenario container-image privileged
+run_timed container-image-caps run_container_image_scenario container-image-caps caps
 run_timed cgroup-enforcement run_cgroup_scenario
 run_timed gvisor run_gvisor_scenario
 run_timed firecracker run_firecracker_scenario
 run_timed firecracker-real run_firecracker_real_scenario
+
+echo "==> checking kernel health (log since suite start, taint mask)"
+kernel_health_check "the suite" "$KLOG_START" || exit 1
 
 echo "==> checking for leftovers"
 if pgrep -x oxmoat >/dev/null 2>&1; then

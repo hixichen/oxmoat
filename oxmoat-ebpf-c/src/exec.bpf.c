@@ -21,6 +21,7 @@
 
 #include "oxmoat_abi.h"
 #include "aya_shared_maps.h"
+#include "oxmoat_jail.h"
 
 /* Weak, shape-identical definitions: `bpftool gen object` merges them with
  * the Rust object's strong map definitions (see aya_shared_maps.h). The C
@@ -162,6 +163,98 @@ static __always_inline void copy_parent_comm(__u8 *dst,
 		bpf_core_read_str(dst, OXMOAT_COMM_LEN, &parent->comm);
 }
 
+/* The default kernel-recognised exec name (DESIGN §27.1). User space accepts
+ * configured aliases; the kernel registers the default for cheap membership. */
+static __always_inline int oxe_name_is_firecracker(const char *path)
+{
+	__u8 name[OXMOAT_FILENAME_BYTES] = {};
+	int end, i, start;
+
+	if (!path)
+		return 0;
+	if (bpf_probe_read_kernel_str(name, sizeof(name), path) < 0)
+		return 0;
+	end = 0;
+#pragma unroll
+	for (i = 0; i < (int)sizeof(name); i++) {
+		if (name[i] == 0)
+			break;
+		end = i + 1;
+	}
+	start = end - 11; /* "firecracker" */
+	if (start < 0)
+		return 0;
+	if (start > 0 && name[start - 1] != '/')
+		return 0;
+	return name[start] == 'f' && name[start + 1] == 'i' && name[start + 2] == 'r' &&
+	       name[start + 3] == 'e' && name[start + 4] == 'c' && name[start + 5] == 'r' &&
+	       name[start + 6] == 'a' && name[start + 7] == 'c' && name[start + 8] == 'k' &&
+	       name[start + 9] == 'e' && name[start + 10] == 'r';
+}
+
+static __always_inline int oxe_jail_root(struct task_struct *task, __u64 *dev, __u64 *ino)
+{
+	struct fs_struct *fs = BPF_CORE_READ(task, fs);
+	struct dentry *root;
+	struct inode *inode;
+	struct super_block *sb;
+
+	if (!fs)
+		return 0;
+	root = BPF_CORE_READ(fs, root.dentry);
+	if (!root)
+		return 0;
+	inode = BPF_CORE_READ(root, d_inode);
+	if (!inode)
+		return 0;
+	sb = BPF_CORE_READ(inode, i_sb);
+	if (!sb)
+		return 0;
+	*dev = BPF_CORE_READ(sb, s_dev);
+	*ino = BPF_CORE_READ(inode, i_ino);
+	return *dev != 0 && *ino != 0;
+}
+
+/* F1: a task already registered as a jailed VMM executed a program. Register
+ * the VMM itself on its first exec; the jailer has already pivot_root'ed and
+ * dropped uid/gid by then. */
+static __always_inline int oxe_jail_exec(const struct oxmoat_config *cfg,
+					 struct task_struct *task, __u32 tgid,
+					 const char *filename, int can_block)
+{
+	struct oxmoat_jailed_task *jail;
+	struct oxmoat_jailed_task value = {};
+	__u64 uid_gid = bpf_get_current_uid_gid();
+	__u32 uid = (__u32)uid_gid;
+
+	if (!cfg->firecracker_enabled)
+		return 0;
+	jail = oxj_jail_lookup(tgid, task);
+	if (jail) {
+		if (can_block && cfg->firecracker_block_exec &&
+		    policy_enforces(cfg->firecracker_exec_bits) &&
+		    enforcement_active(cfg, task, tgid))
+			return 1;
+		return 0;
+	}
+	if (uid == 0 || !oxe_name_is_firecracker(filename))
+		return 0;
+	if (!oxe_jail_root(task, &value.root_dev, &value.root_ino))
+		return 0;
+	/* A direct /usr/bin/firecracker has the host root; a jailed one was
+	 * pivot_root'ed to a different inode. `oxe_parent_is_jailer` is kept as
+	 * documentation of the normal chain but cannot be used: `--new-pid-ns`
+	 * reparents the VMM to pid 1 of the new namespace. */
+	if (value.root_dev == cfg->host_root_dev && value.root_ino == cfg->host_root_ino)
+		return 0;
+	value.start_boottime = oxj_group_start(task);
+	value.flags = OXMOAT_JAIL_REGISTERED | OXMOAT_JAIL_UID_DROPPED;
+	value.uid = uid;
+	value.gid = uid_gid >> 32;
+	bpf_map_update_elem(&JAILED, &tgid, &value, BPF_ANY);
+	return 0;
+}
+
 /* Shared body. `trace_ctx` is non-NULL only for the tracepoint variant, which
  * carries the filename from the tracepoint record instead of linux_binprm. */
 static __always_inline int emit_exec(struct linux_binprm *bprm, __u8 source,
@@ -173,6 +266,7 @@ static __always_inline int emit_exec(struct linux_binprm *bprm, __u8 source,
 	struct task_struct *task;
 	__u64 pid_tgid;
 	__u32 tgid, loc, vpid;
+	const char *jail_name = 0;
 	int from_outside, blocked = 0;
 
 	task = bpf_get_current_task_btf();
@@ -188,6 +282,16 @@ static __always_inline int emit_exec(struct linux_binprm *bprm, __u8 source,
 
 	vpid = task_vpid(task);
 	from_outside = exec_from_outside(cfg, task);
+	if (tp) {
+		__u32 jloc = BPF_CORE_READ(tp, __data_loc_filename);
+
+		if ((jloc & 0xffff) && (jloc >> 16) > 1)
+			jail_name = (char *)tp + (jloc & 0xffff);
+	} else if (bprm) {
+		jail_name = BPF_CORE_READ(bprm, filename);
+	}
+	if (oxe_jail_exec(cfg, task, tgid, jail_name, can_block))
+		blocked = 1;
 	/* A container start (vpid == 1) is not an out-of-band exec (§5.7), and
 	 * the verdict never depends on the ring buffer or event emission. */
 	if (can_block && from_outside && vpid > 1 &&

@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use aya::maps::perf::{PerfEvent, PerfEventArray, PerfEventArrayBuffer};
-use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::{FEntry, KProbe, Lsm, RawTracePoint, TracePoint};
 use aya::util::online_cpus;
 use aya::{Btf, Ebpf, EbpfLoader};
 use oxmoat_common::{
-    arch_kind, consts, lsm_class, rule_action, stats, ArgMatch, Config, KernelOffsets, PathRule,
-    TpOffsets,
+    arch_kind, consts, jail_flags, lsm_class, rule_action, stats, ArgMatch, Config, JailedTask,
+    KernelOffsets, PathRule, TpOffsets,
 };
 use oxmoat_core::btf;
 use oxmoat_core::caps::{self, AttachPlan, Capabilities, Enforcement, Method, Transport};
@@ -143,6 +143,10 @@ pub fn run(
     cli_require_enforcement: bool,
     settings: &crate::cli::RunSettings,
 ) -> Result<()> {
+    // Authoritative: the agent config decides whether the jail fast paths and
+    // the SIGSYS hook are attached. `build_run` also sets this on the compiled
+    // policy; doing it here keeps the loader self-contained.
+    compiled.firecracker_enabled = settings.firecracker.enabled;
     let listen = settings.listen.as_str();
     let stats_interval = settings.stats_interval;
     let ringbuf_bytes = settings.ringbuf_size;
@@ -313,6 +317,49 @@ pub fn run(
         &mut enforcement_maps,
         settings.btf.as_deref(),
     );
+    // Membership eviction rides on `sched_process_exit`. Without it a stale
+    // entry can outlive its tgid; the per-lookup start-time check makes that
+    // harmless, but the DESIGN §27.1 contract is stronger: enforcement is
+    // disabled and the degradation is visible in `/readyz` and `doctor`.
+    let mut firecracker_degraded = false;
+    if compiled.firecracker_enabled && !attached.on_exit {
+        tracing::warn!(
+            "sched_process_exit is not attached; Firecracker enforcement (exec deny, file deny, namespace kill) is disabled"
+        );
+        config.firecracker_block_exec = 0;
+        config.firecracker_block_file = 0;
+        config.firecracker_kill_syscall = 0;
+        plan.attach_failures.push((
+            "firecracker_enforcement".to_owned(),
+            "no on_exit hook".to_owned(),
+        ));
+        firecracker_degraded = true;
+    }
+    // F1 and F3 deny from the CO-RE LSM programs only; the fmod_ret shells are
+    // the Rust file/exec cores and carry no jail logic. Never advertise a
+    // block that no attached program performs (a silent no-op enforcement).
+    if compiled.firecracker_enabled {
+        let exec_lsm = attached.on_exit && plan.exec.method == Method::Lsm && attached.exec > 0;
+        let files_lsm = attached.on_exit && plan.files.method == Method::Lsm && attached.files > 0;
+        let exec = u8::from(exec_lsm && plan.exec_enforcement.can_block());
+        let files = u8::from(files_lsm && plan.files_enforcement.can_block());
+        if config.firecracker_block_exec != exec || config.firecracker_block_file != files {
+            if attached.on_exit && (!exec_lsm || !files_lsm) {
+                tracing::warn!(
+                    exec_lsm,
+                    files_lsm,
+                    "no CO-RE LSM exec/file hook; F1/F3 stay observe-only (the built-in block rules cannot deny)"
+                );
+                plan.attach_failures.push((
+                    "firecracker_f1_f3".to_owned(),
+                    "no CO-RE LSM hook".to_owned(),
+                ));
+            }
+            config.firecracker_block_exec = exec;
+            config.firecracker_block_file = files;
+            firecracker_degraded = true;
+        }
+    }
     if attached.path_chmod {
         // Exactly one `chmod` event: `inode_setattr` now skips mode-only
         // changes and leaves them to `path_chmod`.
@@ -392,6 +439,7 @@ pub fn run(
         append_downgraded(&mut compiled, &attached.container_downgraded);
     }
     if attached.path_chmod
+        || firecracker_degraded
         || attached.syscall_enforce_method != plan_method(&plan)
         || config.compat_enforce_path != 0
     {
@@ -423,7 +471,10 @@ pub fn run(
         if feature == "ssh_auth" && !compiled.ssh.auth {
             continue;
         }
-        if feature == "syscalls" && compiled.syscall_filter.is_empty() {
+        if feature == "syscalls"
+            && compiled.syscall_filter.is_empty()
+            && !compiled.firecracker_enabled
+        {
             continue;
         }
         if count == 0 {
@@ -455,6 +506,29 @@ pub fn run(
         .iter()
         .map(|(policy, mode)| (policy.clone(), mode.to_string()))
         .collect();
+    // Jails that started before this agent are invisible to the exec hook and
+    // the map starts empty on every start (DESIGN §27.1). Scan /proc once and
+    // seed both the user-space table and the kernel `JAILED` map so F1/F3/F5
+    // stay armed for them.
+    let (firecracker_table, firecracker_scan_us) = if settings.firecracker.enabled {
+        let (table, scan_us) = crate::firecracker::scan(&settings.firecracker, config.host_mnt_ns);
+        match seed_jailed_map(&mut ebpf, &table) {
+            Ok(seeded) => tracing::info!(
+                jails = table.len(),
+                seeded,
+                scan_ms = scan_us as f64 / 1000.0,
+                "firecracker startup scan"
+            ),
+            Err(err) => tracing::warn!(
+                error = %format!("{err:#}"),
+                jails = table.len(),
+                "cannot register pre-existing jails in the kernel map"
+            ),
+        }
+        (table, scan_us)
+    } else {
+        (oxmoat_core::firecracker::JailTable::default(), 0)
+    };
     let logger = init_ebpf_logger(&mut ebpf);
     let stats_map: PerCpuArray<MapData, u64> = ebpf
         .take_map(consts::MAP_STATS)
@@ -468,6 +542,7 @@ pub fn run(
         &attached,
         &capabilities,
     )?));
+    telemetry.set_firecracker_enabled(settings.firecracker.enabled);
     telemetry.set_watched_inodes(file_watch.watched_inodes() as u64);
     let mode_slots: Vec<RuleSlot> = compiled
         .rule_modes
@@ -562,6 +637,9 @@ pub fn run(
             sink: Arc::clone(&sink),
             escape: settings.escape,
             drift,
+            firecracker: settings.firecracker.clone(),
+            firecracker_table,
+            firecracker_scan_us,
         },
     )?;
     handler.capabilities(&capabilities, &plan)?;
@@ -1074,19 +1152,23 @@ fn build_facts(
                 !plan.unavailable.iter().any(|f| f == "ssh_auth"),
             ),
         ],
-        attach_failures: plan
-            .unavailable
-            .iter()
-            .map(|feature| {
-                let method = match feature.as_str() {
-                    "exec" => plan.exec.method,
-                    "files" => plan.files.method,
-                    "syscalls" => plan.syscalls.method,
-                    _ => plan.ssh_auth.method,
-                };
-                (feature.clone(), method.as_str().to_owned())
-            })
-            .collect(),
+        attach_failures: {
+            let mut failures: Vec<(String, String)> = plan
+                .unavailable
+                .iter()
+                .map(|feature| {
+                    let method = match feature.as_str() {
+                        "exec" => plan.exec.method,
+                        "files" => plan.files.method,
+                        "syscalls" => plan.syscalls.method,
+                        _ => plan.ssh_auth.method,
+                    };
+                    (feature.clone(), method.as_str().to_owned())
+                })
+                .collect();
+            failures.extend(plan.attach_failures.iter().cloned());
+            failures
+        },
         programs_attached: {
             // `on_exec` is counted in `tracepoints` when the tracepoint is the
             // exec method; fmod shells are counted once through `fmod`.
@@ -1372,6 +1454,7 @@ fn read_stats(map: &PerCpuArray<MapData, u64>) -> KernelStats {
         cgroup_device: counter(map, stats::CGROUP_DEVICE),
         cgroup_denied: counter(map, stats::CGROUP_DENIED),
         path_truncated: counter(map, stats::PATH_TRUNCATED),
+        firecracker_walk_unknown: counter(map, stats::FIRECRACKER_WALK_UNKNOWN),
     }
 }
 
@@ -1393,6 +1476,8 @@ fn init_ebpf_logger(ebpf: &mut Ebpf) -> Option<aya_log::EbpfLogger<EbpfLogSink>>
 
 struct Attached {
     tracepoints: usize,
+    /// `sched_process_exit` attached: required to evict a jailed tgid.
+    on_exit: bool,
     exec: usize,
     files: usize,
     syscalls: usize,
@@ -1437,6 +1522,7 @@ fn attach_planned(
 ) -> Attached {
     let mut attached = Attached {
         tracepoints: 0,
+        on_exit: false,
         exec: 0,
         files: 0,
         syscalls: 0,
@@ -1451,7 +1537,12 @@ fn attach_planned(
     if tracepoints_ready {
         for spec in TRACEPOINTS {
             match attach_tracepoint(ebpf, spec) {
-                Ok(()) => attached.tracepoints += 1,
+                Ok(()) => {
+                    attached.tracepoints += 1;
+                    if spec.name == "on_exit" {
+                        attached.on_exit = true;
+                    }
+                }
                 Err(err) => tracing::warn!(
                     program = spec.name,
                     error = %format!("{err:#}"),
@@ -1730,6 +1821,9 @@ fn attach_planned(
     // BTF resolved the arch's marker field (DESIGN §23.2).
     let compat_detectable = capabilities.compat_syscalls && capabilities.compat_guard;
     attached.syscalls = attach_syscall(ebpf, plan, compiled, compat_detectable);
+    if compiled.firecracker_enabled && attach_firecracker_signal(ebpf) {
+        attached.tracepoints += 1;
+    }
     attached.ssh = attach_ssh_auth(ebpf, plan, compiled);
     let (method, downgraded) =
         attach_syscall_enforcement(ebpf, plan, capabilities, compiled, btf.as_ref(), maps);
@@ -1748,7 +1842,7 @@ fn attach_planned(
     plan.attached
         .insert("ssh_auth".to_owned(), attached.ssh as u64);
     let needs_files = !compiled.file_rules.is_empty() || !compiled.container_path_rules.is_empty();
-    let needs_syscalls = !compiled.syscall_rules.is_empty();
+    let needs_syscalls = !compiled.syscall_rules.is_empty() || compiled.firecracker_enabled;
     for (feature, needed, count) in [
         ("exec", true, attached.exec),
         ("files", needs_files, attached.files),
@@ -2146,15 +2240,21 @@ fn attach_syscall(
     compiled: &CompiledPolicy,
     compat_detectable: bool,
 ) -> usize {
-    // No syscall rule, no observe entry and no way for the built-in 32-bit
-    // guard to fire: attaching `sys_enter` would add a program invocation to
-    // every syscall for nothing (36 ns/syscall in the M12 benchmark). The
-    // guard needs `sys_enter` in audit mode (alert) as well as in enforce mode
-    // (kill), so it is attached whenever compat syscalls are detectable; a
-    // kernel without CONFIG_COMPAT keeps the zero-cost path.
+    // The built-in 32-bit guard alerts in audit mode as well as killing in
+    // enforce mode, so `sys_enter` is also attached whenever compat syscalls
+    // are detectable; a kernel without CONFIG_COMPAT keeps the zero-cost path.
+    // No syscall rule and no observe entry: attaching `sys_enter` would add a
+    // program invocation to every syscall for nothing. This was 36 ns/syscall
+    // in the M12 benchmark. The one exception is the built-in 32-bit guard in
+    // enforce mode: it kills from `sys_enter` where compat is detected, so
+    // that tracepoint is required even with no user syscall rules.
     let compat_kills = compiled.compat_guard.mode == Mode::Enforce
         && compiled.compat_guard.action != RuleAction::Observe;
-    if compiled.syscall_filter.is_empty() && !compat_kills && !compat_detectable {
+    if compiled.syscall_filter.is_empty()
+        && !compat_kills
+        && !compat_detectable
+        && !compiled.firecracker_enabled
+    {
         return 0;
     }
     let result = match plan.syscalls.method {
@@ -2188,6 +2288,32 @@ fn attach_syscall(
             0
         }
     }
+}
+
+/// F7 SIGSYS hook. Attached only when Firecracker detection is enabled; a
+/// failure degrades the SIGSYS signal with a WARN and never stops the agent.
+fn attach_firecracker_signal(ebpf: &mut Ebpf) -> bool {
+    let Some(program) = ebpf.program_mut("firecracker_signal") else {
+        tracing::warn!("firecracker signal program is missing; SIGSYS detection is unavailable");
+        return false;
+    };
+    let program: &mut RawTracePoint = match program.try_into() {
+        Ok(program) => program,
+        Err(err) => {
+            tracing::warn!(error = %err, "firecracker signal program has the wrong type");
+            return false;
+        }
+    };
+    if let Err(err) = program.load() {
+        tracing::warn!(error = %format!("{err:#}"), "loading firecracker_signal failed");
+        return false;
+    }
+    if let Err(err) = program.attach("signal_generate") {
+        tracing::warn!(error = %format!("{err:#}"), "attaching raw_tp/signal_generate failed");
+        return false;
+    }
+    tracing::info!("firecracker SIGSYS hook attached");
+    true
 }
 
 fn attach_raw_sys_enter(ebpf: &mut Ebpf) -> Result<()> {
@@ -2347,6 +2473,50 @@ fn attach_kprobe(ebpf: &mut Ebpf, program_name: &str, function: &str) -> Result<
     Ok(())
 }
 
+/// Insert a user-space `/proc` scan into the kernel `JAILED` map, so a VMM
+/// that started before the agent is still enforced (DESIGN §27.1). The value
+/// carries the jail root `(dev, ino)` and the group leader's start time, so
+/// the kernel can reject a stale entry after pid reuse. Records whose root
+/// could not be resolved are skipped: unknown never blocks.
+fn seed_jailed_map(ebpf: &mut Ebpf, table: &oxmoat_core::firecracker::JailTable) -> Result<usize> {
+    let entries = table.entries();
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut map: HashMap<MapData, u32, JailedTask> = ebpf
+        .take_map(consts::MAP_JAILED)
+        .ok_or_else(|| anyhow!("eBPF map {} is missing", consts::MAP_JAILED))?
+        .try_into()
+        .context("opening JAILED")?;
+    let mut inserted = 0;
+    for record in entries {
+        if record.root_dev == 0 || record.root_ino == 0 {
+            tracing::debug!(
+                jail = %record.id,
+                "startup scan could not resolve the jail root; not registered"
+            );
+            continue;
+        }
+        let mut flags = jail_flags::REGISTERED;
+        if record.uid != 0 || record.gid != 0 {
+            flags |= jail_flags::UID_DROPPED;
+        }
+        let value = JailedTask {
+            root_dev: record.root_dev,
+            root_ino: record.root_ino,
+            start_boottime: crate::firecracker::start_ticks_ns(record.start_time),
+            flags,
+            uid: record.uid,
+            gid: record.gid,
+            _pad: 0,
+        };
+        map.insert(&record.tgid, &value, 0)
+            .with_context(|| format!("registering pre-existing jail {}", record.id))?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
 #[tracing::instrument(skip_all, fields(ebpf_debug))]
 fn build_config(
     compiled: &CompiledPolicy,
@@ -2449,6 +2619,25 @@ fn build_config(
             syscall_nr_offset
         },
         offsets,
+        firecracker_enabled: u8::from(compiled.firecracker_enabled),
+        firecracker_block_exec: u8::from(plan.exec_enforcement.can_block()),
+        firecracker_block_file: u8::from(plan.files_enforcement.can_block()),
+        firecracker_kill_syscall: u8::from(plan.syscalls.method != Method::None),
+        firecracker_exec_bits: compiled.firecracker_guard.exec.policy_bits,
+        firecracker_file_bits: compiled.firecracker_guard.file.policy_bits,
+        firecracker_syscall_bits: compiled.firecracker_guard.syscall.policy_bits,
+        host_root_dev: std::fs::metadata("/")
+            .map(|meta| {
+                use std::os::unix::fs::MetadataExt;
+                meta.dev()
+            })
+            .unwrap_or(0),
+        host_root_ino: std::fs::metadata("/")
+            .map(|meta| {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            })
+            .unwrap_or(0),
     }
 }
 

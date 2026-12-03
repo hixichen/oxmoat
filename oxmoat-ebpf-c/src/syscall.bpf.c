@@ -21,6 +21,7 @@
 
 #include "oxmoat_abi.h"
 #include "aya_shared_maps.h"
+#include "oxmoat_jail.h"
 
 const char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
@@ -408,6 +409,53 @@ static __noinline void oxs_emit_compat(__u32 nr, __u8 source,
 	oxs_bump(OXMOAT_STAT_EVENTS);
 }
 
+/* Firecracker-jail syscalls (DESIGN §27.2 F2/F4/F5/F6/F8). The set is
+ * intentionally explicit: a VMM issues thousands of normal syscalls, and the
+ * agent must only see the anomalous ones from a jailed tgid. */
+static __always_inline __u32 oxs_jail_syscall(__u8 arch, __u32 nr)
+{
+	if (arch == 0) { /* x86_64 */
+		switch (nr) {
+		case 56: case 57: case 58: case 435: /* clone/fork/vfork/clone3 */
+			return OXMOAT_FIRECRACKER_FORK;
+		case 308: case 272: case 165: case 166: case 155: case 161:
+		case 428: case 429: case 430: case 431: case 432:
+		case 433: case 442:
+			return OXMOAT_FIRECRACKER_NAMESPACE;
+		case 105: case 106: case 113: case 114: case 117: case 119:
+		case 122: case 123: case 126:
+			return OXMOAT_FIRECRACKER_CREDENTIAL;
+		case 101: case 310: case 311: case 321: case 298: case 175:
+		case 313: case 176: case 246: case 320: case 250: case 248:
+		case 249: case 425: case 323:
+			return OXMOAT_FIRECRACKER_DANGEROUS_SYSCALL;
+		case 41: case 42: case 53: /* socket/connect/socketpair */
+			return OXMOAT_FIRECRACKER_NETWORK;
+		default:
+			return 0;
+		}
+	}
+	switch (nr) { /* aarch64 */
+	case 220: case 435: /* clone/clone3 */
+		return OXMOAT_FIRECRACKER_FORK;
+	case 268: case 97: case 40: case 39: case 41: case 51:
+	case 428: case 429: case 430: case 431: case 432:
+	case 433: case 442:
+		return OXMOAT_FIRECRACKER_NAMESPACE;
+	case 146: case 144: case 145: case 143: case 147: case 149:
+	case 151: case 152: case 91:
+		return OXMOAT_FIRECRACKER_CREDENTIAL;
+	case 117: case 270: case 271: case 280: case 241: case 105:
+	case 273: case 106: case 104: case 294: case 219: case 217:
+	case 218: case 425: case 282:
+		return OXMOAT_FIRECRACKER_DANGEROUS_SYSCALL;
+	case 198: case 203: case 199:
+		return OXMOAT_FIRECRACKER_NETWORK;
+	default:
+		return 0;
+	}
+}
+
 /* Classification only: no rate limiting, no event. */
 #define OXS_CLASS_IGNORE 0u
 #define OXS_CLASS_NATIVE 1u
@@ -428,6 +476,12 @@ static __noinline __u32 oxs_classify(__u32 nr, const struct oxmoat_config *cfg,
 			return OXS_CLASS_IGNORE;
 		return OXS_CLASS_COMPAT;
 	}
+	if (cfg->firecracker_enabled && oxj_jail_lookup(tgid, task)) {
+		if (oxs_jail_syscall(cfg->arch, nr)) {
+			oxs_bump(OXMOAT_STAT_FIRECRACKER_FORCED);
+			goto jail_forced;
+		}
+	}
 	{
 		__u32 key = nr;
 		__u8 *slot = bpf_map_lookup_elem(&SYSCALL_FILTER, &key);
@@ -443,6 +497,7 @@ static __noinline __u32 oxs_classify(__u32 nr, const struct oxmoat_config *cfg,
 				return OXS_CLASS_IGNORE;
 		}
 	}
+jail_forced:
 	if (!oxs_in_scope(cfg, task) || !oxs_cgroup_allowed(cfg))
 		return OXS_CLASS_IGNORE;
 	return OXS_CLASS_NATIVE;
@@ -512,7 +567,8 @@ static __always_inline int oxs_override_owns(__u32 nr, const __u64 *args,
 
 static __always_inline void oxs_emit_syscall(__u32 nr, const __u64 *args, __u8 source,
 					     const struct oxmoat_config *cfg,
-					     const struct task_struct *task, int blocked)
+					     const struct task_struct *task, int blocked,
+					     int jail_killed)
 {
 	struct oxmoat_syscall_event *event;
 
@@ -525,9 +581,10 @@ static __always_inline void oxs_emit_syscall(__u32 nr, const __u64 *args, __u8 s
 	}
 	*event = (struct oxmoat_syscall_event){};
 	oxs_fill_header(&event->hdr, OXMOAT_EVENT_KIND_SYSCALL, source, cfg, task);
-	if (blocked)
+	if (blocked || jail_killed)
 		event->hdr.flags |= OXMOAT_HEADER_FLAG_ENFORCED_RULE;
-	event->hdr.action = blocked ? OXMOAT_ACTION_BLOCKED : OXMOAT_ACTION_OBSERVED;
+	event->hdr.action = jail_killed ? OXM_ACTION_KILLED :
+			    (blocked ? OXMOAT_ACTION_BLOCKED : OXMOAT_ACTION_OBSERVED);
 	event->nr = nr;
 #pragma unroll
 	for (int i = 0; i < 6; i++)
@@ -566,7 +623,7 @@ static __always_inline int oxs_enter_classified(__u32 class, __u32 nr, const __u
 						__u8 source, const struct oxmoat_config *cfg,
 						const struct task_struct *task)
 {
-	int blocked = 0, killed = 0;
+	int blocked = 0, killed = 0, jail_killed = 0;
 
 	if (class == OXS_CLASS_COMPAT) {
 		oxs_compat_enforce(cfg, task, &killed, &blocked);
@@ -578,11 +635,59 @@ static __always_inline int oxs_enter_classified(__u32 class, __u32 nr, const __u
 	}
 	if (oxs_override_owns(nr, args, cfg, task))
 		return 0;
+	if (cfg->firecracker_enabled && oxj_jail_lookup(oxs_tgid(), task) &&
+	    oxs_jail_syscall(cfg->arch, nr) == OXMOAT_FIRECRACKER_NAMESPACE &&
+	    cfg->firecracker_kill_syscall &&
+	    oxs_policy_enforces(cfg->firecracker_syscall_bits) && oxs_rails(cfg, task)) {
+		bpf_send_signal(9 /* SIGKILL */);
+		oxs_bump(OXMOAT_STAT_KILLED);
+		killed = 1;
+		jail_killed = 1;
+	}
 	oxs_verdict(nr, cfg, task, &blocked, &killed);
 	oxs_bump_if(OXMOAT_STAT_BLOCKED, blocked);
 	if (!oxs_rate_event(oxs_tgid()))
 		return 0;
-	oxs_emit_syscall(nr, args, source, cfg, task, blocked);
+	oxs_emit_syscall(nr, args, source, cfg, task, blocked, jail_killed);
+	return 0;
+}
+
+/* F7: a SIGSYS delivered to a jailed thread means its seccomp filter blocked a
+ * syscall. A VMM never needs a syscall its own filter rejects, so this is the
+ * strongest evidence of an escape attempt (DESIGN §27.2). */
+SEC("raw_tp/signal_generate")
+int firecracker_signal(struct bpf_raw_tracepoint_args *ctx)
+{
+	struct oxmoat_config *cfg = oxs_config();
+	struct oxmoat_firecracker_event *event;
+	struct task_struct *target;
+	__s32 sig = (__s32)ctx->args[0];
+	__u32 target_tgid;
+
+	if (!cfg || !cfg->firecracker_enabled || sig != 31 /* SIGSYS */)
+		return 0;
+	target = (struct task_struct *)ctx->args[2];
+	if (!target)
+		return 0;
+	target_tgid = BPF_CORE_READ(target, tgid);
+	/* Verify the target's own start time: the sender is a different task. */
+	if (!oxj_jail_lookup(target_tgid, target))
+		return 0;
+	event = bpf_ringbuf_reserve(&EVENTS, sizeof(*event), 0);
+	if (!event) {
+		oxs_bump(OXMOAT_STAT_EVENTS_DROPPED);
+		return 0;
+	}
+	*event = (struct oxmoat_firecracker_event){};
+	oxs_fill_header(&event->hdr, OXMOAT_EVENT_KIND_FIRECRACKER, OXM_SOURCE_RAW_TP, cfg,
+			(struct task_struct *)bpf_get_current_task_btf());
+	/* The finding belongs to the jailed target, not the signal sender. */
+	event->hdr.pid = target_tgid;
+	event->hdr.tid = target_tgid;
+	event->signal = OXMOAT_FIRECRACKER_SECCOMP;
+	event->detail1 = (__u64)(__s64)sig;
+	bpf_ringbuf_submit(event, 0);
+	oxs_bump(OXMOAT_STAT_EVENTS);
 	return 0;
 }
 

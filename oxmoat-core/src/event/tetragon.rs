@@ -173,6 +173,7 @@ fn function_name(event: &Event) -> String {
         EventKind::Container => "oxmoat_container_start".to_owned(),
         EventKind::Process => "process_exec".to_owned(),
         EventKind::Network => "oxmoat_network".to_owned(),
+        EventKind::FirecrackerEscape => "oxmoat_firecracker_escape".to_owned(),
     }
 }
 
@@ -214,6 +215,9 @@ fn oxmoat_value(event: &Event) -> Value {
         "net": event.net,
         "device": event.device,
     });
+    if let Some(firecracker) = &event.firecracker {
+        value["firecracker"] = json!(firecracker);
+    }
     // Additive field: absent for host-kernel events (existing goldens stay
     // byte-identical).
     if let Some(gvisor) = &event.gvisor {

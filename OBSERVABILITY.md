@@ -27,6 +27,8 @@ valid JSON.
 | `gvisor sandbox connected` | INFO | `peer_pid`, `peer_uid`, `version` | a sandbox completed the handshake |
 | `gvisor sandbox disconnected` | INFO | `peer_pid`, `peer_uid`, `messages`, `drops`, `unknown`, `reason` | connection ended |
 | `gvisor handshake failed` | WARN | `peer_pid`, `peer_uid`, `version`/`error` | bad handshake or version |
+| `firecracker SIGSYS hook attached` | INFO | – | SIGSYS F7 hook attached |
+| `firecracker escape signal` | WARN | `signal`, `jail`, `pid`, `detail` | every reported signal (one per jail and detector) |
 | `oxmoat started` | INFO | `mode`, rule/program counts | once |
 
 A line that is not valid JSON on stderr with `--log-format json` is a contract
@@ -68,6 +70,7 @@ object (`point`, `message_type`, thread/group ids and start times, `cwd`,
 (DESIGN §26.5).
 | `process_drift` | `drift.reason` (`new_exe`, `new_parent`, `new_user`, `exe_replaced`), `drift.scope`, `drift.exe` |
 | `container_escape` | `signal` (`host_namespace`, `container_mount`, `host_control_write`, …), `detail` |
+| `firecracker_escape` | `signal` (`F1_exec` … `F10_host_tamper`), `detail`, `rule` (`firecracker-*`), `policy: builtin`, `mode`; `would_block` for a block rule that did not deny; `firecracker{jail,root,uid,gid,cgroup,seccomp,mnt_ns,pid_ns,net_ns}` |
 | `port_listen` / `port_close` | `port.{proto,family,addr,port,exposure,netns,allowed}` |
 | `egress` | `net.{family,proto,addr,port}`, `rule: "egress"`, `action`; one record per 64 decisions per CPU |
 | `device` | `device.{kind,major,minor,access}`, `rule: "device"`; sampled |
@@ -113,6 +116,10 @@ TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
 | `memory_rss_bytes`, `bpf_map_memory_bytes` | – | footprint |
 | `drift_total` | `reason,scope` | baseline drift |
 | `container_escape_total` | `signal` | escape signals |
+| `firecracker_jails` | – | jails currently tracked (enabled only) |
+| `firecracker_seccomp_disabled` | – | jailed threads whose seccomp mode is not filter |
+| `firecracker_walk_unknown_total` | – | F3 walks that could not prove inside/outside (allowed, fail open) |
+| `firecracker_findings_total` | `detector,severity` | firecracker findings by detector rule and severity |
 | `listening_ports` | `proto,exposure,netns_kind` | inventory |
 | `ports_unexpected` | – | wildcard listeners not allow-listed |
 | `gvisor_connections` | – | current gVisor sandbox connections |
@@ -126,7 +133,9 @@ TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
 The gVisor series appear only when the source is enabled (`gvisor.enabled` or
 `--gvisor-socket`); `oxmoat_gvisor_messages_total{type="none"}` and
 `oxmoat_gvisor_decode_errors_total{reason="none"}` keep the families visible
-before the first message.
+before the first message. The `firecracker_*` series appear only when
+`firecracker.enabled` is true; `firecracker_findings_total` has no sample
+until the first finding (a zero-sample would need a sentinel detector label).
 
 ## Endpoints
 

@@ -14,6 +14,8 @@
 
 const SYSCALL_C: &str = include_str!("../../oxmoat-ebpf-c/src/syscall.bpf.c");
 const FILE_C: &str = include_str!("../../oxmoat-ebpf-c/src/file.bpf.c");
+const EXEC_C: &str = include_str!("../../oxmoat-ebpf-c/src/exec.bpf.c");
+const JAIL_H: &str = include_str!("../../oxmoat-ebpf-c/include/oxmoat_jail.h");
 
 fn guarded(source: &str, type_and_field: &str, read: &str) {
     let check = format!("bpf_core_field_exists(struct task_struct, {type_and_field})");
@@ -140,4 +142,148 @@ fn syscall_args_are_read_only_after_classification() {
             "{sig}: arguments are read before the ignore early return"
         );
     }
+}
+
+#[test]
+fn firecracker_registration_requires_the_jailer_layout() {
+    // A direct /usr/bin/firecracker run is not a jail. Membership must only be
+    // granted for the `<id>/root/firecracker` path shape, otherwise every
+    // ordinary firecracker launch would be flagged as F1 on its next exec.
+    assert!(
+        EXEC_C.contains("value.root_dev == cfg->host_root_dev"),
+        "exec.bpf.c does not reject the host root"
+    );
+    assert!(
+        EXEC_C.contains("uid == 0 || !oxe_name_is_firecracker(filename)"),
+        "exec.bpf.c registers uid 0 or a non-jail path"
+    );
+}
+
+#[test]
+fn firecracker_exec_verdict_precedes_event_emission() {
+    let body = function_body(EXEC_C, "int emit_exec(");
+    let verdict = body
+        .find("oxe_jail_exec(")
+        .expect("firecracker exec verdict");
+    let reserve = body
+        .find("bpf_ringbuf_reserve")
+        .expect("exec event reservation");
+    assert!(
+        verdict < reserve,
+        "the F1 verdict must not depend on ring-buffer space"
+    );
+}
+
+#[test]
+fn firecracker_file_check_is_mount_aware() {
+    let walk = function_body(FILE_C, "int oxf_jail_walk(");
+    assert!(
+        walk.contains("mnt_parent") && walk.contains("mnt_mountpoint"),
+        "F3 must follow mnt_parent/mnt_mountpoint like d_path, not d_parent alone"
+    );
+    let mount_of = function_body(FILE_C, "struct mount *oxf_mount_of(");
+    assert!(
+        mount_of.contains("bpf_core_field_offset(struct mount, mnt)"),
+        "the vfsmount -> mount conversion must be a CO-RE field offset"
+    );
+    assert!(
+        walk.contains("fs->root.mnt") && walk.contains("fs->root.dentry"),
+        "F3 must compare against the task's own fs root"
+    );
+    let open = function_body(FILE_C, "int oxf_file_open(");
+    assert!(
+        open.contains("oxf_jail_file("),
+        "file_open does not run the firecracker check"
+    );
+}
+
+#[test]
+fn firecracker_file_check_fails_open_on_an_unknown_walk() {
+    let body = function_body(FILE_C, "int oxf_jail_file(");
+    let unknown = body
+        .find("rc == OXF_JAIL_UNKNOWN")
+        .expect("the unknown-walk branch");
+    let emit = body.find("oxf_emit_firecracker").expect("the F3 event");
+    assert!(unknown < emit, "an unknown walk must be handled first");
+    assert!(
+        body[unknown..emit].contains("return 0"),
+        "an unknown walk must allow (only a completed walk may report)"
+    );
+    assert!(
+        body.contains("oxf_bump(OXMOAT_STAT_FIRECRACKER_WALK_UNKNOWN)"),
+        "an unknown walk must be counted"
+    );
+    let walk = function_body(FILE_C, "int oxf_jail_walk(");
+    assert!(
+        walk.contains("OXF_JAIL_WALK_STEPS"),
+        "the F3 walk must be bounded"
+    );
+    assert!(
+        walk.trim_end().ends_with("return OXF_JAIL_UNKNOWN;"),
+        "exhausting the bound must be unknown, never an escape"
+    );
+}
+
+#[test]
+fn firecracker_has_no_blanket_char_device_exemption() {
+    assert!(
+        !FILE_C.contains("depth == 0"),
+        "the old depth-0 char-device exemption is back"
+    );
+    assert!(
+        !FILE_C.contains("(mode & OXMOAT_S_IFMT) == OXMOAT_S_IFCHR"),
+        "F3 must not allow a device by type alone"
+    );
+    let walk = function_body(FILE_C, "int oxf_jail_walk(");
+    assert!(
+        walk.contains("oxj_allowed_rdev(inode)"),
+        "F3 does not apply the explicit rdev allow-list"
+    );
+}
+
+#[test]
+fn every_jail_lookup_verifies_the_start_time() {
+    assert!(
+        JAIL_H.contains("start_boottime") && JAIL_H.contains("bpf_map_delete_elem(&JAILED"),
+        "the shared lookup does not verify and drop a stale entry"
+    );
+    for source in [EXEC_C, FILE_C, SYSCALL_C] {
+        assert!(
+            source.contains("oxj_jail_lookup("),
+            "a jail hot path bypasses the verified lookup"
+        );
+        assert!(
+            !source.contains("bpf_map_lookup_elem(&JAILED"),
+            "a jail hot path uses the raw map lookup"
+        );
+    }
+}
+
+#[test]
+fn namespace_set_includes_fsconfig_and_fsmount() {
+    assert_eq!(
+        SYSCALL_C.matches("case 431:").count(),
+        2,
+        "fsconfig (431) must be in both arch tables"
+    );
+    assert_eq!(
+        SYSCALL_C.matches("case 432:").count(),
+        2,
+        "fsmount (432) must be in both arch tables"
+    );
+}
+
+#[test]
+fn firecracker_namespace_kill_precedes_rate_limiting() {
+    let body = function_body(SYSCALL_C, "int oxs_enter_classified(");
+    let kill = body
+        .find("OXMOAT_FIRECRACKER_NAMESPACE")
+        .expect("firecracker namespace kill");
+    let rate = body[kill..]
+        .find("oxs_rate_event(oxs_tgid())")
+        .expect("syscall rate limiter");
+    assert!(
+        rate > 0,
+        "the F5 kill must not depend on the event rate limiter"
+    );
 }

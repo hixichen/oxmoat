@@ -87,6 +87,11 @@ pub struct Telemetry {
     http_requests: Mutex<BTreeMap<(String, u16), u64>>,
     drift: Mutex<BTreeMap<(String, String), u64>>,
     escape: Mutex<BTreeMap<String, u64>>,
+    firecracker_findings: Mutex<BTreeMap<(String, String), u64>>,
+    firecracker_jails: AtomicU64,
+    firecracker_seccomp_disabled: AtomicU64,
+    firecracker_walk_unknown: AtomicU64,
+    firecracker_enabled: AtomicBool,
     mode_switches: Mutex<BTreeMap<String, u64>>,
     watched_inodes: AtomicU64,
     ports_listening: AtomicU64,
@@ -125,6 +130,11 @@ impl Telemetry {
             http_requests: Mutex::new(BTreeMap::new()),
             drift: Mutex::new(BTreeMap::new()),
             escape: Mutex::new(BTreeMap::new()),
+            firecracker_findings: Mutex::new(BTreeMap::new()),
+            firecracker_jails: AtomicU64::new(0),
+            firecracker_seccomp_disabled: AtomicU64::new(0),
+            firecracker_walk_unknown: AtomicU64::new(0),
+            firecracker_enabled: AtomicBool::new(false),
             mode_switches: Mutex::new(BTreeMap::new()),
             watched_inodes: AtomicU64::new(0),
             ports_listening: AtomicU64::new(0),
@@ -176,6 +186,14 @@ impl Telemetry {
             .collect::<BTreeMap<String, String>>());
         if self.gvisor_enabled.load(Ordering::Relaxed) {
             value["gvisor"] = self.gvisor_json();
+        }
+        if self.firecracker_enabled.load(Ordering::Relaxed) {
+            value["firecracker"] = serde_json::json!({
+                "enabled": true,
+                "jails": self.firecracker_jails(),
+                "seccompDisabled": self.firecracker_seccomp_disabled(),
+                "walkUnknown": self.firecracker_walk_unknown(),
+            });
         }
         value.to_string()
     }
@@ -377,6 +395,51 @@ impl Telemetry {
             }
             _ => {}
         }
+    }
+
+    /// One `firecracker_escape` finding. Counted here, not in `record_event`,
+    /// so a repeated jail signal cannot double count.
+    pub fn record_firecracker_finding(&self, detector: &str, severity: &str) {
+        let mut counters = self
+            .firecracker_findings
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *counters
+            .entry((detector.to_owned(), severity.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    pub fn set_firecracker_enabled(&self, enabled: bool) {
+        self.firecracker_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_firecracker_jails(&self, count: u64) {
+        self.firecracker_jails.store(count, Ordering::Relaxed);
+    }
+
+    pub fn firecracker_jails(&self) -> u64 {
+        self.firecracker_jails.load(Ordering::Relaxed)
+    }
+
+    /// F3 walks the kernel could not resolve; they are allowed (fail open).
+    pub fn set_firecracker_walk_unknown(&self, count: u64) {
+        self.firecracker_walk_unknown
+            .store(count, Ordering::Relaxed);
+    }
+
+    /// Latest F3 walk-unknown counter from the kernel map.
+    #[must_use]
+    pub fn firecracker_walk_unknown(&self) -> u64 {
+        self.firecracker_walk_unknown.load(Ordering::Relaxed)
+    }
+
+    pub fn set_firecracker_seccomp_disabled(&self, count: u64) {
+        self.firecracker_seccomp_disabled
+            .store(count, Ordering::Relaxed);
+    }
+
+    pub fn firecracker_seccomp_disabled(&self) -> u64 {
+        self.firecracker_seccomp_disabled.load(Ordering::Relaxed)
     }
 
     pub fn inc_http_request(&self, path: &str, code: u16) {
@@ -657,6 +720,38 @@ impl Telemetry {
                 &[("signal", signal)],
                 *count,
             );
+        }
+        if self.firecracker_enabled.load(Ordering::Relaxed) {
+            registry.gauge(
+                "oxmoat_firecracker_jails",
+                "Firecracker jails currently tracked.",
+                &[],
+                self.firecracker_jails.load(Ordering::Relaxed) as f64,
+            );
+            registry.counter(
+                "oxmoat_firecracker_walk_unknown_total",
+                "F3 file walks that could not prove inside/outside (allowed, fail open).",
+                &[],
+                self.firecracker_walk_unknown.load(Ordering::Relaxed),
+            );
+            registry.gauge(
+                "oxmoat_firecracker_seccomp_disabled",
+                "Jailed VMM threads whose seccomp mode is not filter.",
+                &[],
+                self.firecracker_seccomp_disabled.load(Ordering::Relaxed) as f64,
+            );
+            let findings = self
+                .firecracker_findings
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for ((detector, severity), count) in findings.iter() {
+                registry.counter(
+                    "oxmoat_firecracker_findings_total",
+                    "Firecracker escape findings by detector and severity.",
+                    &[("detector", detector), ("severity", severity)],
+                    *count,
+                );
+            }
         }
         let http = self
             .http_requests
@@ -1006,6 +1101,7 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::Container => "container",
         EventKind::Process => "process",
         EventKind::Network => "network",
+        EventKind::FirecrackerEscape => "firecracker_escape",
     }
 }
 

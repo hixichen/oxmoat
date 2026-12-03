@@ -48,6 +48,10 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
     let hdr = helpers::header(EventKind::Exit, event_source::TRACEPOINT);
     // Thread exits do not end the process (and add a lot of ring traffic).
     if hdr.tid == hdr.pid {
+        // A jailed VMM that exits must leave the membership map: the tgid can
+        // be reused, and a stale entry would make an unrelated process look
+        // jailed (false F1/F3 and a possible block).
+        let _ = crate::JAILED.remove(&hdr.pid);
         helpers::emit(ExitEvent { hdr }, ctx.as_ptr());
     }
     0

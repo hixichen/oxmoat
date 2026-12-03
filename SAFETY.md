@@ -78,6 +78,7 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | Compat (32-bit) syscalls bypass number-based rules | Oxmoat supports 64-bit workloads only, so any compat syscall is anomalous by definition. The kernel detects `thread_info.status & TS_COMPAT` (x86_64) or `thread_info.flags & TIF_32BIT` (aarch64) with CO-RE and emits one rate-limited `compat_syscall` event (raw number, no table). The built-in `builtin-no-32bit` rule resolves like every other rule (agent ∧ policy masks); in enforce mode `sys_enter` sends `SIGKILL` on the first compat syscall with the same rails and break-glass, and an attached LSM/fmod_ret shell also denies the current operation. A kernel whose only rung is the native-wrapper override still kills the task, but the current syscall may complete. `doctor` reports `compat_syscalls` and `compat_guard`; CI `32-bit syscall guard` proves `int 0x80` → SIGKILL/action `killed` (enforce) and alert only (audit). |
 | Drift/escape/ports make the agent noisy or grow memory | All three are user-space observers on Bounded data: drift keeps a 4096-entry dedup and a fixed-size baseline; the port inventory is rebuilt from `/proc` with bounded entries; escape detection is a pure function of the event. None can block or kill by itself; they emit events/metrics only. vm-test `benign` runs them with the enforcing policy and requires zero false positives. |
 | Corrupt baseline file | `oxmoat-core::baseline` validates the version, absolute exe paths, field set (`deny_unknown_fields`) and caps the entry set by the file itself; a bad file refuses startup with the YAML error. Fuzz target `baseline` and proptest round-trip cover arbitrary text. |
+| Firecracker detectors block the wrong thing or grow memory | Identity and all ten decisions are pure and fail open: no resolvable jail root `(dev, ino)` / `/proc` / namespace means no event. Only F1 (`bprm_check_security`) and F3 (`file_open`) can deny, both through the §16 LSM/fmod_ret rung; F5 is a `sys_enter` SIGKILL (current syscall may complete). Audit mode, break-glass and the safety rails are unchanged. The jail table is bounded at 256 (oldest evicted) and the periodic rescan is bounded by that table and each jail's threads; scan time is logged. |
 
 ## 3. How the claims are verified
 
@@ -97,16 +98,18 @@ eBPF safety is about kernel *integrity*. Operational risk remains, mostly from e
 | drift/escape/ports do not block or leak | vm-test `drift`, `escape`, `ports`; `benign` runs them with enforcement and asserts no blocks/allow-listed events; the port monitor uses a fixed interval and inventory. |
 | cgroup egress/device rules deny only what the config names | `AgentConfig` requires an absolute `egress.cgroup`/`devices.cgroup` when rules exist (`cgroup::compile` rejects a missing or relative path; there is no root-cgroup default). Scope is per cgroup; the host's own traffic is untouched. |
 | a mode switch cannot change what a record says | `header_flags::ENFORCED_RULE` is set by the kernel at decision time; user space does not infer the mode from its current state, so a blocked read followed by `mode set audit` still reports `enforce` (vm-test race in `obs-check`). |
+| Firecracker detectors fire on escapes and not on a real VMM | vm-test `firecracker` (real jailer + fake exec: F1–F10 once, benign 0) and `firecracker-real` on `oxmoat-fc` (real Firecracker boot: 0 findings, seccomp 2 on every thread; `--no-seccomp` → F7); `cargo test -p oxmoat-core firecracker::` and the `firecracker` proptest/fuzz target |
 | the test suite itself cannot damage the host | `testbed/vm-test.sh` refuses to run if real `/etc/kubernetes/pki` exists, deletes only `mktemp` dirs under `/tmp/oxmoat-*` via `safe_rm_rf` (no mounts below, `--one-file-system`), never bind-mounts host system directories |
 
 Verifier report on the 6.8 baseline (`sudo oxmoat doctor --load-all`,
-52 program variants — the Rust main object including the five cgroup programs, the 11
-`fmod_ret` shells, and 22 CO-RE C programs (exec, all file hooks, both `sys_enter`
-transports) — all loaded and unloaded without attaching):
+54 program variants — the Rust main object including the five cgroup programs, the 11
+`fmod_ret` shells, 22 CO-RE C programs (exec, all file hooks, both `sys_enter`
+transports) and the `firecracker_signal` SIGSYS hook — all loaded and unloaded without
+attaching):
 
 | Metric | Value | Limit |
 |---|---|---|
-| program variants loaded | 52 (0 skipped, 0 failed) | — |
+| program variants loaded | 54 (0 skipped, 0 failed) | — |
 | max verifier-processed instructions | 258,393 (`fmod:file_open_fmod`, 25.8 %) | 1,000,000 (target ≤ 500,000) |
 | max stack use (object instruction scan) | 200 B | 512 B |
 | max jited size | 19,360 B | — |
@@ -182,6 +185,7 @@ expose it; the kernel's 512 B limit remains the hard bound.
   PerfEventArray reader exists but does not deliver records on the tested kernels; with no ring
   buffer the agent refuses to start with a clear error rather than run blind. vm-test
   `fault-missing-ringbuf` asserts the refusal and the absence of leaked programs.
+- **Firecracker enforcement limits.** F1/F3 deny only where the LSM (or fmod_ret) file/exec hook attached; otherwise the rule is reported as downgraded and only events are produced. F5 is kill-only from `sys_enter`, so the namespace syscall may complete. F2/F4/F6–F10 are observe-only by design. The kernel registers membership only for an exec named `firecracker` whose uid is non-zero and whose filesystem root is not the host root; custom `execNames` are recognised by user space but do not get kernel-side F1/F3 enforcement. Host-side file tampering (`/proc/<pid>/mem`) is reported only when a setns/ptrace rule observes it; the file hook cannot attribute `/proc` opens to a jail without a path.
 - **Drift/escape/ports are heuristic observers.** Drift uses the process identity the kernel and
   `/proc` expose (exe path, dev/inode, parent, uid, container id); a workload that replaces a
   binary in place is reported (`exe_replaced`), a legitimate deployment during a learning window

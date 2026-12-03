@@ -642,7 +642,7 @@ Every feature ships with tests at **every layer that applies**, listed in
 `testbed/TEST-MATRIX.md` (feature → test IDs). A feature without a matrix row is not done;
 `testbed/check-matrix.sh` fails CI if a `DESIGN.md` feature ID has no test ID.
 
-Feature IDs: G1 G2 G3 G4 G5 G6 C1 C2 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 V1 (checked by `testbed/check-matrix.sh`).
+Feature IDs: G1 G2 G3 G4 G5 G6 C1 C2 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 V1 FC1 (checked by `testbed/check-matrix.sh`).
 
 | Layer | What | Tooling | Gate |
 |---|---|---|---|
@@ -750,6 +750,12 @@ absence of collateral blocks; `verify.sh` runs the whole table with both binarie
     `oxmoat gvisor config` pod-init generator; deploy recipes and Helm
     `gvisor.enabled`; `/readyz`/doctor/log/metrics; L1/L2/L3/L4/L5/L6/L8 tests
     including a real pinned `runsc` scenario.
+17. **M15 Firecracker jailer escape detection (done)**: the ten §27 signals,
+    jail identity from the exec path (`mountinfo` root + `--id` + cgroup +
+    namespace inodes), the bounded jail table, kernel `JAILED` membership and
+    F1/F3/F5 enforcement, `oxmoat firecracker list`, metrics and `/readyz`,
+    and the testbed scenarios (real jailer with a safe fake exec file on every
+    target; real Firecracker on `oxmoat-fc`).
 
 ---
 
@@ -1947,3 +1953,175 @@ a sandbox started without the pod-init config (or by a runtime that does not
 pass it) is invisible, which `/readyz` makes explicit (zero connections). The
 1 MiB message ceiling matches gVisor's server buffer; larger points are dropped
 by gVisor itself.
+
+## 27. Firecracker jailer escape detection (M15)
+
+Firecracker is a minimal VMM: after the jailer drops privileges and pivots into
+`<chroot_base>/<exec_name>/<id>/root`, the VMM only creates threads and talks to
+its API over a Unix socket. It never forks a process, execs, mounts, changes
+namespace or credentials, or opens a host file outside its jail. Those
+invariants are the detector: every F1–F10 signal below is something a real VMM
+never does. A guest→VMM exploit that escapes the virtual machine must cross one
+of them.
+
+### 27.1 Jail identity
+
+The identity layer (`oxmoat-core::firecracker`) is pure and unit-tested on any
+OS. It recognises a jail from:
+
+- the executable path `…/<chroot_base>/<exec_name>/<id>/root/…` (components,
+  never string prefixes), where the VMM's own `/proc/<pid>/exe` and the exec
+  tracepoint filename are chroot-relative (`/firecracker`); the host root is
+  therefore read from the first `/proc/<pid>/mountinfo` root field, which is
+  the pivoted-from path the jailer used;
+- `--id=<id>` in argv, which must agree with the path id when present; argv is
+  corroborating, not authoritative (a re-exec may replace it);
+- a cgroup path ending in `/firecracker/<id>` (v1 and v2), when the jailer was
+  given `--cgroup`;
+- a mount namespace different from the host's and uid/gid different from 0.
+
+`ExecContext` carries argv, uid/gid, cgroup text, mnt/pid/net namespace inodes,
+start time and the parent chain. A matching `(dev, ino)` for the jail root,
+`/proc/<pid>/status` (`Pid`, `Tgid`, `Uid`, `Gid`, `Seccomp`) and the per-thread
+`task/*/status` set fill a `JailRecord`. The table is bounded at 256 entries;
+the oldest is evicted, pid reuse is detected by start time, and a vanished pid
+is removed on the next bounded rescan (2 s; the scan time is logged).
+
+Kernel side: `JAILED` (`HashMap<tgid, JailedTask>`, 1024 entries) is filled by
+the C exec hook when a `firecracker` exec has a non-root uid and its
+`task->fs->root` inode is **not** the host root (`CONFIG.host_root_dev/ino`).
+The value carries that root `dev`/`ino`, the uid/gid and the group leader's
+`start_boottime`; `--new-pid-ns` reparents the VMM to pid 1, so a parent-comm
+check is not usable. Threads share the tgid key. Membership is therefore
+available to every hook without a path walk or a user-space round trip.
+
+Eviction rides on `sched_process_exit`. Because that hook can fail to attach,
+**every** lookup (exec, file, syscall, SIGSYS) compares the stored start time
+with the group leader's and deletes a mismatched entry: pid reuse can never
+inherit a jail verdict. If `on_exit` did not attach the agent disables the
+Firecracker enforcement flags (exec deny, file deny, namespace kill) with a
+WARN and records `firecracker_enforcement` in `/readyz`/`doctor`.
+
+Pre-existing VMMs are invisible to the exec hook because the map starts empty.
+At startup the agent scans `/proc` once (bounded; the scan time is logged) and
+seeds both the user-space table and `JAILED` from `/proc/<pid>/mountinfo`,
+`/proc/<pid>/root` and `/proc/<pid>/stat` field 22 (start time). The start
+time is stored as `ticks * (NSEC_PER_SEC / USER_HZ)`, the exact floor-divided
+value the kernel compares against.
+
+### 27.2 Signals
+
+Each signal has its own stable rule id, severity, enforcement rung and tests.
+
+| Signal | Detection | Severity | Enforcement |
+|---|---|---|---|
+| F1 `firecracker-exec` | exec by a jailed tgid or descendant (`bprm_check_security` / exec event) | critical | `lsm` deny |
+| F2 `firecracker-fork` | fork/clone without `CLONE_THREAD`, or a fork tracepoint whose child has a new tgid | high | observe |
+| F3 `firecracker-file-escape` | `file_open`/exec/mmap whose mount/dentry walk (`d_parent`, then `mnt_parent`/`mnt_mountpoint` like `d_path`) never reaches the task's `fs->root` (`lsm/file_open`); inside-jail devices resolve under the root, and the only explicit cross-root allowance is the rdev set `/dev/kvm` 10:232, `/dev/net/tun` 10:200, `/dev/nitro_enclaves` 10:122, `/dev/userfaultfd` 10:126; an unfinished/unknown walk is counted in `firecracker_walk_unknown` and **allowed** | critical | `lsm` deny |
+| F4 `firecracker-credential` | `setuid`/`setgid`/`setresuid`/`setresgid`/`setfsuid`/`setfsgid`/`capset` | critical | observe |
+| F5 `firecracker-namespace` | `setns`, `unshare`, `mount`, `umount2`, `pivot_root`, `chroot`, `move_mount`, `open_tree`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr` | critical | `sys_enter` SIGKILL |
+| F6 `firecracker-syscall` | `ptrace`, `process_vm_readv/writev`, `bpf`, `perf_event_open`, modules, `kexec_*`, keyrings, `io_uring_setup`, `userfaultfd` (unless allowed) | high | observe |
+| F7 `firecracker-seccomp` | a jailed thread `Seccomp != 2`, `--no-seccomp` in argv, or a SIGSYS delivered to a jailed thread (`raw_tp/signal_generate`) | high | observe |
+| F8 `firecracker-network` | AF_INET/AF_INET6/AF_PACKET/AF_NETLINK `socket` (Firecracker uses `/dev/net/tun` + Unix API/vsock only) | high | observe |
+| F9 `firecracker-drift` | jailed cgroup id/path or mnt/pid/net namespace changes after registration | critical | observe |
+| F10 `firecracker-host-tamper` | a non-jailed task `ptrace`/`process_vm_readv`/`process_vm_writev` of a jailed pid; `nsenter -t <fc pid> -m` when a setns rule observes it | high | observe |
+| F10 config | jailer ran without dropping uid/gid or without `--new-pid-ns` | info | observe |
+
+The kernel forces the anomalous syscall set into the event stream for jailed
+tgids even when the policy has no syscall rule. F7's SIGSYS hook is attached
+only when Firecracker detection is enabled; a failed attach degrades that one
+signal with a WARN. `firecracker_escape` events are emitted by the detector
+user space (F1/F2/F4–F10) or by the kernel (F3/SIGSYS) and carry `signal`,
+`detail`, `policy: builtin`, `mode`, `would_block` where a block rule applied,
+and a `firecracker` object with the jail id, root, uid/gid, cgroup, seccomp
+state and namespace inodes. Both event formats carry the same data; the
+Tetragon subset renders `process_kprobe` with `function_name:
+oxmoat_firecracker_escape` and the Oxmoat fields under `oxmoat`.
+
+Unknown jail state always fails open: no root `(dev, ino)`, an unreadable
+`/proc`, a missing namespace inode or an F3 walk that cannot prove inside vs
+outside (including depth exhaustion) produces no event and no block. No
+detector blocks except F1/F3 via the LSM rung and F5 via the kill rung, and
+every path honors the §16 ladder, audit mode, break-glass and the safety rails.
+
+### 27.3 Policy and configuration
+
+`AgentConfig` grows a `firecracker:` section:
+
+```yaml
+firecracker:
+  enabled: true
+  chrootBaseDirs: [/srv/jailer]
+  execNames: [firecracker]
+  allowedDevices: [/dev/kvm, /dev/net/tun, /dev/nitro_enclaves, /dev/userfaultfd]
+  allowPaths: []
+  allowUserfaultfd: false
+  requireSeccomp: true
+```
+
+`allowedDevices` and `allowPaths` extend the user-space path/device
+allow-list. The in-kernel F3 verdict uses the fixed rdev set the pinned jailer
+creates (`/dev/kvm`, `/dev/net/tun`, plus the optional nitro-enclaves and
+userfaultfd nodes): the LSM hook has no path, and a device is identified by
+`(major, minor)`, never by type.
+
+The compiler adds three built-in `block` rules (`builtin-firecracker-exec`,
+`-file`, `-syscall`) owned by the `builtin` policy. As with the 32-bit guard,
+they resolve to `enforce` only when the agent and all policy levels agree; the
+default is `audit`, where the kernel still makes the decision and events carry
+`would_block`. F1/F3 deny only through the CO-RE `lsm/bprm_check_security` and
+`lsm/file_open` programs; the fmod_ret shells are the older Rust cores and
+carry no jail logic, so without BPF LSM on both the exec and file rungs the
+agent keeps them observe-only and records `firecracker_f1_f3` in
+`/readyz`/`doctor`. F5 reports the `sys_enter` kill rung and never claims a
+deny. There is no Tetragon rule field for jail
+identity; the shipped policy `policies/tetragon/firecracker-escape.yaml` uses
+`oxmoat.dev/*` annotations only for documentation and is not a new spec field.
+
+### 27.4 CLI, health and observability
+
+`oxmoat firecracker list [--json] [--config FILE]` scans `/proc`, prints the
+jail, pid, uid/gid, cgroup, seccomp state and namespace inodes, and never
+requires a running agent. `/readyz` carries
+`firecracker{enabled,jails,seccompDisabled,walkUnknown}`; metrics add
+`oxmoat_firecracker_jails`, `oxmoat_firecracker_seccomp_disabled`,
+`oxmoat_firecracker_walk_unknown_total` and
+`oxmoat_firecracker_findings_total{detector,severity}`. The logs are
+`firecracker SIGSYS hook attached` (INFO) and `firecracker escape signal`
+(WARN, with signal, jail, pid and detail); `OBSERVABILITY.md` pins them.
+
+### 27.5 Tests
+
+- L1: identity (default and nested bases, chroot-relative exec, cgroup v1/v2,
+  namespace/uid rules), `/proc` parsers, every detector, allow-lists, table
+  bound/eviction/pid reuse and lineage.
+- L2: arbitrary status/cgroup/namespace/argv/path input never panics; identity
+  is deterministic. L3: `firecracker` fuzz target.
+- L4: `firecracker_escape` in both event formats.
+- L6: (a) on every matrix target, the pinned real jailer runs a static fake
+  `firecracker` inside a real jail under a mktemp chroot base and a temporary
+  uid/gid; actions exercise F1, F2, F4, F5, F6, F7 (a `--no-seccomp` argv and
+  a SIGSYS-capable fake), F8, F9 (cgroup move) and F10 (host ptrace), plus F3
+  through a leaked directory fd received over an abstract Unix socket (the
+  host helper opens only `/etc` or `/dev`, read-only). F3 is also proven on a
+  40-component-deep in-jail file (no finding, not blocked), a file deeper than
+  the walk bound (allowed + `walk_unknown`), a drive directory bind-mounted
+  into the jail and opened by the fake VMM (no finding, not blocked, in audit
+  and enforce), and a leaked **host** character-device fd (`/dev/null`), which
+  is a blocked F3 in enforce. A jail started before the agent proves the
+  startup scan seeded `JAILED` (its namespace syscall still produces F5).
+  A benign run with a permissive filter and `/dev/kvm`/`/dev/net/tun` opens
+  produces zero findings. The jailer, jail dirs, mounts, cgroup and user are
+  removed in a trap. A target without a C compiler (the static agent does not
+  ship one) SKIPs scenario (a) with that reason.
+- (b) on `oxmoat-fc` (real `/dev/kvm`), real Firecracker v1.17.0 boots a
+  busybox initramfs under the real jailer with seccomp on: boot/API/shutdown
+  produce zero findings and `firecracker list` shows seccomp 2 on every thread;
+  a third boot takes its kernel and initrd from a directory bind-mounted into
+  the jail (the Kata-style deployment) and also produces zero findings;
+  `--no-seccomp` produces F7; `nsenter`/ptrace from the host uses the same
+  rule path as F10. Nested KVM absence is a SKIP with the reason.
+- L7 benign.sh is unchanged (no jail traffic). L8: jail dir vanishes, pid reuse
+  after exit, 200 jails → table bound; `/readyz` and logs remain valid.
+- L9/L10: the jail table and scan are bounded; 200 jails stay inside the
+  memory budget. L11: every target runs scenario (a).

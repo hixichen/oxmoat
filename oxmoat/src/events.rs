@@ -20,6 +20,7 @@ use oxmoat_core::event::{
     bytes_to_string, file_op_name, join_child_path, would_block, Action, Container, DriftInfo,
     Event, EventKind, ExecInfo, Parent, Process, Severity,
 };
+use oxmoat_core::firecracker::{Firecracker, JailTable};
 use oxmoat_core::policy::{CompiledPolicy, Mode, RuleAction, Scope};
 use oxmoat_core::ssh::{is_shell_name, is_sshd_comm};
 use oxmoat_core::syscalls::{describe_args, Arch};
@@ -42,6 +43,8 @@ pub struct KernelStats {
     pub cgroup_denied: u64,
     /// In-container paths the dentry walk could not complete (DESIGN §5.4).
     pub path_truncated: u64,
+    /// F3 file walks that could not prove inside/outside (fail open).
+    pub firecracker_walk_unknown: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +172,10 @@ pub struct HandlerSetup {
     pub sink: Arc<Mutex<Sink>>,
     pub escape: ContainerEscape,
     pub drift: Option<DriftState>,
+    pub firecracker: Firecracker,
+    /// Startup `/proc` scan: jails that predate this agent.
+    pub firecracker_table: JailTable,
+    pub firecracker_scan_us: u64,
 }
 
 pub struct Handler {
@@ -196,6 +203,7 @@ pub struct Handler {
     modes: Arc<Mutex<oxmoat_core::modes::ModeState>>,
     escape: ContainerEscape,
     drift: Option<DriftState>,
+    firecracker: crate::firecracker::State,
     sink: Arc<Mutex<Sink>>,
     telemetry: Arc<Telemetry>,
 }
@@ -214,6 +222,9 @@ impl Handler {
             sink,
             escape,
             drift,
+            firecracker,
+            firecracker_table,
+            firecracker_scan_us,
         } = setup;
         let policy_meta: HashMap<String, (Option<String>, Option<String>)> = compiled
             .policies
@@ -311,6 +322,13 @@ impl Handler {
             modes,
             escape,
             drift,
+            firecracker: crate::firecracker::State::new(
+                firecracker,
+                host_mnt_ns,
+                host_pid_ns,
+                firecracker_table,
+                firecracker_scan_us,
+            ),
             sink,
             telemetry,
         })
@@ -365,6 +383,7 @@ impl Handler {
             }
         };
         tracing::trace!(kind = decoded.kind(), "decoded kernel event");
+        self.sweep_firecracker()?;
         match decoded {
             Decoded::Exec(exec) => self.handle_exec(exec, compiled),
             Decoded::File(file) => self.handle_file(file, compiled, watch),
@@ -372,6 +391,10 @@ impl Handler {
             Decoded::CompatSyscall(compat) => self.handle_compat(compat, compiled),
             Decoded::Fork(fork) => {
                 self.sessions.on_fork(fork.hdr.pid, fork.child_pid);
+                if let Some(finding) = self.firecracker.observe_fork(fork.hdr.pid, fork.child_pid) {
+                    let process = self.enricher.process(&fork.hdr);
+                    self.emit_firecracker(&finding, process)?;
+                }
                 Ok(())
             }
             Decoded::Exit(exit) => {
@@ -381,6 +404,7 @@ impl Handler {
                     self.sessions.on_exit(exit.hdr.pid);
                     self.enricher.forget(exit.hdr.pid);
                     self.exec_comm.remove(&exit.hdr.pid);
+                    self.firecracker_remove(exit.hdr.pid);
                     if self.event_format == EventFormat::Tetragon {
                         // Tetragon consumers expect `process_exit`; the native
                         // schema does not emit exit records.
@@ -399,6 +423,24 @@ impl Handler {
             Decoded::Egress(egress) => self.handle_egress(egress),
             Decoded::Device(device) => self.handle_device(device),
             Decoded::SshAuth(auth) => self.handle_ssh_auth(auth),
+            Decoded::Firecracker(record) => {
+                let process = self.enricher.process(&record.hdr);
+                let blocked = record.hdr.action == oxmoat_common::Action::Blocked as u8;
+                let host = self.enricher.host().to_owned();
+                let mut event = Event::new(EventKind::FirecrackerEscape, &host, process.clone());
+                event.process = process;
+                event.mode = Some(self.current_agent_mode());
+                if let Some(finding) = self.firecracker.observe_kernel(
+                    &event,
+                    record.signal,
+                    record.detail1,
+                    record.detail2,
+                    blocked,
+                ) {
+                    self.emit_firecracker(&finding, event.process.clone())?;
+                }
+                Ok(())
+            }
             // `ssh_session` is produced in user space from exec events.
             _ => Ok(()),
         }
@@ -557,6 +599,10 @@ impl Handler {
         self.write_event(&event)?;
         self.observe_drift(&event)?;
         self.detect_escape(&event)?;
+        let findings = self.firecracker.observe_exec(&event, blocked);
+        for finding in findings {
+            self.emit_firecracker(&finding, event.process.clone())?;
+        }
         if ssh_session {
             let identity = crate::ssh::identify(ppid);
             let mut session = Event::new(EventKind::SshSession, &host, session_process);
@@ -672,7 +718,12 @@ impl Handler {
             }
         }
         self.detect_escape(&event)?;
-        self.write_event(&event)
+        let finding = self.firecracker.observe_syscall(&event, blocked);
+        self.write_event(&event)?;
+        if let Some(finding) = finding {
+            self.emit_firecracker(&finding, event.process.clone())?;
+        }
+        Ok(())
     }
 
     /// One 32-bit compat syscall (DESIGN §23.2). There is no name and no
@@ -957,6 +1008,72 @@ impl Handler {
         self.write_event(&escape)
     }
 
+    /// Drain periodic jail state (seccomp, namespaces) into events.
+    fn sweep_firecracker(&mut self) -> Result<()> {
+        let findings = self.firecracker.maybe_rescan();
+        if !findings.is_empty() {
+            tracing::debug!(
+                scan_us = self.firecracker.last_scan_us(),
+                jails = self.firecracker.table().len(),
+                "firecracker jail rescan"
+            );
+        }
+        for finding in findings {
+            let process = Process {
+                pid: finding.jail.tgid,
+                ppid: 0,
+                tid: None,
+                comm: "firecracker".to_owned(),
+                exe: None,
+                uid: Some(finding.jail.uid),
+                gid: Some(finding.jail.gid),
+                cmdline: None,
+                cgroup_id: finding.jail.cgroup_id,
+                pid_ns: Some(finding.jail.pid_ns).filter(|ns| *ns != 0),
+                mnt_ns: Some(finding.jail.mnt_ns).filter(|ns| *ns != 0),
+            };
+            self.emit_firecracker(&finding, process)?;
+        }
+        self.telemetry
+            .set_firecracker_jails(self.firecracker.table().len() as u64);
+        Ok(())
+    }
+
+    fn firecracker_remove(&mut self, tgid: u32) {
+        if self.firecracker.table().by_tgid(tgid).is_some() {
+            self.firecracker.remove(tgid);
+            tracing::debug!(pid = tgid, "jailed VMM exited");
+        }
+        self.telemetry
+            .set_firecracker_jails(self.firecracker.table().len() as u64);
+    }
+
+    fn emit_firecracker(
+        &mut self,
+        finding: &crate::firecracker::Finding,
+        process: Process,
+    ) -> Result<()> {
+        let host = self.enricher.host().to_owned();
+        let event =
+            crate::firecracker::event_for(&host, process, finding, self.current_agent_mode());
+        self.telemetry.record_firecracker_finding(
+            finding.finding.signal.as_str(),
+            &finding.finding.severity().to_string(),
+        );
+        self.telemetry
+            .set_firecracker_jails(self.firecracker.table().len() as u64);
+        self.telemetry
+            .set_firecracker_seccomp_disabled(self.firecracker.seccomp_disabled());
+        tracing::warn!(
+            signal = finding.finding.signal.as_str(),
+            jail = %finding.jail.id,
+            pid = event.process.pid,
+            detail = %finding.finding.detail,
+            "firecracker escape signal"
+        );
+        self.write_event(&event)
+    }
+
     /// Compare an exec against the baseline (DESIGN §20).
     fn observe_drift(&mut self, event: &Event) -> Result<()> {
         let Some(state) = self.drift.as_mut() else {
@@ -1086,6 +1203,8 @@ impl Handler {
 
     /// Periodic `agent` event (DESIGN §11).
     pub fn publish_stats(&self, kernel: KernelStats) {
+        self.telemetry
+            .set_firecracker_walk_unknown(kernel.firecracker_walk_unknown);
         self.telemetry.set_kernel(crate::telemetry::KernelCounters {
             events: kernel.events,
             dropped: kernel.dropped,

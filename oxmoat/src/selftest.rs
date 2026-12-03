@@ -25,11 +25,13 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use aya::maps::Map;
-use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuValues, RingBuf};
+use aya::maps::{Array, HashMap, IterableMap, MapData, PerCpuArray, PerCpuValues, RingBuf};
 use aya::programs::RawTracePoint;
 use aya::{Ebpf, EbpfLoader, VerifierLogLevel};
 use oxmoat_common::consts;
-use oxmoat_common::{arg_match_op, stats, Action, ArgMatch, Config, Mode, Scope, TokenBucket};
+use oxmoat_common::{
+    arg_match_op, jail_flags, stats, Action, ArgMatch, Config, JailedTask, Mode, Scope, TokenBucket,
+};
 use oxmoat_core::decode::{decode, Decoded};
 use oxmoat_core::syscalls::Arch;
 use std::mem::size_of;
@@ -84,6 +86,7 @@ struct Harness {
     rate: HashMap<MapData, u32, TokenBucket>,
     stats: PerCpuArray<MapData, u64>,
     compat: Array<MapData, u64>,
+    jailed: HashMap<MapData, u32, JailedTask>,
     events: RingBuf<MapData>,
     ncpus: usize,
 }
@@ -104,6 +107,7 @@ impl Harness {
         let rate = take(&mut ebpf, consts::MAP_RATE)?.try_into()?;
         let stats = take(&mut ebpf, consts::MAP_STATS)?.try_into()?;
         let compat = take(&mut ebpf, consts::MAP_COMPAT_ENFORCE)?.try_into()?;
+        let jailed = take(&mut ebpf, consts::MAP_JAILED)?.try_into()?;
         let events = RingBuf::try_from(take(&mut ebpf, consts::MAP_EVENTS)?)?;
 
         let prog_fd = {
@@ -130,6 +134,7 @@ impl Harness {
             rate,
             stats,
             compat,
+            jailed,
             events,
             ncpus,
         })
@@ -167,6 +172,10 @@ impl Harness {
         for key in 0..consts::STATS_LEN {
             let zeros = PerCpuValues::try_from(vec![0u64; self.ncpus])?;
             self.stats.set(key, zeros, 0)?;
+        }
+        let keys: Vec<u32> = self.jailed.keys().flatten().collect();
+        for key in keys {
+            let _ = self.jailed.remove(&key);
         }
         while self.events.next().is_some() {}
         Ok(())
@@ -243,6 +252,29 @@ impl Harness {
     fn set_rate(&mut self, key: u32, bucket: TokenBucket) -> Result<()> {
         self.rate.insert(&key, &bucket, 0)?;
         Ok(())
+    }
+
+    /// Insert a `JAILED` entry for `tgid`. The file/syscall hooks verify the
+    /// group leader's start time, so the case chooses it explicitly.
+    fn set_jailed(&mut self, tgid: u32, start_boottime: u64) -> Result<()> {
+        self.jailed.insert(
+            &tgid,
+            &JailedTask {
+                root_dev: 1,
+                root_ino: 2,
+                start_boottime,
+                flags: jail_flags::REGISTERED | jail_flags::UID_DROPPED,
+                uid: 1000,
+                gid: 1000,
+                _pad: 0,
+            },
+            0,
+        )?;
+        Ok(())
+    }
+
+    fn jailed(&self, tgid: u32) -> Option<JailedTask> {
+        self.jailed.get(&tgid, 0).ok()
     }
 }
 
@@ -415,6 +447,18 @@ fn cases() -> Vec<Case> {
         ("compat-audit-event", compat_audit),
         ("native-kill-after-rate-exhaust", native_kill),
         ("compat-kill-after-rate-exhaust", compat_kill),
+        ("jail-forced-classes", jail_forced_classes),
+        ("jail-start-time-mismatch", jail_start_time_mismatch),
+        ("jail-namespace-kill", jail_namespace_kill),
+        ("jail-namespace-audit-no-kill", jail_namespace_audit_no_kill),
+        (
+            "jail-namespace-break-glass-no-kill",
+            jail_namespace_break_glass_no_kill,
+        ),
+        (
+            "jail-start-time-mismatch-no-kill",
+            jail_start_time_mismatch_no_kill,
+        ),
     ]
 }
 
@@ -787,10 +831,348 @@ fn compat_kill(harness: &mut Harness) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// One syscall of every jail class (F2/F4/F5/F6/F8) on the host architecture.
+/// 431 (`fsconfig`) and 432 (`fsmount`) are part of F5 on both arches.
+fn jail_class_syscalls() -> &'static [(u32, u32)] {
+    if Arch::host() == Arch::X86_64 {
+        &[
+            (57, oxmoat_common::firecracker_signal::FORK),
+            (165, oxmoat_common::firecracker_signal::NAMESPACE),
+            (431, oxmoat_common::firecracker_signal::NAMESPACE),
+            (432, oxmoat_common::firecracker_signal::NAMESPACE),
+            (105, oxmoat_common::firecracker_signal::CREDENTIAL),
+            (101, oxmoat_common::firecracker_signal::DANGEROUS_SYSCALL),
+            (41, oxmoat_common::firecracker_signal::NETWORK),
+        ]
+    } else {
+        &[
+            (220, oxmoat_common::firecracker_signal::FORK),
+            (40, oxmoat_common::firecracker_signal::NAMESPACE),
+            (431, oxmoat_common::firecracker_signal::NAMESPACE),
+            (432, oxmoat_common::firecracker_signal::NAMESPACE),
+            (146, oxmoat_common::firecracker_signal::CREDENTIAL),
+            (117, oxmoat_common::firecracker_signal::DANGEROUS_SYSCALL),
+            (198, oxmoat_common::firecracker_signal::NETWORK),
+        ]
+    }
+}
+
+fn namespace_syscall() -> u32 {
+    if Arch::host() == Arch::X86_64 {
+        165
+    } else {
+        40
+    }
+}
+
+/// `/proc/<pid>/stat` field 22 as `start_boottime` nanoseconds. The kernel
+/// compares floor-divided ticks, so this lower bound matches (see
+/// `oxmoat_jail.h`).
+fn start_boottime_ns(pid: u32) -> u64 {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return 0;
+    };
+    let rest = text.rsplit_once(')').map(|(_, rest)| rest).unwrap_or("");
+    let ticks: u64 = rest
+        .split_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as u64 } else { 100 };
+    ticks.saturating_mul(1_000_000_000 / hz)
+}
+
+/// `BPF_MAP_UPDATE_ELEM` (include/uapi/linux/bpf.h).
+const BPF_MAP_UPDATE_ELEM: u32 = 2;
+
+#[repr(C)]
+#[derive(Default)]
+struct MapUpdateAttr {
+    map_fd: u32,
+    _pad: u32,
+    key: u64,
+    value: u64,
+    flags: u64,
+}
+
+/// Update the shared `JAILED` map from a forked child (the parent's aya map
+/// handle is not cloneable).
+fn update_jailed_fd(map_fd: i32, tgid: u32, start_boottime: u64) -> Result<()> {
+    let key = tgid;
+    let value = JailedTask {
+        root_dev: 1,
+        root_ino: 2,
+        start_boottime,
+        flags: jail_flags::REGISTERED | jail_flags::UID_DROPPED,
+        uid: 1000,
+        gid: 1000,
+        _pad: 0,
+    };
+    let mut attr = MapUpdateAttr {
+        map_fd: map_fd as u32,
+        key: &key as *const u32 as u64,
+        value: &value as *const JailedTask as u64,
+        flags: 0,
+        ..MapUpdateAttr::default()
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_UPDATE_ELEM,
+            &mut attr as *mut MapUpdateAttr,
+            size_of::<MapUpdateAttr>() as u32,
+        )
+    };
+    if ret < 0 {
+        bail!(
+            "bpf(BPF_MAP_UPDATE_ELEM) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// F2/F4/F5/F6/F8: a jailed tgid forces every class into the event stream
+/// even with no user syscall filter. Both arches' new F5 numbers (431, 432)
+/// are in the class table.
+fn jail_forced_classes(harness: &mut Harness) -> Result<Option<String>> {
+    let mut cfg = harness.base_config()?;
+    cfg.firecracker_enabled = 1;
+    harness.configure(cfg)?;
+    let tgid = std::process::id();
+    harness.set_jailed(tgid, start_boottime_ns(tgid))?;
+    let classes = jail_class_syscalls();
+    for (nr, _) in classes {
+        harness.run(*nr, [0; 6])?;
+    }
+    let records = harness.records();
+    if records.len() != classes.len() {
+        bail!(
+            "jail class run produced {} records, expected {}",
+            records.len(),
+            classes.len()
+        );
+    }
+    for ((nr, _), record) in classes.iter().zip(records.iter()) {
+        let Decoded::Syscall(event) = record else {
+            bail!("expected a syscall record for nr {nr}, got {record:?}");
+        };
+        if event.nr != *nr {
+            bail!("record carries nr {}, expected {nr}", event.nr);
+        }
+        if event.hdr.action != Action::Observed as u8 {
+            bail!("forced record action {} is not observed", event.hdr.action);
+        }
+    }
+    let forced = harness.counter(stats::FIRECRACKER_FORCED);
+    if forced != classes.len() as u64 {
+        bail!(
+            "STATS.FIRECRACKER_FORCED is {forced}, expected {}",
+            classes.len()
+        );
+    }
+    Ok(None)
+}
+
+/// Pid reuse: a stale `JAILED` entry must be ignored AND removed, so an
+/// unrelated process can never inherit a jail verdict.
+fn jail_start_time_mismatch(harness: &mut Harness) -> Result<Option<String>> {
+    let mut cfg = harness.base_config()?;
+    cfg.firecracker_enabled = 1;
+    harness.configure(cfg)?;
+    let tgid = std::process::id();
+    harness.set_jailed(tgid, start_boottime_ns(tgid).saturating_add(1_000_000_000))?;
+    let forced_before = harness.counter(stats::FIRECRACKER_FORCED);
+    harness.run(namespace_syscall(), [0; 6])?;
+    if !harness.records().is_empty() {
+        bail!("a stale JAILED entry forced a syscall");
+    }
+    if harness.counter(stats::FIRECRACKER_FORCED) != forced_before {
+        bail!("a stale JAILED entry bumped STATS.FIRECRACKER_FORCED");
+    }
+    if harness.jailed(tgid).is_some() {
+        bail!("the stale JAILED entry was not deleted");
+    }
+    Ok(None)
+}
+
+/// Enforce + a matching start time: a namespace syscall from a jailed task is
+/// killed from `sys_enter` (F5). The kill only runs in the forked child.
+fn jail_namespace_kill(harness: &mut Harness) -> Result<Option<String>> {
+    let mut cfg = harness.base_config()?;
+    cfg.mode = Mode::Enforce as u8;
+    cfg.firecracker_enabled = 1;
+    cfg.firecracker_kill_syscall = 1;
+    cfg.firecracker_syscall_bits = 1;
+    harness.configure(cfg)?;
+    harness.policy_mask.set(0, &1, 0)?;
+    PROG_FD.store(harness.prog_fd, std::sync::atomic::Ordering::Relaxed);
+    JAILED_FD.store(
+        harness.jailed.map().fd().as_fd().as_raw_fd(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let killed_before = harness.counter(stats::KILLED);
+    let status = unsafe {
+        fork_child(|| {
+            let pid = libc::getpid() as u32;
+            if update_jailed_fd(jailed_fd_of(), pid, start_boottime_ns(pid)).is_err() {
+                return 2;
+            }
+            let mut ctx = [0u64; 12];
+            ctx[1] = u64::from(namespace_syscall());
+            if run_bpf_test_run(prog_fd_of(), &mut ctx).is_err() {
+                return 3;
+            }
+            42
+        })
+    }?;
+    if !sigkill(status) {
+        bail!("the F5 namespace kill did not fire (status {status})");
+    }
+    if harness.counter(stats::KILLED) <= killed_before {
+        bail!("STATS.KILLED did not count the jail namespace kill");
+    }
+    Ok(None)
+}
+
+/// Same input in audit mode: the syscall is observed but the task survives.
+fn jail_namespace_audit_no_kill(harness: &mut Harness) -> Result<Option<String>> {
+    let mut cfg = harness.base_config()?;
+    cfg.mode = Mode::Audit as u8;
+    cfg.firecracker_enabled = 1;
+    cfg.firecracker_kill_syscall = 1;
+    cfg.firecracker_syscall_bits = 1;
+    harness.configure(cfg)?;
+    harness.policy_mask.set(0, &1, 0)?;
+    PROG_FD.store(harness.prog_fd, std::sync::atomic::Ordering::Relaxed);
+    JAILED_FD.store(
+        harness.jailed.map().fd().as_fd().as_raw_fd(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let status = unsafe {
+        fork_child(|| {
+            let pid = libc::getpid() as u32;
+            if update_jailed_fd(jailed_fd_of(), pid, start_boottime_ns(pid)).is_err() {
+                return 2;
+            }
+            let mut ctx = [0u64; 12];
+            ctx[1] = u64::from(namespace_syscall());
+            if run_bpf_test_run(prog_fd_of(), &mut ctx).is_err() {
+                return 3;
+            }
+            42
+        })
+    }?;
+    if sigkill(status) {
+        bail!("audit mode killed a jailed task on a namespace syscall");
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 42 {
+        bail!("the audit child failed with status {status}");
+    }
+    let records = harness.records();
+    let [Decoded::Syscall(event)] = records.as_slice() else {
+        bail!("audit mode produced no forced syscall record: {records:?}");
+    };
+    if event.nr != namespace_syscall() {
+        bail!("forced record nr {} is not the namespace syscall", event.nr);
+    }
+    Ok(None)
+}
+
+/// Break-glass: enforcement is off even in enforce mode.
+fn jail_namespace_break_glass_no_kill(harness: &mut Harness) -> Result<Option<String>> {
+    let mut cfg = harness.base_config()?;
+    cfg.mode = Mode::Enforce as u8;
+    cfg.break_glass = 1;
+    cfg.firecracker_enabled = 1;
+    cfg.firecracker_kill_syscall = 1;
+    cfg.firecracker_syscall_bits = 1;
+    harness.configure(cfg)?;
+    harness.policy_mask.set(0, &1, 0)?;
+    PROG_FD.store(harness.prog_fd, std::sync::atomic::Ordering::Relaxed);
+    JAILED_FD.store(
+        harness.jailed.map().fd().as_fd().as_raw_fd(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let status = unsafe {
+        fork_child(|| {
+            let pid = libc::getpid() as u32;
+            if update_jailed_fd(jailed_fd_of(), pid, start_boottime_ns(pid)).is_err() {
+                return 2;
+            }
+            let mut ctx = [0u64; 12];
+            ctx[1] = u64::from(namespace_syscall());
+            if run_bpf_test_run(prog_fd_of(), &mut ctx).is_err() {
+                return 3;
+            }
+            42
+        })
+    }?;
+    if sigkill(status) {
+        bail!("break-glass killed a jailed task on a namespace syscall");
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 42 {
+        bail!("the break-glass child failed with status {status}");
+    }
+    Ok(None)
+}
+
+/// Enforce + kill bits but a stale start time: no kill, no event.
+fn jail_start_time_mismatch_no_kill(harness: &mut Harness) -> Result<Option<String>> {
+    let mut cfg = harness.base_config()?;
+    cfg.mode = Mode::Enforce as u8;
+    cfg.firecracker_enabled = 1;
+    cfg.firecracker_kill_syscall = 1;
+    cfg.firecracker_syscall_bits = 1;
+    harness.configure(cfg)?;
+    harness.policy_mask.set(0, &1, 0)?;
+    PROG_FD.store(harness.prog_fd, std::sync::atomic::Ordering::Relaxed);
+    JAILED_FD.store(
+        harness.jailed.map().fd().as_fd().as_raw_fd(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let forced_before = harness.counter(stats::FIRECRACKER_FORCED);
+    let killed_before = harness.counter(stats::KILLED);
+    let status = unsafe {
+        fork_child(|| {
+            let pid = libc::getpid() as u32;
+            let start = start_boottime_ns(pid).saturating_add(1_000_000_000);
+            if update_jailed_fd(jailed_fd_of(), pid, start).is_err() {
+                return 2;
+            }
+            let mut ctx = [0u64; 12];
+            ctx[1] = u64::from(namespace_syscall());
+            if run_bpf_test_run(prog_fd_of(), &mut ctx).is_err() {
+                return 3;
+            }
+            42
+        })
+    }?;
+    if sigkill(status) {
+        bail!("a stale JAILED entry got the child killed on pid reuse");
+    }
+    if harness.counter(stats::KILLED) != killed_before {
+        bail!("a stale JAILED entry bumped STATS.KILLED");
+    }
+    if harness.counter(stats::FIRECRACKER_FORCED) != forced_before {
+        bail!("a stale JAILED entry forced a syscall");
+    }
+    if !harness.records().is_empty() {
+        bail!("a stale JAILED entry produced an event");
+    }
+    Ok(None)
+}
+
 /// The forked child needs the program fd the parent loaded; `fork` inherits
 /// it, and the value is stored before forking so the closure captures nothing.
 static PROG_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static JAILED_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 fn prog_fd_of() -> i32 {
     PROG_FD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn jailed_fd_of() -> i32 {
+    JAILED_FD.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -218,6 +218,13 @@ fn run_and_doctor_report_linux_only_on_other_platforms() {
             stderr(&output)
         );
     }
+    let output = run(&["firecracker", "list"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("requires Linux"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]

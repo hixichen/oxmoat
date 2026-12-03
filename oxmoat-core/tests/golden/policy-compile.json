@@ -129,6 +129,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -160,6 +184,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-config": "audit",
@@ -169,6 +196,9 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "container-runtime-config": "native-0",
         "no-ptrace-in-containers": "native-0",
@@ -368,6 +398,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -399,6 +453,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-config": "audit",
@@ -408,6 +465,9 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "container-runtime-config": "native-0",
         "no-ptrace-in-containers": "native-0",
@@ -657,6 +717,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -690,6 +774,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "etcd-data": "audit",
@@ -701,6 +788,9 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "etcd-data": "native-0",
         "k8s-pki": "native-0",
@@ -952,6 +1042,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -985,6 +1099,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "etcd-data": "audit",
@@ -996,6 +1113,9 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "etcd-data": "native-0",
         "k8s-pki": "native-0",
@@ -1146,6 +1266,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -1172,6 +1316,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token-read": "audit",
@@ -1179,6 +1326,9 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "serviceaccount-token-read": "native-0"
       },
@@ -1272,6 +1422,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -1298,6 +1472,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "bin-drift": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token-read": "audit",
@@ -1305,6 +1482,9 @@
       },
       "rule_policies": {
         "bin-drift": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "serviceaccount-token-read": "native-0"
       },
@@ -1357,6 +1537,30 @@
           "severity": "critical"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "enforce",
       "output": [
         "stdout"
@@ -1386,6 +1590,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "block-secret-read": "enforce",
+        "builtin-firecracker-exec": "enforce",
+        "builtin-firecracker-file": "enforce",
+        "builtin-firecracker-syscall": "enforce",
         "builtin-no-32bit": "enforce",
         "container-exec": "enforce",
         "no-ptrace": "enforce",
@@ -1393,6 +1600,9 @@
       },
       "rule_policies": {
         "block-secret-read": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "container-exec": "native-0",
         "no-ptrace": "native-0"
@@ -1470,6 +1680,30 @@
           "severity": "critical"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "enforce",
       "output": [
         "stdout"
@@ -1499,6 +1733,9 @@
       "require_enforcement": false,
       "rule_modes": {
         "block-secret-read": "enforce",
+        "builtin-firecracker-exec": "enforce",
+        "builtin-firecracker-file": "enforce",
+        "builtin-firecracker-syscall": "enforce",
         "builtin-no-32bit": "enforce",
         "container-exec": "enforce",
         "no-ptrace": "enforce",
@@ -1506,6 +1743,9 @@
       },
       "rule_policies": {
         "block-secret-read": "native-0",
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "container-exec": "native-0",
         "no-ptrace": "native-0"
@@ -1563,6 +1803,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "enforce",
       "output": [
         "stdout"
@@ -1589,12 +1853,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "enforce",
+        "builtin-firecracker-file": "enforce",
+        "builtin-firecracker-syscall": "enforce",
         "builtin-no-32bit": "enforce",
         "container-exec": "audit",
         "no-bpf-syscall": "enforce",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "no-bpf-syscall": "native-0"
       },
@@ -1651,6 +1921,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "enforce",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "enforce",
       "output": [
         "stdout"
@@ -1677,12 +1971,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "enforce",
+        "builtin-firecracker-file": "enforce",
+        "builtin-firecracker-syscall": "enforce",
         "builtin-no-32bit": "enforce",
         "container-exec": "audit",
         "no-bpf-syscall": "enforce",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "no-bpf-syscall": "native-0"
       },
@@ -1762,6 +2062,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -1786,12 +2110,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "smoke-dir": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "smoke-dir": "native-0"
       },
@@ -1847,6 +2177,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -1871,12 +2225,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "smoke-dir": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin",
         "smoke-dir": "native-0"
       },
@@ -1909,6 +2269,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -1932,11 +2316,17 @@
       "require_enforcement": false,
       "rule_modes": {
         "bpf-override/0": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -1992,6 +2382,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2015,11 +2429,17 @@
       "require_enforcement": false,
       "rule_modes": {
         "bpf-override/0": "audit",
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2106,6 +2526,30 @@
           "severity": "critical"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2130,6 +2574,9 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-escape/0": "audit",
         "container-escape/1": "audit",
@@ -2146,6 +2593,9 @@
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2340,6 +2790,30 @@
           "severity": "critical"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2364,6 +2838,9 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-escape/0": "audit",
         "container-escape/1": "audit",
@@ -2380,6 +2857,9 @@
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2541,6 +3021,358 @@
         "action": "observe",
         "ignore_parent_comm": []
       },
+      "container_path_rules": [],
+      "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "policies": [
+        {
+          "format": "tetragon",
+          "id": 1,
+          "mode": "audit",
+          "name": "firecracker-escape",
+          "owner": "platform-security",
+          "require_enforcement": false,
+          "rule_counts": {},
+          "rules": [],
+          "runbook": "https://runbooks.example/firecracker-escape",
+          "sha256": ""
+        }
+      ],
+      "policy_mask": 0,
+      "policy_modes": {
+        "firecracker-escape": "audit"
+      },
+      "require_enforcement": false,
+      "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
+        "builtin-no-32bit": "audit",
+        "container-exec": "audit",
+        "firecracker-escape/0": "audit",
+        "firecracker-escape/1": "audit",
+        "firecracker-escape/2": "audit",
+        "firecracker-escape/3": "audit",
+        "firecracker-escape/4": "audit",
+        "firecracker-escape/5": "audit",
+        "ssh-config": "audit"
+      },
+      "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
+        "builtin-no-32bit": "builtin"
+      },
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 41
+        },
+        {
+          "action": 1,
+          "nr": 56
+        },
+        {
+          "action": 1,
+          "nr": 101
+        },
+        {
+          "action": 1,
+          "nr": 165
+        },
+        {
+          "action": 1,
+          "nr": 272
+        },
+        {
+          "action": 1,
+          "nr": 308
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 56,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/0",
+          "scope": "all",
+          "syscall": "clone"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 308,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/1",
+          "scope": "all",
+          "syscall": "setns"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 272,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/2",
+          "scope": "all",
+          "syscall": "unshare"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 165,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/3",
+          "scope": "all",
+          "syscall": "mount"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 101,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/4",
+          "scope": "all",
+          "syscall": "ptrace"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 41,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/5",
+          "scope": "all",
+          "syscall": "socket"
+        }
+      ]
+    },
+    "file": "firecracker-escape.yaml"
+  },
+  {
+    "arch": "aarch64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "aarch64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
+      "container_path_rules": [],
+      "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
+      "mode": "audit",
+      "output": [
+        "stdout"
+      ],
+      "policies": [
+        {
+          "format": "tetragon",
+          "id": 1,
+          "mode": "audit",
+          "name": "firecracker-escape",
+          "owner": "platform-security",
+          "require_enforcement": false,
+          "rule_counts": {},
+          "rules": [],
+          "runbook": "https://runbooks.example/firecracker-escape",
+          "sha256": ""
+        }
+      ],
+      "policy_mask": 0,
+      "policy_modes": {
+        "firecracker-escape": "audit"
+      },
+      "require_enforcement": false,
+      "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
+        "builtin-no-32bit": "audit",
+        "container-exec": "audit",
+        "firecracker-escape/0": "audit",
+        "firecracker-escape/1": "audit",
+        "firecracker-escape/2": "audit",
+        "firecracker-escape/3": "audit",
+        "firecracker-escape/4": "audit",
+        "firecracker-escape/5": "audit",
+        "ssh-config": "audit"
+      },
+      "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
+        "builtin-no-32bit": "builtin"
+      },
+      "scope": "all",
+      "ssh": {
+        "auth": false,
+        "config": false
+      },
+      "syscall_enforcement": [],
+      "syscall_filter": [
+        {
+          "action": 1,
+          "nr": 40
+        },
+        {
+          "action": 1,
+          "nr": 97
+        },
+        {
+          "action": 1,
+          "nr": 117
+        },
+        {
+          "action": 1,
+          "nr": 198
+        },
+        {
+          "action": 1,
+          "nr": 220
+        },
+        {
+          "action": 1,
+          "nr": 268
+        }
+      ],
+      "syscall_rules": [
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 220,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/0",
+          "scope": "all",
+          "syscall": "clone"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 268,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/1",
+          "scope": "all",
+          "syscall": "setns"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 97,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/2",
+          "scope": "all",
+          "syscall": "unshare"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 40,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/3",
+          "scope": "all",
+          "syscall": "mount"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 117,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/4",
+          "scope": "all",
+          "syscall": "ptrace"
+        },
+        {
+          "action": "observe",
+          "mode": "audit",
+          "nr": 198,
+          "policy": "firecracker-escape",
+          "rule": "firecracker-escape/5",
+          "scope": "all",
+          "syscall": "socket"
+        }
+      ]
+    },
+    "file": "firecracker-escape.yaml"
+  },
+  {
+    "arch": "x86_64",
+    "compiled": {
+      "apiVersion": "oxmoat.dev/v1alpha1",
+      "arch": "x86_64",
+      "compat_guard": {
+        "action": "block",
+        "mode": "audit",
+        "policy_bits": 1,
+        "rule": "builtin-no-32bit",
+        "scope": "all"
+      },
+      "container_exec": {
+        "action": "observe",
+        "ignore_parent_comm": []
+      },
       "container_path_rules": [
         {
           "action": "observe",
@@ -2564,6 +3396,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2586,12 +3442,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-paths/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2644,6 +3506,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2666,12 +3552,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-paths/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2724,6 +3616,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2747,12 +3663,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-sockets/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2805,6 +3727,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2828,12 +3774,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "container-runtime-sockets/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2884,6 +3836,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2906,12 +3882,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-kubeconfig/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -2962,6 +3944,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -2984,12 +3990,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-kubeconfig/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3040,6 +4052,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3062,12 +4098,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-pki/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3118,6 +4160,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3140,12 +4206,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "k8s-pki/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3177,6 +4249,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3199,12 +4295,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "kernel-module/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3260,6 +4362,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3282,12 +4408,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "kernel-module/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3347,6 +4479,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3369,11 +4525,17 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3409,6 +4571,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3431,11 +4617,17 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3467,6 +4659,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3489,12 +4705,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-detect/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3541,6 +4763,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3563,12 +4809,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-detect/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3615,6 +4867,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3640,12 +4916,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-override/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3701,6 +4983,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3726,12 +5032,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "mount-override/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3795,6 +5107,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3817,12 +5153,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ptrace-sigkill/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -3899,6 +5241,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -3921,12 +5287,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ptrace-sigkill/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4014,6 +5386,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4036,12 +5432,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "read-only-kubelet/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4092,6 +5494,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4114,12 +5540,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "read-only-kubelet/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4171,6 +5603,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4193,12 +5649,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "sensitive-files/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4250,6 +5712,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4272,12 +5758,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "sensitive-files/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4320,6 +5812,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4342,12 +5858,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4390,6 +5912,30 @@
         }
       ],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4412,12 +5958,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "serviceaccount-token/0": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4449,6 +6001,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4471,11 +6047,17 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4507,6 +6089,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4529,11 +6135,17 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4600,6 +6212,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4622,6 +6258,9 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
@@ -4629,6 +6268,9 @@
         "sshd-config/1": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4695,6 +6337,30 @@
           "severity": "high"
         }
       ],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4717,6 +6383,9 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
@@ -4724,6 +6393,9 @@
         "sshd-config/1": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4755,6 +6427,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4777,12 +6473,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
         "unshare-syscall/0": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",
@@ -4829,6 +6531,30 @@
       },
       "container_path_rules": [],
       "file_rules": [],
+      "firecracker_enabled": false,
+      "firecracker_guard": {
+        "exec": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-exec",
+          "scope": "all"
+        },
+        "file": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-file",
+          "scope": "all"
+        },
+        "syscall": {
+          "action": "block",
+          "mode": "audit",
+          "policy_bits": 1,
+          "rule": "builtin-firecracker-syscall",
+          "scope": "all"
+        }
+      },
       "mode": "audit",
       "output": [
         "stdout"
@@ -4851,12 +6577,18 @@
       },
       "require_enforcement": false,
       "rule_modes": {
+        "builtin-firecracker-exec": "audit",
+        "builtin-firecracker-file": "audit",
+        "builtin-firecracker-syscall": "audit",
         "builtin-no-32bit": "audit",
         "container-exec": "audit",
         "ssh-config": "audit",
         "unshare-syscall/0": "audit"
       },
       "rule_policies": {
+        "builtin-firecracker-exec": "builtin",
+        "builtin-firecracker-file": "builtin",
+        "builtin-firecracker-syscall": "builtin",
         "builtin-no-32bit": "builtin"
       },
       "scope": "all",

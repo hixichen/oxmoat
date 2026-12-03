@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::cgroup::{Devices, Egress};
 use crate::detect::container_escape::ContainerEscape;
+use crate::firecracker::Firecracker;
 use crate::policy::{ContainerExec, Mode, Output, Ssh};
 
 /// The only accepted `apiVersion`.
@@ -172,6 +173,9 @@ pub struct AgentConfig {
     /// gVisor seccheck remote sink (DESIGN §26).
     #[serde(default)]
     pub gvisor: Gvisor,
+    /// Firecracker jailer escape detection (DESIGN §27).
+    #[serde(default)]
+    pub firecracker: Firecracker,
 }
 
 impl AgentConfig {
@@ -275,6 +279,9 @@ impl AgentConfig {
                 )));
             }
         }
+        self.firecracker
+            .validate()
+            .map_err(|err| invalid(err.to_string()))?;
         if let Some(dir) = &self.policies_dir {
             if dir.as_os_str().is_empty() || !dir.to_string_lossy().starts_with('/') {
                 return Err(invalid(format!(
@@ -312,6 +319,11 @@ mod tests {
         assert_eq!(config.gvisor.socket, Path::new("/run/oxmoat/gvisor.sock"));
         assert_eq!(config.gvisor.allowed_uid, 0);
         assert_eq!(config.gvisor.max_connections, 256);
+        assert!(config.firecracker.enabled);
+        assert_eq!(
+            config.firecracker.chroot_base_dirs,
+            vec![PathBuf::from("/srv/jailer")]
+        );
     }
 
     #[test]
@@ -424,8 +436,22 @@ gvisor:
   allowedUid: 1000
   socketGid: 1000
   maxConnections: 32
+firecracker:
+  enabled: true
+  chrootBaseDirs: [/var/lib/fc]
+  execNames: [firecracker, fc-vmm]
+  allowedDevices: [/dev/kvm, /dev/net/tun]
+  allowPaths: [/var/run/vsock]
+  allowUserfaultfd: true
+  requireSeccomp: false
 "#,
         );
+        assert_eq!(
+            config.firecracker.chroot_base_dirs,
+            vec![PathBuf::from("/var/lib/fc")]
+        );
+        assert!(config.firecracker.allow_userfaultfd);
+        assert!(!config.firecracker.require_seccomp);
         assert!(config.gvisor.enabled);
         assert_eq!(config.gvisor.allowed_uid, 1000);
         assert_eq!(config.gvisor.max_connections, 32);

@@ -55,6 +55,20 @@ typedef int64_t __s64;
 #define OXMOAT_RULE_ACTION_KILL 2
 #define OXMOAT_PF_KTHREAD 0x00200000
 #define OXMOAT_EPERM 1
+#define OXMOAT_JAIL_REGISTERED (1u << 0)
+#define OXMOAT_JAIL_UID_DROPPED (1u << 1)
+#define OXMOAT_FIRECRACKER_EXEC 1
+#define OXMOAT_FIRECRACKER_FORK 2
+#define OXMOAT_FIRECRACKER_FILE_ESCAPE 3
+#define OXMOAT_FIRECRACKER_CREDENTIAL 4
+#define OXMOAT_FIRECRACKER_NAMESPACE 5
+#define OXMOAT_FIRECRACKER_DANGEROUS_SYSCALL 6
+#define OXMOAT_FIRECRACKER_SECCOMP 7
+#define OXMOAT_FIRECRACKER_NETWORK 8
+#define OXMOAT_FIRECRACKER_DRIFT 9
+#define OXMOAT_FIRECRACKER_HOST_TAMPER 10
+#define OXMOAT_S_IFMT 0170000
+#define OXMOAT_S_IFCHR 0020000
 
 #define OXMOAT_STAT_EVENTS 0
 #define OXMOAT_STAT_EVENTS_DROPPED 1
@@ -64,6 +78,8 @@ typedef int64_t __s64;
 #define OXMOAT_STAT_BLOCKED 6
 #define OXMOAT_STAT_KILLED 7
 #define OXMOAT_STAT_PATH_TRUNCATED 11
+#define OXMOAT_STAT_FIRECRACKER_FORCED 12
+#define OXMOAT_STAT_FIRECRACKER_WALK_UNKNOWN 13
 
 /* `WatchRule.flags` bits and file operations (DESIGN §5.4). */
 #define OXMOAT_WATCH_REQUIRE_EXE (1u << 31)
@@ -102,6 +118,7 @@ typedef int64_t __s64;
 #define OXMOAT_EVENT_KIND_SYSCALL 1
 #define OXMOAT_EVENT_KIND_FILE 2
 #define OXMOAT_EVENT_KIND_COMPAT 12
+#define OXMOAT_EVENT_KIND_FIRECRACKER 13
 #define OXMOAT_SYSCALL_ACTION_IGNORE 0
 #define OXMOAT_SYSCALL_ACTION_OBSERVE 1
 #define OXMOAT_SYSCALL_ACTION_ENFORCE 2
@@ -216,6 +233,26 @@ struct oxmoat_kernel_offsets {
 	__u8 opaque[140];
 };
 
+struct oxmoat_jailed_task {
+	__u64 root_dev;
+	__u64 root_ino;
+	/* Group leader `start_boottime` in ns; verified on every lookup. */
+	__u64 start_boottime;
+	__u32 flags;
+	__u32 uid;
+	__u32 gid;
+	__u32 _pad;
+};
+
+struct oxmoat_firecracker_event {
+	struct oxmoat_event_header hdr;
+	__u32 signal;
+	__u32 _pad;
+	__u64 detail1;
+	__u64 detail2;
+	__u8 path[OXMOAT_PATH_BYTES];
+};
+
 struct oxmoat_config {
 	__u32 host_mnt_ns;
 	__u32 host_pid_ns;
@@ -240,6 +277,16 @@ struct oxmoat_config {
 	__u32 syscall_nr_offset;
 	struct oxmoat_kernel_offsets offsets;
 	__u64 container_exec_policy_bits;
+	__u8 firecracker_enabled;
+	__u8 firecracker_block_exec;
+	__u8 firecracker_block_file;
+	__u8 firecracker_kill_syscall;
+	__u8 _pad_fc[4];
+	__u64 firecracker_exec_bits;
+	__u64 firecracker_file_bits;
+	__u64 firecracker_syscall_bits;
+	__u64 host_root_dev;
+	__u64 host_root_ino;
 };
 
 /* Layout asserts for the C side alone. The cross-language asserts are in
@@ -295,7 +342,7 @@ OXMOAT_ASSERT_OFFSET(struct oxmoat_path_scratch, key, 2592);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_path_scratch, event, 2608);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_path_scratch, zero, 2624);
 
-OXMOAT_ASSERT_SIZE(struct oxmoat_config, 184);
+OXMOAT_ASSERT_SIZE(struct oxmoat_config, 232);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_config, host_mnt_ns, 0);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_config, host_pid_ns, 4);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_config, agent_tgid, 8);
@@ -307,5 +354,13 @@ OXMOAT_ASSERT_OFFSET(struct oxmoat_config, compat_flag, 28);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_config, syscall_nr_offset, 32);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_config, offsets, 36);
 OXMOAT_ASSERT_OFFSET(struct oxmoat_config, container_exec_policy_bits, 176);
+OXMOAT_ASSERT_OFFSET(struct oxmoat_config, firecracker_enabled, 184);
+OXMOAT_ASSERT_OFFSET(struct oxmoat_config, firecracker_exec_bits, 192);
+OXMOAT_ASSERT_OFFSET(struct oxmoat_config, host_root_dev, 216);
+OXMOAT_ASSERT_OFFSET(struct oxmoat_config, host_root_ino, 224);
+OXMOAT_ASSERT_SIZE(struct oxmoat_jailed_task, 40);
+OXMOAT_ASSERT_OFFSET(struct oxmoat_jailed_task, start_boottime, 16);
+OXMOAT_ASSERT_OFFSET(struct oxmoat_jailed_task, flags, 24);
+OXMOAT_ASSERT_SIZE(struct oxmoat_firecracker_event, 352);
 
 #endif /* __OXMOAT_ABI_H */

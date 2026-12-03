@@ -721,12 +721,22 @@ fn blocks(action: RuleAction) -> bool {
 /// Choose the attach method for each feature (DESIGN §14.2).
 #[must_use]
 pub fn plan(caps: &Capabilities, policy: &CompiledPolicy) -> AttachPlan {
+    let firecracker_blocks = policy.firecracker_enabled
+        && [
+            &policy.firecracker_guard.exec,
+            &policy.firecracker_guard.file,
+            &policy.firecracker_guard.syscall,
+        ]
+        .iter()
+        .any(|guard| guard.mode == Mode::Enforce && blocks(guard.action));
     let files_need_block = policy.file_rules.iter().any(|rule| blocks(rule.action))
         || policy
             .container_path_rules
             .iter()
-            .any(|rule| blocks(rule.action));
-    let exec_need_block = blocks(policy.container_exec.action);
+            .any(|rule| blocks(rule.action))
+        || (firecracker_blocks && policy.firecracker_guard.file.mode == Mode::Enforce);
+    let exec_need_block = blocks(policy.container_exec.action)
+        || (firecracker_blocks && policy.firecracker_guard.exec.mode == Mode::Enforce);
     let files_enforcement = file_enforcement(caps);
     let exec_enforcement = exec_enforcement(caps);
     let mut syscalls_enforcement = syscall_enforcement(caps);

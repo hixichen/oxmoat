@@ -22,6 +22,7 @@
 
 #include "oxmoat_abi.h"
 #include "aya_shared_maps.h"
+#include "oxmoat_jail.h"
 
 const char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
@@ -752,6 +753,171 @@ static __noinline int oxf_handle_dentry(const struct dentry *dentry, const struc
 	return blocked;
 }
 
+static __always_inline void oxf_emit_firecracker(__u32 signal, __u64 detail1, __u64 detail2,
+						 __u8 source,
+						 const struct oxmoat_config *cfg,
+						 struct task_struct *task, int blocked)
+{
+	struct oxmoat_firecracker_event *event;
+
+	event = bpf_ringbuf_reserve(&EVENTS, sizeof(*event), 0);
+	if (!event) {
+		oxf_bump(OXMOAT_STAT_EVENTS_DROPPED);
+		return;
+	}
+	*event = (struct oxmoat_firecracker_event){};
+	oxf_fill_header(&event->hdr, OXMOAT_EVENT_KIND_FIRECRACKER, source, cfg, task);
+	if (blocked) {
+		event->hdr.action = OXMOAT_ACTION_BLOCKED;
+		event->hdr.flags |= OXMOAT_HEADER_FLAG_ENFORCED_RULE;
+	}
+	event->signal = signal;
+	event->detail1 = detail1;
+	event->detail2 = detail2;
+	bpf_ringbuf_submit(event, 0);
+	oxf_bump(OXMOAT_STAT_EVENTS);
+}
+
+/* F3 walk result. Only OUTSIDE is a finding: UNKNOWN (a failed read, an
+ * unsupported layout, or the step bound) must fail open, or a deep path or a
+ * transient read error would block a legitimate VMM. */
+#define OXF_JAIL_INSIDE 0
+#define OXF_JAIL_OUTSIDE 1
+#define OXF_JAIL_UNKNOWN 2
+
+/* Enough for a path far deeper than any real jail tree, and for a few mount
+ * hops. Exhaustion is reported as UNKNOWN, never as an escape. */
+#define OXF_JAIL_WALK_STEPS 64
+
+static __always_inline struct mount *oxf_mount_of(struct vfsmount *vfs)
+{
+	/* container_of(vfs, struct mount, mnt), CO-RE relocated per kernel. */
+	return (struct mount *)((char *)vfs - bpf_core_field_offset(struct mount, mnt));
+}
+
+/* Follow the (mount, dentry) pair upwards exactly like d_path: walk d_parent
+ * inside one mount, then jump to the parent mount at mnt_mountpoint. The task's
+ * own fs root is the jail root (the jailer pivot_root'ed there), so a file is
+ * inside the jail iff the walk meets that (mnt, dentry) pair. A file bind-
+ * mounted into the jail from elsewhere therefore resolves through the mount
+ * point to the jail root instead of escaping to the host root. */
+static __noinline int oxf_jail_walk(const struct file *file,
+				    const struct task_struct *task,
+				    __u64 *dev, __u64 *ino)
+{
+	struct vfsmount *mnt, *root_mnt;
+	struct dentry *dentry, *root_dentry, *mnt_root;
+	struct fs_struct *fs;
+
+	*dev = 0;
+	*ino = 0;
+	{
+		struct inode *inode = BPF_CORE_READ(file, f_path.dentry, d_inode);
+		struct oxmoat_inode_key key;
+
+		if (inode && oxf_inode_key(inode, &key)) {
+			*dev = key.dev;
+			*ino = key.ino;
+			/* A bind-mounted KVM/tun node is a legitimate jail
+			 * dependency, not an escape (DESIGN §27.2 F3). */
+			if (oxj_allowed_rdev(inode))
+				return OXF_JAIL_INSIDE;
+		}
+	}
+	fs = BPF_CORE_READ(task, fs);
+	if (!fs)
+		return OXF_JAIL_UNKNOWN;
+	if (bpf_core_read(&root_mnt, sizeof(root_mnt), &fs->root.mnt) < 0 ||
+	    bpf_core_read(&root_dentry, sizeof(root_dentry), &fs->root.dentry) < 0)
+		return OXF_JAIL_UNKNOWN;
+	if (!root_mnt || !root_dentry)
+		return OXF_JAIL_UNKNOWN;
+	if (bpf_core_read(&mnt, sizeof(mnt), &file->f_path.mnt) < 0 ||
+	    bpf_core_read(&dentry, sizeof(dentry), &file->f_path.dentry) < 0)
+		return OXF_JAIL_UNKNOWN;
+	if (!mnt || !dentry)
+		return OXF_JAIL_UNKNOWN;
+	for (int step = 0; step < OXF_JAIL_WALK_STEPS; step++) {
+		if (mnt == root_mnt && dentry == root_dentry)
+			return OXF_JAIL_INSIDE;
+		if (bpf_core_read(&mnt_root, sizeof(mnt_root), &mnt->mnt_root) < 0 ||
+		    !mnt_root)
+			return OXF_JAIL_UNKNOWN;
+		if (dentry == mnt_root) {
+			struct mount *mount = oxf_mount_of(mnt);
+			struct mount *parent;
+			struct dentry *mountpoint;
+
+			if (bpf_core_read(&parent, sizeof(parent), &mount->mnt_parent) < 0 ||
+			    !parent)
+				return OXF_JAIL_UNKNOWN;
+			if (parent == mount) {
+				/* Root of the mount namespace and the jail root
+				 * was not on the way: the file is outside. */
+				return OXF_JAIL_OUTSIDE;
+			}
+			if (bpf_core_read(&mountpoint, sizeof(mountpoint),
+					  &mount->mnt_mountpoint) < 0 ||
+			    !mountpoint)
+				return OXF_JAIL_UNKNOWN;
+			dentry = mountpoint;
+			mnt = &parent->mnt;
+		} else {
+			struct dentry *parent;
+
+			if (bpf_core_read(&parent, sizeof(parent), &dentry->d_parent) < 0 ||
+			    !parent)
+				return OXF_JAIL_UNKNOWN;
+			if (parent == dentry)
+				/* Filesystem root that is not the mount root:
+				 * a layout this walk does not understand. */
+				return OXF_JAIL_UNKNOWN;
+			dentry = parent;
+		}
+	}
+	return OXF_JAIL_UNKNOWN;
+}
+
+/* F3 (DESIGN §27.2): a jailed VMM opened a file whose mount/dentry walk never
+ * reaches the task's jail root. Only a completed walk to the top of the mount
+ * namespace may report (and block); an unknown walk is counted and allowed. */
+static __noinline int oxf_jail_file(const struct file *file, __u8 source, void *ctx,
+				    int can_block)
+{
+	struct oxmoat_config *cfg = oxf_config();
+	struct oxmoat_jailed_task *jail;
+	struct task_struct *task;
+	__u64 dev = 0, ino = 0;
+	int rc, blocked = 0;
+
+	(void)ctx;
+	if (!cfg || !cfg->firecracker_enabled || !file)
+		return 0;
+	task = (struct task_struct *)bpf_get_current_task_btf();
+	jail = oxj_jail_lookup(oxf_tgid(), task);
+	if (!jail || !jail->root_dev || !jail->root_ino)
+		return 0;
+	rc = oxf_jail_walk(file, task, &dev, &ino);
+	if (rc == OXF_JAIL_UNKNOWN) {
+		/* Fail open, but leave a counter so a systematically
+		 * unresolvable jail is visible through /metrics and /readyz. */
+		oxf_bump(OXMOAT_STAT_FIRECRACKER_WALK_UNKNOWN);
+		return 0;
+	}
+	if (rc == OXF_JAIL_INSIDE)
+		return 0;
+	/* The verdict never depends on ring-buffer space: decide first, then
+	 * record it (the event carries the same decision for user space). */
+	if (can_block && cfg->firecracker_block_file &&
+	    oxf_policy_enforces(cfg->firecracker_file_bits) &&
+	    oxf_enforcement_possible(cfg, task))
+		blocked = 1;
+	oxf_emit_firecracker(OXMOAT_FIRECRACKER_FILE_ESCAPE, dev, ino, source, cfg, task,
+			     blocked);
+	oxf_bump_if(OXMOAT_STAT_BLOCKED, blocked);
+	return blocked;
+}
+
 static __noinline int oxf_file_open(const struct file *file, __u8 source, void *ctx,
 				    int can_block)
 {
@@ -775,6 +941,7 @@ static __noinline int oxf_file_open(const struct file *file, __u8 source, void *
 		if (dentry)
 			blocked |= oxf_check_container(dentry, op, source, ctx, deny);
 	}
+	blocked |= oxf_jail_file(file, source, ctx, can_block);
 	return blocked;
 }
 

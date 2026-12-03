@@ -29,7 +29,7 @@ vm-test suites on all seven test-bed kernels (`testbed/matrix/run-targets.sh`); 
 | M12 | Multi-arch hardening, 64-bit only (x86_64 + aarch64), 32-bit guard, CI deadlines | Done | `e8a00c7` | 2026-12-02 |
 | M13 | Real CO-RE in C: exec, file, syscall programs; one merged BPF object, no pins | Done | `66624c1` | 2026-12-02 |
 | M14 | gVisor runtime monitoring source (seccheck remote sink, like Falco) | Done | `58d53ea` | 2026-12-02 |
-| M15 | Firecracker jailer escape detection | In progress | — | — |
+| M15 | Firecracker jailer escape detection | Done | — | 2026-12-02 |
 
 M0–M6 and M3.5 landed together in the initial commit. M14 and M13 were swapped from the
 original order at the user's request.
@@ -93,10 +93,84 @@ x86_64 CI fully green at `96c78c9`: the C programs load on the runner's kernel 7
 Follow-up `e0fac84`: the watched-inode scan walked far beyond its patterns (19 s of a 35 s
 startup on the x86 CI runner); now bounded, and event-triggered rescans are rate-limited.
 
+### M15 (pending commit)
+
+- Ten detector signals (`F1`…`F10`) plus a jailer-config finding; `firecracker_escape` in both
+  event formats; `oxmoat firecracker list`; `/readyz` + four metrics.
+- Kernel side: `JAILED` (tgid → root dev/ino, group-leader `start_boottime`, uid/gid). Every
+  lookup (exec, file, syscall, SIGSYS) verifies the start time and deletes a pid-reuse entry.
+  F1 denies in `bprm_check_security`; F3 walks `(mount, dentry)` like `d_path` against the
+  task's `fs->root` and denies in `file_open`; F5 SIGKILLs namespace syscalls in `sys_enter`
+  (including `fsconfig`/`fsmount`); the jail syscall set is force-observed; a
+  `raw_tp/signal_generate` SIGSYS hook covers F7. The jailer-config fallback disables
+  enforcement when `sched_process_exit` is missing, and F1/F3 deny only when the CO-RE LSM
+  hooks attached.
+- Review fixes: an unknown/over-deep F3 walk fails open and counts
+  `firecracker_walk_unknown`; a bind-mounted drive resolves through `mnt_parent`/
+  `mnt_mountpoint`; the blanket char-device exemption is replaced by an explicit rdev set;
+  pre-existing VMMs are seeded into `JAILED` from the startup `/proc` scan (bounded, logged
+  `scan_ms`); stale entries are dropped by the start-time check.
+- Testbed scenario `firecracker` (real pinned jailer + static fake exec file; release and
+  static binaries): F1–F10 fire once each, a benign jail produces zero findings,
+  `list`/`/readyz`/metrics are checked, the `--no-seccomp` boot is F7, a 40-deep in-jail file
+  produces nothing, an 80-deep file is allowed and counted, a bind-mounted drive is opened in
+  audit and enforce, a leaked host `/dev/null` fd is a blocked F3 in enforce, and a jail that
+  predates the agent still produces F5.
+- Scenario `firecracker-real` on `oxmoat-fc` (nested KVM): proof-of-boot results are recorded
+  below.
+- `oxmoat selftest bpf`: 22 cases on aarch64 (24 on x86_64; the two compat cases report SKIP
+  on aarch64), including jail class forcing, the two new F5 numbers, a namespace kill in a
+  forked child, audit/break-glass non-kills, and a start-time mismatch that neither forces nor
+  kills. `doctor --load-all`: 54 programs, 54 loaded, 0 failed, max 258,393 processed
+  instructions, max stack 352 B.
+- Gates: macOS `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D warnings`
+  and `cargo test --workspace` green; `testbed/verify.sh` full **16/16 PASS** in the dev VM
+  (fmt, clippy, test, release, static, helm lint/golden, c-analyze, verifier, matrix,
+  coverage, obs-check, vm-test release+static, benign, leak check). Blaze was unusable this
+  round (wasm64 self-compilation failure inside `oxmoat-core`); cargo was used instead.
+- x86_64: `cargo build -p oxmoat --target x86_64-unknown-linux-gnu` on macOS compiles the Rust
+  and the x86 CO-RE C object and stops only at the expected final Linux link (`ld: unknown
+  options: --as-needed ...`). x86 runtime (verifier, compat cases) still needs x86 CI.
+- `firecracker-real` on `oxmoat-fc` (nested KVM): PASS. Real Firecracker v1.17.0 under the real
+  jailer booted a busybox initramfs from the jail root and, in a third boot, from a directory
+  bind-mounted into the jail: both produced **zero** findings; `firecracker list` reported
+  seccomp 2 on every thread; `--no-seccomp` produced F7.
+- Memory (6.8 aarch64 dev VM): 200 tracked jails add **2,724 KiB** VmRSS (≈13.6 KiB/jail, with
+  4 seccomp threads each); the kernel `JAILED` map reports **116,192 B (113.5 KiB)** memlock at
+  1024 × 40-byte values; an idle detecting agent has VmRSS ≈5.9 MiB and
+  `oxmoat_bpf_map_memory_bytes` 3,359,480 B.
+
+Per-target full suites. ubuntu22, ubuntu24-nolsm, rocky10 and al2023 are from the M15 run;
+debian12, ubuntu24 and ubuntu26 were re-run after the `961222a` fswatch fix, because the M15 run
+stopped early on those two at `ssh-auth`:
+
+| Target | Kernel | Pass | Skip | Fail |
+|---|---|---|---|---|
+| ubuntu22-5.15 | 5.15.0-204 | 36 | 26 | 0 |
+| debian12-6.1 | 6.1.0-57 | 36 | 26 | 0 |
+| ubuntu24-6.8 | 6.8.0-151 | 60 | 2 | 0 |
+| ubuntu24-6.8-nolsm | 6.8.0-151 | 46 | 16 | 0 |
+| rocky10-6.12 | 6.12.0-264 | 55 | 7 | 0 |
+| al2023-6.18 | 6.18.62 | 58 | 4 | 0 |
+| ubuntu26-7.0 | 7.0.0-44 | 59 | 3 | 0 |
+
+The `ssh-auth` failure was a regression from `e0fac84`, not M15: its 250 ms floor between
+forced rescans refused the rescan that names an sshd drop-in written right after startup, so
+the event carried an empty path. Fixed by `961222a` (cost-relative limit only).
+The `firecracker` scenario SKIPs on the matrix targets (their static images have no C
+compiler for the fake VMM); it runs in the dev VM, in `verify.sh` and on x86_64 CI.
+`firecracker-real` needs `/dev/kvm` and runs on `oxmoat-fc` only.
+
+Incidents during M15 development, both fixed in the test bed: an ad-hoc `cgroup.procs`
+write moved host PID 1 out of `init.scope` on the dev VM (repaired with
+`systemctl daemon-reexec`; cgroup moves now validate the pid), and a recursive delete
+without `--one-file-system` inside a jail directory (no damage).
+
 ## Open items
 
 | Item | Milestone | Notes |
 |---|---|---|
 | gVisor socket parent directory permissions | M14 | A pre-existing socket directory's mode is not checked. Low risk: `bind` refuses existing paths. |
 | No-LSM coverage on 7.0 | test bed | ubuntu26 auto-updated to 7.0.0-44 with BPF LSM active; no-LSM is now covered by ubuntu24-6.8-nolsm only. |
+| `ssh-auth` path race on fast-starting agents | pre-M15 | The `ssh-config` write is the first event after startup; `fswatch`'s 250 ms forced-rescan floor can leave the path empty. Reproduced 4/4 with a HEAD (79263c4) binary on debian12, 1 pass/2 fail with this tree. Not fixed here (outside M15); the matrix's debian12/ubuntu26 counts above show it. |
 | Fuzz corpus in git history | M10 | Rewriting history needs a force push and the owner's consent. |

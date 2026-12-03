@@ -83,6 +83,75 @@ pub struct CompiledCompatGuard {
     pub mode: Mode,
 }
 
+/// Built-in rules for the Firecracker jail detectors (DESIGN §27.3). F1/F3
+/// deny the operation; F5 is kill-only because the kernel has no LSM hook for
+/// every namespace syscall. All three are `block` rules, so the default
+/// `audit` mode only reports `would_block`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledFirecrackerGuard {
+    pub exec: CompiledFirecrackerRule,
+    pub file: CompiledFirecrackerRule,
+    pub syscall: CompiledFirecrackerRule,
+}
+
+/// One built-in firecracker enforcement decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledFirecrackerRule {
+    pub rule: String,
+    pub action: RuleAction,
+    pub scope: Scope,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub policy_bits: u64,
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+impl Default for CompiledFirecrackerRule {
+    fn default() -> Self {
+        Self {
+            rule: String::new(),
+            action: RuleAction::Observe,
+            scope: Scope::All,
+            policy_bits: 0,
+            mode: Mode::Audit,
+        }
+    }
+}
+
+impl Default for CompiledFirecrackerGuard {
+    fn default() -> Self {
+        Self {
+            exec: CompiledFirecrackerRule {
+                rule: "builtin-firecracker-exec".to_owned(),
+                action: RuleAction::Block,
+                ..CompiledFirecrackerRule::default()
+            },
+            file: CompiledFirecrackerRule {
+                rule: "builtin-firecracker-file".to_owned(),
+                action: RuleAction::Block,
+                ..CompiledFirecrackerRule::default()
+            },
+            syscall: CompiledFirecrackerRule {
+                rule: "builtin-firecracker-syscall".to_owned(),
+                action: RuleAction::Block,
+                ..CompiledFirecrackerRule::default()
+            },
+        }
+    }
+}
+
+impl CompiledFirecrackerGuard {
+    /// `(exec, file, syscall)` policy bits for `CONFIG`.
+    #[must_use]
+    pub fn bits(&self) -> (u64, u64, u64) {
+        (
+            self.exec.policy_bits,
+            self.file.policy_bits,
+            self.syscall.policy_bits,
+        )
+    }
+}
+
 /// `ENFORCE` map entry for a syscall with a `block`/`kill` rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledSyscallEnforcement {
@@ -191,6 +260,13 @@ pub struct CompiledPolicy {
     pub mode: Mode,
     /// The built-in 32-bit compat guard (DESIGN §23.2).
     pub compat_guard: CompiledCompatGuard,
+    /// Built-in Firecracker jail enforcement decisions (DESIGN §27.3).
+    #[serde(default)]
+    pub firecracker_guard: CompiledFirecrackerGuard,
+    /// The agent enabled Firecracker detection; `sys_enter` must stay attached
+    /// so jailed anomalous syscalls are observable even with no syscall rule.
+    #[serde(default)]
+    pub firecracker_enabled: bool,
     /// Per-document level and identity (DESIGN §16.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<PolicyInfo>,
@@ -279,6 +355,18 @@ impl CompiledPolicy {
             },
         );
         record("builtin-no-32bit", self.compat_guard.policy_bits);
+        record(
+            &self.firecracker_guard.exec.rule,
+            self.firecracker_guard.exec.policy_bits,
+        );
+        record(
+            &self.firecracker_guard.file.rule,
+            self.firecracker_guard.file.policy_bits,
+        );
+        record(
+            &self.firecracker_guard.syscall.rule,
+            self.firecracker_guard.syscall.policy_bits,
+        );
         for rule in &mut self.file_rules {
             rule.mode = self
                 .rule_modes
@@ -305,6 +393,17 @@ impl CompiledPolicy {
             .get(&self.compat_guard.rule)
             .copied()
             .unwrap_or(Mode::Audit);
+        for guard in [
+            &mut self.firecracker_guard.exec,
+            &mut self.firecracker_guard.file,
+            &mut self.firecracker_guard.syscall,
+        ] {
+            guard.mode = self
+                .rule_modes
+                .get(&guard.rule)
+                .copied()
+                .unwrap_or(Mode::Audit);
+        }
     }
 
     /// Agent-level switch (CLI, config, or `oxmoat mode set`).
@@ -401,6 +500,15 @@ impl CompiledPolicy {
         if rule == self.compat_guard.rule {
             return self.compat_guard.policy_bits;
         }
+        for guard in [
+            &self.firecracker_guard.exec,
+            &self.firecracker_guard.file,
+            &self.firecracker_guard.syscall,
+        ] {
+            if rule == guard.rule {
+                return guard.policy_bits;
+            }
+        }
         self.file_rules
             .iter()
             .find(|candidate| candidate.name == rule)
@@ -448,6 +556,13 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
     // Built-in rules are not owned by a policy document; the label is stable
     // for metrics and `/readyz` (OBSERVABILITY.md).
     rule_policies.insert("builtin-no-32bit".to_owned(), "builtin".to_owned());
+    for rule in [
+        "builtin-firecracker-exec",
+        "builtin-firecracker-file",
+        "builtin-firecracker-syscall",
+    ] {
+        rule_policies.insert(rule.to_owned(), "builtin".to_owned());
+    }
     let owner = |name: &str| rule_policies.get(name).cloned().unwrap_or_default();
     let initial_mode = |bits: u64| {
         let mask = if synthetic {
@@ -631,6 +746,48 @@ fn compile(policy: &Policy, arch: Arch) -> Result<CompiledPolicy, PolicyError> {
                 })
             },
             mode: Mode::Audit,
+        },
+        firecracker_enabled: false,
+        firecracker_guard: CompiledFirecrackerGuard {
+            exec: CompiledFirecrackerRule {
+                rule: "builtin-firecracker-exec".to_owned(),
+                action: RuleAction::Block,
+                scope: Scope::All,
+                policy_bits: if synthetic {
+                    1
+                } else {
+                    policy.policies.iter().fold(0u64, |bits, info| {
+                        bits | (1u64 << (info.id.saturating_sub(1)))
+                    })
+                },
+                mode: Mode::Audit,
+            },
+            file: CompiledFirecrackerRule {
+                rule: "builtin-firecracker-file".to_owned(),
+                action: RuleAction::Block,
+                scope: Scope::All,
+                policy_bits: if synthetic {
+                    1
+                } else {
+                    policy.policies.iter().fold(0u64, |bits, info| {
+                        bits | (1u64 << (info.id.saturating_sub(1)))
+                    })
+                },
+                mode: Mode::Audit,
+            },
+            syscall: CompiledFirecrackerRule {
+                rule: "builtin-firecracker-syscall".to_owned(),
+                action: RuleAction::Block,
+                scope: Scope::All,
+                policy_bits: if synthetic {
+                    1
+                } else {
+                    policy.policies.iter().fold(0u64, |bits, info| {
+                        bits | (1u64 << (info.id.saturating_sub(1)))
+                    })
+                },
+                mode: Mode::Audit,
+            },
         },
         policies: if synthetic {
             vec![PolicyInfo {
@@ -1098,6 +1255,32 @@ files:
         // The default is audit: the guard alerts, it does not block.
         let audit = parse("").compile(Arch::X86_64).unwrap();
         assert_eq!(audit.rule_mode("builtin-no-32bit"), Mode::Audit);
+    }
+
+    #[test]
+    fn firecracker_guards_are_builtin_and_follow_the_mode() {
+        let compiled = parse("mode: enforce\n").compile(Arch::X86_64).unwrap();
+        for guard in [
+            &compiled.firecracker_guard.exec,
+            &compiled.firecracker_guard.file,
+            &compiled.firecracker_guard.syscall,
+        ] {
+            assert_eq!(guard.action, RuleAction::Block);
+            assert_eq!(
+                compiled.rule_policies.get(&guard.rule).map(String::as_str),
+                Some("builtin")
+            );
+            assert_eq!(compiled.rule_mode(&guard.rule), Mode::Enforce);
+            assert_eq!(compiled.rule_bits(&guard.rule), guard.policy_bits);
+        }
+        let audit = parse("").compile(Arch::X86_64).unwrap();
+        for rule in [
+            "builtin-firecracker-exec",
+            "builtin-firecracker-file",
+            "builtin-firecracker-syscall",
+        ] {
+            assert_eq!(audit.rule_mode(rule), Mode::Audit);
+        }
     }
 
     #[test]

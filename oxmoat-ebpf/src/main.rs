@@ -37,8 +37,8 @@ use oxmoat_common::{
         ARG_MATCH_LEN, CONTAINER_PATH_RULES_MAX, ENFORCE_LEN, EVENTS_BUFFER_BYTES, LSM_ENFORCE_LEN,
         STATS_LEN, SYSCALL_FILTER_LEN,
     },
-    ArgMatch, Config, DeviceRule, EgressRule, InodeKey, PathRule, PathScratch, TokenBucket,
-    TpOffsets, WatchRule,
+    ArgMatch, Config, DeviceRule, EgressRule, InodeKey, JailedTask, PathRule, PathScratch,
+    TokenBucket, TpOffsets, WatchRule,
 };
 
 /// Loader-provided configuration and BTF-resolved field offsets.
@@ -128,6 +128,13 @@ pub(crate) static PATH_SCRATCH: PerCpuArray<PathScratch> = PerCpuArray::with_max
 #[map]
 pub(crate) static EXE_ALLOW: HashMap<InodeKey, u32> =
     HashMap::with_max_entries(1024, aya_ebpf::bindings::BPF_F_NO_PREALLOC);
+
+/// Recognised jailed Firecracker VMMs, keyed by tgid (DESIGN §27.1). The C
+/// exec hook fills a record from `task->fs->root`; threads share the tgid key,
+/// so membership is inherited without another map.
+#[cfg(target_arch = "bpf")]
+#[map]
+pub(crate) static JAILED: HashMap<u32, JailedTask> = HashMap::with_max_entries(1024, 0);
 
 /// Per-CPU counters reported as the periodic `agent` event (DESIGN §11).
 #[cfg(target_arch = "bpf")]

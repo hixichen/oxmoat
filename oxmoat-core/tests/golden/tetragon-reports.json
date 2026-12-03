@@ -180,6 +180,76 @@
     }
   },
   {
+    "file": "firecracker-escape.yaml",
+    "policy": "firecracker-escape",
+    "report": {
+      "mode": "audit",
+      "policy": "firecracker-escape",
+      "selectors": [
+        {
+          "action": "observe",
+          "hook": "sys_clone",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "firecracker-escape/0",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_setns",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "firecracker-escape/1",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_unshare",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "firecracker-escape/2",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_mount",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "firecracker-escape/3",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_ptrace",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "firecracker-escape/4",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        },
+        {
+          "action": "observe",
+          "hook": "sys_socket",
+          "hook_kind": "kprobe",
+          "ladder": "raw_tp -> tracepoint (observe)",
+          "rule": "firecracker-escape/5",
+          "scope": "all",
+          "selector": 0,
+          "target": "syscall rule"
+        }
+      ]
+    }
+  },
+  {
     "file": "k8s-kubeconfig.yaml",
     "policy": "k8s-kubeconfig",
     "report": {

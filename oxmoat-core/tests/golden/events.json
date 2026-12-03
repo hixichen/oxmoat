@@ -181,6 +181,41 @@
       "ts": "2026-01-01T00:00:00.000Z",
       "v": 1
     },
+    "firecracker": {
+      "action": "observed",
+      "container": null,
+      "detail": "/etc/shadow outside the jail root",
+      "enforce_method": "lsm",
+      "firecracker": {
+        "cgroup": "/firecracker/vm1",
+        "gid": 12345,
+        "jail": "vm1",
+        "mnt_ns": 4026532000,
+        "net_ns": 4026532002,
+        "pid_ns": 4026532001,
+        "root": "/srv/jailer/firecracker/vm1/root",
+        "seccomp": "filter",
+        "uid": 12345
+      },
+      "host": "golden-host",
+      "kind": "firecracker_escape",
+      "mode": "audit",
+      "policy": "builtin",
+      "process": {
+        "comm": "bash",
+        "exe": "/bin/bash",
+        "gid": 0,
+        "pid": 900,
+        "ppid": 1,
+        "uid": 0
+      },
+      "rule": "firecracker-file-escape",
+      "severity": "critical",
+      "signal": "F3_file_escape",
+      "ts": "2026-01-01T00:00:05.000Z",
+      "v": 1,
+      "would_block": true
+    },
     "port": {
       "action": "observed",
       "container": null,
@@ -493,6 +528,58 @@
         }
       },
       "time": "2026-01-01T00:00:00.000Z"
+    },
+    "firecracker": {
+      "node_name": "golden-node",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": "/etc/shadow outside the jail root",
+        "device": null,
+        "drift": null,
+        "enforce_method": "lsm",
+        "firecracker": {
+          "cgroup": "/firecracker/vm1",
+          "gid": 12345,
+          "jail": "vm1",
+          "mnt_ns": 4026532000,
+          "net_ns": 4026532002,
+          "pid_ns": 4026532001,
+          "root": "/srv/jailer/firecracker/vm1/root",
+          "seccomp": "filter",
+          "uid": 12345
+        },
+        "kind": "firecrackerescape",
+        "mode": "audit",
+        "net": null,
+        "owner": null,
+        "policy": "builtin",
+        "port": null,
+        "previous_comm": null,
+        "reason": null,
+        "rule": "firecracker-file-escape",
+        "runbook": null,
+        "severity": "critical",
+        "signal": "F3_file_escape",
+        "source": null,
+        "syscall_nr": null,
+        "would_block": true
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_POST",
+        "args": [],
+        "function_name": "oxmoat_firecracker_escape",
+        "policy_name": "firecracker-file-escape",
+        "process": {
+          "arguments": "bash",
+          "binary": "/bin/bash",
+          "gid": 0,
+          "pid": 900,
+          "start_time": "",
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:05.000Z"
     },
     "port": {
       "node_name": "golden-node",

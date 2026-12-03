@@ -49,6 +49,8 @@ pub enum EventKind {
     Process,
     /// M14: a gVisor network operation (DESIGN §26).
     Network,
+    /// M15: a Firecracker jailer escape signal (DESIGN §27).
+    FirecrackerEscape,
 }
 
 /// Whether the kernel observed or denied the operation.
@@ -237,6 +239,29 @@ pub struct GvisorInfo {
     pub is_exec_session: bool,
 }
 
+/// Firecracker jail provenance attached to a `firecracker_escape` event
+/// (DESIGN §27.2). The jail id comes from the jailer path and is the operator's
+/// handle for the microVM; namespace inodes let an operator correlate the
+/// event with `/proc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirecrackerInfo {
+    pub jail: String,
+    pub root: String,
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
+    /// `filter` (2), `strict` (1), `disabled` (0), or absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mnt_ns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_ns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_ns: Option<u32>,
+}
+
 /// One cgroup device-access decision (DESIGN §24.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -369,6 +394,9 @@ pub struct Event {
     /// gVisor seccheck provenance (DESIGN §26); absent for host-kernel events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gvisor: Option<GvisorInfo>,
+    /// Firecracker jail provenance (DESIGN §27); absent for other events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecracker: Option<FirecrackerInfo>,
 }
 
 impl Event {
@@ -418,6 +446,7 @@ impl Event {
             net: None,
             device: None,
             gvisor: None,
+            firecracker: None,
         }
     }
 

@@ -13,6 +13,7 @@ pub mod control;
 pub mod decode;
 pub mod detect;
 pub mod event;
+pub mod firecracker;
 pub mod fswatch;
 pub mod gvisor;
 pub mod health;

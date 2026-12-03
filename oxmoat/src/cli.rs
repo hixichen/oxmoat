@@ -67,6 +67,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Firecracker jail inspection (Linux only, DESIGN §27).
+    Firecracker {
+        #[command(subcommand)]
+        command: FirecrackerCommand,
+    },
     /// Audit-evidence helpers.
     Audit {
         #[command(subcommand)]
@@ -84,6 +89,19 @@ enum Command {
     },
     /// Print the version.
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum FirecrackerCommand {
+    /// List Firecracker jails visible in /proc.
+    List {
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+        /// Agent config supplying non-default chroot bases/exec names.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -296,6 +314,11 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Mode { command } => mode_command(command),
         Command::Snapshot { output, json } => snapshot_command(&output, json),
         Command::Ports { json } => ports_command(json),
+        Command::Firecracker { command } => match command {
+            FirecrackerCommand::List { json, config } => {
+                firecracker_command(json, config.as_deref())
+            }
+        },
         Command::Audit { command } => audit_command(command),
         Command::Selftest { command } => selftest_command(command),
         Command::Gvisor { command } => gvisor_command(command),
@@ -369,6 +392,8 @@ pub struct RunSettings {
     pub cgroup: oxmoat_core::cgroup::CompiledCgroup,
     /// gVisor remote-sink listener (DESIGN §26); `None` = source disabled.
     pub gvisor: Option<crate::gvisor::GvisorConfig>,
+    /// Firecracker jailer escape detection (DESIGN §27).
+    pub firecracker: oxmoat_core::firecracker::Firecracker,
 }
 
 /// Baseline detect/learn configuration resolved from the CLI.
@@ -533,6 +558,11 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
             anyhow::bail!("--gvisor-max-connections must be between 1 and 4096");
         }
     }
+    let firecracker = config
+        .as_ref()
+        .map(|config| config.firecracker.clone())
+        .unwrap_or_default();
+    compiled.firecracker_enabled = firecracker.enabled;
     let settings = RunSettings {
         event_format,
         listen: args
@@ -574,6 +604,7 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
             socket_gid: gvisor.socket_gid,
             max_connections: gvisor.max_connections as usize,
         }),
+        firecracker,
     };
     tracing::info!(
         event_format = %settings.event_format,
@@ -769,6 +800,52 @@ fn snapshot_command(output: &std::path::Path, json: bool) -> Result<()> {
             "`oxmoat snapshot` requires Linux; this build targets {}",
             std::env::consts::OS
         )
+    }
+}
+
+fn firecracker_command(json: bool, config: Option<&std::path::Path>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let firecracker = match config {
+            Some(path) => {
+                AgentConfig::load(path)
+                    .with_context(|| format!("loading agent config {}", path.display()))?
+                    .firecracker
+            }
+            None => oxmoat_core::firecracker::Firecracker::default(),
+        };
+        let entries = crate::firecracker::list(&firecracker);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        } else if entries.is_empty() {
+            println!("no firecracker jails found");
+        } else {
+            println!(
+                "{:<28} {:>8} {:>6} {:>6} {:<10} CGROUP",
+                "JAIL", "PID", "UID", "GID", "SECCOMP"
+            );
+            for entry in &entries {
+                println!(
+                    "{:<28} {:>8} {:>6} {:>6} {:<10} {}",
+                    entry["jail"].as_str().unwrap_or("-"),
+                    entry["pid"].as_u64().unwrap_or(0),
+                    entry["uid"].as_u64().unwrap_or(0),
+                    entry["gid"].as_u64().unwrap_or(0),
+                    if entry["seccomp_filtered"].as_bool().unwrap_or(false) {
+                        "filter"
+                    } else {
+                        "weak"
+                    },
+                    entry["cgroup"].as_str().unwrap_or("-"),
+                );
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (json, config);
+        anyhow::bail!("`oxmoat firecracker list` requires Linux")
     }
 }
 

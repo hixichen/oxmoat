@@ -67,5 +67,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "firecracker"
+path = "fuzz_targets/firecracker.rs"
+test = false
+doc = false
+bench = false
+
 # Keep the fuzz crate out of the agent workspace.
 [workspace]

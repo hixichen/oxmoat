@@ -75,6 +75,12 @@ struct HashMap_3C_u64_2C__20_u8_3E_ {
 	struct PhantomData_3C__28_u64_2C__20_u8_29__3E_ _kv;
 };
 
+struct PhantomData_3C__28_u32_2C__20_oxmoat_common_3A__3A_JailedTask_29__3E_ {};
+struct HashMap_3C_u32_2C__20_oxmoat_common_3A__3A_JailedTask_3E_ {
+	struct MapDef def;
+	struct PhantomData_3C__28_u32_2C__20_oxmoat_common_3A__3A_JailedTask_29__3E_ _kv;
+};
+
 struct PhantomData_3C_oxmoat_common_3A__3A_ArgMatch_3E_ {};
 struct Array_3C_oxmoat_common_3A__3A_ArgMatch_3E_ {
 	struct MapDef def;
@@ -157,6 +163,9 @@ __attribute__((weak)) struct Array_3C_u64_3E_ ENFORCE SEC("maps") =
 
 __attribute__((weak)) struct Array_3C_u64_3E_ COMPAT_ENFORCE SEC("maps") =
 	OXMOAT_AYA_MAP_INIT(BPF_MAP_TYPE_ARRAY, 4, sizeof(__u64), 1, 0);
+
+__attribute__((weak)) struct HashMap_3C_u32_2C__20_oxmoat_common_3A__3A_JailedTask_3E_ JAILED SEC("maps") =
+	OXMOAT_AYA_MAP_INIT(BPF_MAP_TYPE_HASH, sizeof(__u32), sizeof(struct oxmoat_jailed_task), 1024, 0);
 
 __attribute__((weak)) struct HashMap_3C_oxmoat_common_3A__3A_InodeKey_2C__20_u32_3E_
 	EXE_ALLOW SEC("maps") =

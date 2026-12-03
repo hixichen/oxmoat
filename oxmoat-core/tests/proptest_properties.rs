@@ -10,6 +10,10 @@ use oxmoat_core::caps::{
 };
 use oxmoat_core::control::parse_request;
 use oxmoat_core::decode::decode;
+use oxmoat_core::firecracker::{
+    cgroup_jail_path, detect as detect_firecracker, identify, jail_root_from_exe, parse_cgroup,
+    parse_ns_inode, parse_status, Activity, ExecContext, Firecracker, JailTable, Signal,
+};
 use oxmoat_core::gvisor::proto::{common, container, sentry, syscall};
 use oxmoat_core::gvisor::wire::{self, Decoded};
 use oxmoat_core::http::{parse_request_head, Method, Route};
@@ -336,5 +340,82 @@ proptest! {
         ));
     }
 
+
+    // Firecracker parsers and identity: arbitrary /proc text, argv and paths
+    // never panic; a successful parse is deterministic.
+    #[test]
+    fn firecracker_proc_and_identity_never_panic(
+        status in yaml_text(),
+        cgroup in yaml_text(),
+        ns in yaml_text(),
+        exe in path_text(),
+        argv in prop::collection::vec(path_text(), 0..8),
+    ) {
+        let parsed = parse_status(&status);
+        prop_assert_eq!(parsed.clone(), parse_status(&status));
+        let lines = parse_cgroup(&cgroup);
+        let _ = cgroup_jail_path(&lines);
+        let _ = parse_ns_inode(&ns);
+        let config = Firecracker::default();
+        let root = jail_root_from_exe(&exe, &config);
+        if let Some(root) = root {
+            prop_assert!(root.root.to_string_lossy().ends_with("/root"));
+        }
+        let context = ExecContext {
+            exe: exe.clone(),
+            argv,
+            uid: 1000,
+            gid: 1000,
+            cgroup,
+            mnt_ns: 1,
+            pid_ns: 2,
+            net_ns: 3,
+            start_time: 4,
+            parent_comm: None,
+            parent_exe: None,
+            host_mnt_ns: 0,
+        };
+        if let Some(identity) = identify(&context, &config) {
+            let mut table = JailTable::default();
+            table.upsert(oxmoat_core::firecracker::JailRecord::from_identity(
+                &identity, 42, 0,
+            ));
+            let record = table.by_tgid(42);
+            for activity in [
+                Activity::Exec {
+                    member: true,
+                    descendant: false,
+                    filename: &exe,
+                },
+                Activity::Fork {
+                    creates_process: Some(true),
+                },
+                Activity::Seccomp {
+                    mode: Some(2),
+                    no_seccomp_arg: false,
+                },
+                Activity::Signal { signo: 31 },
+            ] {
+                let _ = detect_firecracker(record, &activity, &config);
+            }
+        }
+        // The signal labels are a closed set, not user input.
+        for signal in [
+            Signal::Exec,
+            Signal::Fork,
+            Signal::FileEscape,
+            Signal::CredentialChange,
+            Signal::NamespaceChange,
+            Signal::DangerousSyscall,
+            Signal::Seccomp,
+            Signal::Network,
+            Signal::Drift,
+            Signal::HostTamper,
+            Signal::JailerConfig,
+        ] {
+            prop_assert!(!signal.rule().is_empty());
+            prop_assert!(!signal.as_str().is_empty());
+        }
+    }
 
 }

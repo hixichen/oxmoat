@@ -223,6 +223,24 @@ The C object is DWARF-stripped at build time (`llvm-objcopy --strip-debug`); `.B
 `.BTF.ext` are kept, so CO-RE relocations and verifier line info still work. This is why
 the binary is smaller than M12 despite the second object.
 
+## 10a. M15: Firecracker jail detection
+
+State is bounded and user-space only for detection: the jail table holds at
+most 256 `JailRecord`s (id/pid/root dev+ino/uid+gid/cgroup/three ns inodes/
+start time plus one seccomp byte per thread), the "already reported" set is one
+`(jail, signal)` pair per signal, and the 2 s rescan walks the table and each
+jail's `/proc/<tgid>/task`. The kernel adds one `JAILED` hash map (1024 entries,
+40-byte value): `bpftool` reports **116,192 B (113.5 KiB) of memlock**; there
+is no per-event allocation.
+
+Measured on the 6.8 aarch64 dev VM: filling the user-space table with 200
+records (4 seccomp threads each, full id/root/cgroup strings) raises a test
+process's VmRSS by **2,724 KiB** (≈13.6 KiB/jail), so 200 jails fit well inside
+the 256-record cap. An idle agent with Firecracker detection enabled has
+VmRSS ≈5.9 MiB and `oxmoat_bpf_map_memory_bytes` ≈3.2 MiB (all maps and
+programs). Idle/storm RSS is unchanged within allocator noise under the
+`firecracker` scenario's benign run.
+
 ## 10. M14: gVisor remote sink
 
 The gVisor source adds no BPF map and no event-path allocation. Each of the

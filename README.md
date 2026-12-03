@@ -444,3 +444,15 @@ argument is [SAFETY.md](SAFETY.md).
 ## License
 
 Dual-licensed: the user-space code is Apache-2.0 or MIT; the eBPF programs are GPL-2.0, which the kernel requires for LSM and helper access.
+
+## Firecracker hosts
+
+Oxmoat detects jailer escapes without configuration changes on a node that
+runs Firecracker. The default `firecracker:` section watches `/srv/jailer`
+(configurable with `chrootBaseDirs`) and recognises the jail from the pivoted
+root in `/proc/<pid>/mountinfo`, the `--id` argv, and the namespace/uid drop.
+`oxmoat firecracker list [--json]` shows live jails and their per-thread
+seccomp state; `/readyz` and `/metrics` expose the same. F1 (exec), F3 (file
+access outside the jail root) and F5 (namespace/root change) can enforce on
+kernels with BPF LSM; everything else is audit-only. See DESIGN.md §27 and
+SAFETY.md for the exact limits.

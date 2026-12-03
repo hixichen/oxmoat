@@ -23,6 +23,10 @@ const TETRAGON: &[(&str, &str)] = &[
         include_str!("../../policies/tetragon/container-escape.yaml"),
     ),
     (
+        "firecracker-escape.yaml",
+        include_str!("../../policies/tetragon/firecracker-escape.yaml"),
+    ),
+    (
         "container-paths.yaml",
         include_str!("../../policies/tetragon/container-paths.yaml"),
     ),
@@ -355,6 +359,32 @@ fn device_event() -> Event {
     event
 }
 
+fn firecracker_event() -> Event {
+    let mut event = mode_drift_event();
+    event.kind = EventKind::FirecrackerEscape;
+    event.ts = "2026-01-01T00:00:05.000Z".to_owned();
+    event.rule = Some("firecracker-file-escape".to_owned());
+    event.policy = Some("builtin".to_owned());
+    event.signal = Some("F3_file_escape".to_owned());
+    event.detail = Some("/etc/shadow outside the jail root".to_owned());
+    event.severity = Some(oxmoat_core::event::Severity::Critical);
+    event.enforce_method = Some("lsm".to_owned());
+    event.would_block = true;
+    event.drift = None;
+    event.firecracker = Some(oxmoat_core::event::FirecrackerInfo {
+        jail: "vm1".to_owned(),
+        root: "/srv/jailer/firecracker/vm1/root".to_owned(),
+        uid: 12345,
+        gid: 12345,
+        cgroup: Some("/firecracker/vm1".to_owned()),
+        seccomp: Some("filter".to_owned()),
+        mnt_ns: Some(4026532000),
+        pid_ns: Some(4026532001),
+        net_ns: Some(4026532002),
+    });
+    event
+}
+
 #[test]
 fn both_event_formats_are_stable() {
     let file = file_event();
@@ -364,6 +394,7 @@ fn both_event_formats_are_stable() {
     let port = port_event();
     let egress = egress_event();
     let device = device_event();
+    let firecracker = firecracker_event();
     let actual = serde_json::to_string_pretty(&json!({
         "oxmoat": {
             "file": file,
@@ -373,6 +404,7 @@ fn both_event_formats_are_stable() {
             "port": port,
             "egress": egress,
             "device": device,
+            "firecracker": firecracker,
         },
         "tetragon": {
             "file": tetragon::render(&file, "golden-node"),
@@ -382,6 +414,7 @@ fn both_event_formats_are_stable() {
             "port": tetragon::render(&port, "golden-node"),
             "egress": tetragon::render(&egress, "golden-node"),
             "device": tetragon::render(&device, "golden-node"),
+            "firecracker": tetragon::render(&firecracker, "golden-node"),
         },
     }))
     .expect("serializing events");

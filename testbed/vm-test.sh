@@ -104,6 +104,12 @@ WATCHDOG_PID=""
 SCENARIO_START=0
 CGROUP_DIR=""
 SERVER_PID=""
+FC_WORK=""
+FC_USER=""
+FC_CGROUP=""
+FC_JAILER_PID=""
+FC_HOST_FD_PID=""
+FC_BIND_MOUNTS=""
 SYSTEMD_UNIT="/etc/systemd/system/oxmoat-vmtest.service"
 PODMAN_IMAGE="localhost/oxmoat:vmtest"
 PODMAN_CONTAINER="oxmoat-vmtest"
@@ -250,7 +256,7 @@ cleanup() {
     /tmp/oxmoat-health.* /tmp/oxmoat-memory.* /tmp/oxmoat-degraded.* \
     /tmp/oxmoat-coverage.* /tmp/oxmoat-matrix.* \
     /tmp/oxmoat-modes.* /tmp/oxmoat-drift.* /tmp/oxmoat-escape.* /tmp/oxmoat-ports.* /tmp/oxmoat-fault-m11.* \
-    /tmp/oxmoat-nopin.* /tmp/oxmoat-compat.*; do
+    /tmp/oxmoat-nopin.* /tmp/oxmoat-compat.* /tmp/oxmoat-firecracker.* /tmp/oxmoat-fc.*; do
     [ -d "$dir" ] || continue
     safe_rm_rf "$dir" 2>/dev/null || true
   done
@@ -266,6 +272,33 @@ cleanup() {
   fi
   if [ -n "${CAPS_LOG:-}" ]; then
     $SUDO rm -f -- "$CAPS_LOG" 2>/dev/null || true
+  fi
+  if [ -n "${FC_JAILER_PID:-}" ]; then
+    kill -KILL "$FC_JAILER_PID" 2>/dev/null || true
+    FC_JAILER_PID=""
+  fi
+  if [ -n "${FC_HOST_FD_PID:-}" ]; then
+    kill -KILL "$FC_HOST_FD_PID" 2>/dev/null || true
+    FC_HOST_FD_PID=""
+  fi
+  if [ -n "${FC_USER:-}" ]; then
+    $SUDO pkill -KILL -u "$FC_USER" 2>/dev/null || true
+    $SUDO userdel -r -f "$FC_USER" 2>/dev/null || true
+    FC_USER=""
+  fi
+  if [ -n "${FC_CGROUP:-}" ] && [ -d "$FC_CGROUP" ]; then
+    printf '1' | $SUDO tee "$FC_CGROUP/cgroup.kill" >/dev/null 2>&1 || true
+    $SUDO rmdir "$FC_CGROUP/firecracker" "$FC_CGROUP/other" "$FC_CGROUP" 2>/dev/null || true
+    FC_CGROUP=""
+  fi
+  local mount
+  for mount in ${FC_BIND_MOUNTS:-}; do
+    $SUDO umount "$mount" 2>/dev/null || true
+  done
+  FC_BIND_MOUNTS=""
+  if [ -n "${FC_WORK:-}" ]; then
+    safe_rm_rf "$FC_WORK" 2>/dev/null || true
+    FC_WORK=""
   fi
   safe_rm_rf /tmp/oxmoat-mnt 2>/dev/null || true
   safe_rm_rf /tmp/oxmoat-enforce 2>/dev/null || true
@@ -3236,6 +3269,642 @@ PY
 }
 
 
+
+# M15: real jailer + fake Firecracker. Every action is safe: no host mount,
+# no write outside the mktemp tree, and a leaked directory fd that only gives
+# read access to /etc (the host helper opens no file). The real Firecracker
+# boot runs on oxmoat-fc only (scenario selected by FC_REAL=1).
+run_firecracker_scenario() {
+  local name="firecracker"
+  if ! have_tool curl || ! have_tool sha256sum || ! have_tool cc || ! have_tool python3; then
+    echo "==> [$name] SKIP: curl, sha256sum, cc or python3 is missing"
+    return 0
+  fi
+  local arch sha256
+  case "$(uname -m)" in
+    aarch64)
+      arch=aarch64
+      sha256=e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256
+      ;;
+    x86_64)
+      arch=x86_64
+      sha256=06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558
+      ;;
+    *)
+      echo "==> [$name] SKIP: unsupported architecture $(uname -m)"
+      return 0
+      ;;
+  esac
+  local work events log metrics_port base execdir jailer uid gid
+  work="$(mktemp -d "/tmp/oxmoat-firecracker.XXXXXX")"
+  FC_WORK="$work"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  metrics_port="$(free_port)"
+  base="$work/jail"
+  execdir="$work/exec/firecracker"
+  mkdir -p "$base" "$execdir"
+  chmod 755 "$work" "$base" "$execdir"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+
+  echo "==> [$name] downloading pinned jailer v1.17.0 ($arch)"
+  if ! curl -fsSL --max-time 120 \
+      "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-$arch.tgz" \
+      -o "$work/firecracker.tgz"; then
+    echo "==> [$name] SKIP: could not download the pinned firecracker release"
+    FC_WORK=""
+    safe_rm_rf "$work" || true
+    return 0
+  fi
+  if ! echo "$sha256  $work/firecracker.tgz" | sha256sum -c - >/dev/null 2>&1; then
+    fail_scenario "$name" "firecracker archive sha256 verification failed" "$events"
+  fi
+  if ! tar -xzf "$work/firecracker.tgz" -C "$work" >/dev/null 2>&1; then
+    echo "==> [$name] SKIP: could not extract the firecracker release"
+    FC_WORK=""
+    safe_rm_rf "$work" || true
+    return 0
+  fi
+  jailer="$work/release-v1.17.0-$arch/jailer-v1.17.0-$arch"
+  [ -x "$jailer" ] || { echo "==> [$name] SKIP: jailer missing from the release"; FC_WORK=""; safe_rm_rf "$work" || true; return 0; }
+  if ! cc -static -O2 -o "$execdir/firecracker" "$ROOT/testbed/firecracker/fake-firecracker.c" >"$work/cc.log" 2>&1; then
+    echo "==> [$name] SKIP: could not build the static fake exec file:"
+    tail -3 "$work/cc.log" | sed 's/^/      /'
+    FC_WORK=""
+    safe_rm_rf "$work" || true
+    return 0
+  fi
+  chmod 755 "$execdir/firecracker"
+
+  FC_USER="oxmoatfc$$"
+  $SUDO useradd --no-create-home --shell /usr/sbin/nologin "$FC_USER" \
+    || fail_scenario "$name" "could not create the temporary uid/gid" "$events"
+  uid="$(id -u "$FC_USER")"
+  gid="$(id -g "$FC_USER")"
+
+  FC_CGROUP="/sys/fs/cgroup/oxmoat-fc-$$"
+  $SUDO mkdir -p "$FC_CGROUP/firecracker" "$FC_CGROUP/other" \
+    || fail_scenario "$name" "could not create the test cgroup" "$events"
+
+  cat >"$work/config.yaml" <<EOF
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: audit
+listen: 127.0.0.1:$metrics_port
+firecracker:
+  enabled: true
+  chrootBaseDirs: [$base]
+EOF
+  # No syscall rule at all: every F2/F4-F10 syscall below must arrive through
+  # the kernel `JAILED` fast path (DESIGN §27.2), not a policy filter.
+  cat >"$work/policy.yaml" <<'EOF'
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+files:
+  - name: fc-noop
+    paths: ["/tmp/oxmoat-fc-never"]
+    ops: [read]
+    action: observe
+syscalls:
+  # F10 is host-side: the jail fast path only forces jailed tasks, so the
+  # ptrace attempt needs one observe rule (the same rule a real deployment
+  # uses for ptrace).
+  observe: [ptrace]
+EOF
+
+  # Abstract-socket fd broker for F3: it sends a directory fd and never opens
+  # a file itself; the fake VMM does the cross-root open. `/etc` proves a
+  # leaked directory fd; `/dev` proves a host character device is no longer
+  # exempt by type alone.
+  python3 - <<'PYFD' &
+import os, select, socket
+servers = {}
+for name, directory in ((b"\0oxmoat-fc-test-fd", "/etc"), (b"\0oxmoat-fc-test-dev", "/dev")):
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(name)
+    server.listen(4)
+    servers[server] = directory
+try:
+    for _ in range(16):
+        readable, _, _ = select.select(list(servers), [], [], 300)
+        if not readable:
+            break
+        server = readable[0]
+        conn, _ = server.accept()
+        try:
+            dirfd = os.open(servers[server], os.O_RDONLY | os.O_DIRECTORY)
+            socket.send_fds(conn, [b"x"], [dirfd])
+            os.close(dirfd)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+except Exception:
+    pass
+finally:
+    for server in servers:
+        server.close()
+PYFD
+  FC_HOST_FD_PID=$!
+
+  # A VMM that predates the agent: the map starts empty, so only the startup
+  # /proc scan can seed it. It waits for SIGUSR1, then issues unshare (F5).
+  ( timeout 40 $SUDO "$jailer" --id fc-preexist --exec-file "$execdir/firecracker" \
+      --uid "$uid" --gid "$gid" --chroot-base-dir "$base" --new-pid-ns \
+      -- --action=drift >"$work/fc-preexist.log" 2>&1 ) &
+  FC_JAILER_PID=$!
+  sleep 2
+
+  start_agent "$name" "$events" "$log" \
+    --config "$work/config.yaml" --policy "$work/policy.yaml" \
+    --mode audit --log-format json --stats-interval 5
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/readyz" >"$work/readyz.json" \
+    || fail_scenario "$name" "/readyz is not reachable" "$events"
+  jq_e '.firecracker.enabled == true' "$work/readyz.json" >/dev/null \
+    || fail_scenario "$name" "/readyz does not report firecracker" "$events"
+
+  local preexist_pid=""
+  local candidate
+  for candidate in $($SUDO pgrep -u "$FC_USER" -x firecracker || true); do
+    if $SUDO grep -qa "/fc-preexist/root" "/proc/$candidate/mountinfo" 2>/dev/null; then
+      preexist_pid="$candidate"
+    fi
+  done
+  [ -n "$preexist_pid" ] \
+    || fail_scenario "$name" "the pre-existing jail is not running" "$events"
+  $SUDO kill -USR1 "$preexist_pid" 2>/dev/null || true
+  wait "$FC_JAILER_PID" 2>/dev/null || true
+  FC_JAILER_PID=""
+
+  # A drive file bind-mounted into the jail (Kata and many deployments do
+  # this). The mount must exist before the jailer unshares its mount namespace.
+  drive="$work/drive"
+  mkdir -p "$drive"
+  printf 'fake kernel image\n' >"$drive/kernel"
+  chmod 755 "$drive" "$work"
+  chmod 644 "$drive/kernel"
+  prepare_bind_jail() {
+    local id="$1"
+    local root="$base/firecracker/$id/root"
+
+    $SUDO mkdir -p "$root/drive" \
+      || fail_scenario "$name" "could not create the bind target for $id" "$events"
+    $SUDO mount --bind "$drive" "$root/drive" \
+      || fail_scenario "$name" "could not bind the drive into $id" "$events"
+    FC_BIND_MOUNTS="$FC_BIND_MOUNTS $root/drive"
+    $SUDO findmnt -T "$root/drive" >"$work/bind-$id.txt" 2>&1 || true
+    $SUDO ls -la "$root/drive" >>"$work/bind-$id.txt" 2>&1 || true
+  }
+
+  run_fake_jail() {
+    local id="$1" action="$2"
+    shift 2
+    timeout 30 $SUDO "$jailer" --id "$id" --exec-file "$execdir/firecracker" \
+      --uid "$uid" --gid "$gid" --chroot-base-dir "$base" --new-pid-ns "$@" \
+      -- --action="$action" >"$work/$id.log" 2>&1
+  }
+
+  # The jailer exits as soon as it has spawned the VMM (it is pid 1 of a new
+  # pid namespace), so a marker in the fake's log is the only proof its action
+  # ran. Bounded wait; the later grep reports the failure with context.
+  wait_for_marker() {
+    local file="$1" pattern="$2" i
+    for i in $(seq 1 100); do
+      grep -q "$pattern" "$file" 2>/dev/null && return 0
+      sleep 0.1
+    done
+    return 0
+  }
+
+  local id
+  for id_action in "fc-exec:exec" "fc-fork:fork" "fc-setuid:setuid" "fc-unshare:unshare" \
+                   "fc-ptrace:ptrace" "fc-socket:socket" "fc-recvfd:recvfd" \
+                   "fc-hostdev:hostdev"; do
+    id="${id_action%%:*}"
+    run_fake_jail "$id" "${id_action#*:}" \
+      || fail_scenario "$name" "jailer action $id failed: $(tail -3 "$work/$id.log" | tr '\n' ' ')" "$events"
+  done
+  # F3 must not fire for inside-jail work, however deep, and a walk that hits
+  # the bound must fail open (counted, never blocked).
+  run_fake_jail fc-deep deep \
+    || fail_scenario "$name" "jailer action fc-deep failed" "$events"
+  wait_for_marker "$work/fc-deep.log" "deep-open="
+  run_fake_jail fc-deep80 deep80 \
+    || fail_scenario "$name" "jailer action fc-deep80 failed" "$events"
+  wait_for_marker "$work/fc-deep80.log" "deep-open="
+  prepare_bind_jail fc-bind
+  run_fake_jail fc-bind bindfile \
+    || fail_scenario "$name" "jailer action fc-bind failed" "$events"
+  wait_for_marker "$work/fc-bind.log" "bind-open="
+  # F7 configuration weakness: --no-seccomp is forwarded to the VMM argv.
+  timeout 30 $SUDO "$jailer" --id fc-noseccomp --exec-file "$execdir/firecracker" \
+    --uid "$uid" --gid "$gid" --chroot-base-dir "$base" --new-pid-ns \
+    -- --no-seccomp --action=noop >"$work/fc-noseccomp.log" 2>&1 \
+    || fail_scenario "$name" "jailer action fc-noseccomp failed" "$events"
+
+  # F9: one jail in a real cgroup, then move it out and trigger a forced
+  # syscall (unshare) so the next event carries the new cgroup id.
+  ( timeout 30 $SUDO "$jailer" --id fc-drift --exec-file "$execdir/firecracker" \
+      --uid "$uid" --gid "$gid" --chroot-base-dir "$base" --new-pid-ns \
+      --cgroup-version 2 --parent-cgroup "oxmoat-fc-$$/firecracker" \
+      -- --action=drift >"$work/fc-drift.log" 2>&1 ) &
+  FC_JAILER_PID=$!
+  sleep 2
+  local drift_pid
+  drift_pid="$($SUDO pgrep -u "$FC_USER" -x firecracker | tail -1 || true)"
+  [ -n "$drift_pid" ] || fail_scenario "$name" "drift jail is not running" "$events"
+  # Never move anything but the jailed test VMM: writing pid 1 (or a stray
+  # pid) into cgroup.procs takes PID 1 out of init.scope and wedges systemd's
+  # job queue until `systemctl daemon-reexec` (this happened once on the dev
+  # VM during M15 development).
+  case "$drift_pid" in
+    '' | *[!0-9]* | 0 | 1) fail_scenario "$name" "refusing to move pid '$drift_pid' between cgroups" "$events" ;;
+  esac
+  [ "$(ps -o comm= -p "$drift_pid" 2>/dev/null)" = firecracker ] \
+    && [ "$(ps -o uid= -p "$drift_pid" 2>/dev/null | tr -d ' ')" = "$(id -u "$FC_USER" 2>/dev/null)" ] \
+    || fail_scenario "$name" "pid $drift_pid is not the jailed firecracker of $FC_USER" "$events"
+  printf '%s' "$drift_pid" | $SUDO tee "$FC_CGROUP/other/cgroup.procs" >/dev/null 2>&1 || true
+  $SUDO kill -USR1 "$drift_pid" 2>/dev/null || true
+  wait "$FC_JAILER_PID" 2>/dev/null || true
+  FC_JAILER_PID=""
+
+  # Benign: permissive seccomp filter, only the allowed devices. Zero findings.
+  run_fake_jail fc-benign benign \
+    || fail_scenario "$name" "benign jail failed" "$events"
+
+  # F10: a jail held open; the host attaches with ptrace. The default policy
+  # observes ptrace, so the agent sees the host-side attempt.
+  ( timeout 30 $SUDO "$jailer" --id fc-sleep --exec-file "$execdir/firecracker" \
+      --uid "$uid" --gid "$gid" --chroot-base-dir "$base" --new-pid-ns \
+      -- --action=sleep >"$work/fc-sleep.log" 2>&1 ) &
+  FC_JAILER_PID=$!
+  sleep 2
+  local sleep_pid=""
+  local candidate
+  for candidate in $($SUDO pgrep -u "$FC_USER" -x firecracker || true); do
+    if $SUDO grep -qa "/fc-sleep/root" "/proc/$candidate/mountinfo" 2>/dev/null; then
+      sleep_pid="$candidate"
+    fi
+  done
+  [ -n "$sleep_pid" ] || fail_scenario "$name" "sleep jail is not running" "$events"
+  $SUDO "$BIN" firecracker list --json --config "$work/config.yaml" >"$work/list.json" 2>"$work/list.err" \
+    || fail_scenario "$name" "firecracker list failed: $(tail -2 "$work/list.err")" "$events"
+  jq_e --arg id fc-sleep '.[] | select(.jail == $id)' "$work/list.json" >/dev/null \
+    || fail_scenario "$name" "firecracker list does not show the live jail" "$events"
+  for _ in 1 2 3; do
+    $SUDO python3 - "$sleep_pid" <<'PYPTRACE' >/dev/null 2>&1 || true
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace(16, int(sys.argv[1]), 0, 0)
+PYPTRACE
+    sleep 1
+  done
+  $SUDO kill -KILL "$sleep_pid" 2>/dev/null || true
+  wait "$FC_JAILER_PID" 2>/dev/null || true
+  FC_JAILER_PID=""
+
+  sleep 1
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/metrics" >"$work/metrics.txt" 2>/dev/null || true
+  stop_agent
+
+  for spec in "F1_exec:fc-exec" "F2_fork:fc-fork" "F3_file_escape:fc-recvfd" \
+              "F4_credential_change:fc-setuid" "F5_namespace_change:fc-unshare" \
+              "F6_dangerous_syscall:fc-ptrace" "F7_seccomp:fc-noseccomp" \
+              "F8_network:fc-socket" "F9_drift:fc-drift" "F10_host_tamper:fc-sleep"; do
+    local signal="${spec%%:*}" jail="${spec#*:}"
+    jq_e --arg signal "$signal" --arg jail "$jail" \
+      'select(.kind == "firecracker_escape" and .signal == $signal and .firecracker.jail == $jail)' \
+      "$events" >/dev/null \
+      || fail_scenario "$name" "no $signal event for jail $jail" "$events"
+  done
+  for spec in "fc-preexist:F5_namespace_change" "fc-hostdev:F3_file_escape"; do
+    local jail="${spec%%:*}" signal="${spec#*:}"
+    jq_e --arg signal "$signal" --arg jail "$jail" \
+      'select(.kind == "firecracker_escape" and .signal == $signal and .firecracker.jail == $jail)' \
+      "$events" >/dev/null \
+      || fail_scenario "$name" "no $signal event for jail $jail" "$events"
+  done
+  local clean
+  for jail in fc-deep fc-deep80 fc-bind; do
+    clean="$(jq -s --arg jail "$jail" '[.[] | select(.kind == "firecracker_escape" and .firecracker.jail == $jail)] | length' "$events")"
+    [ "$clean" -eq 0 ] || fail_scenario "$name" "jail $jail produced $clean findings" "$events"
+  done
+  grep -q 'deep-open=[0-9]' "$work/fc-deep.log" \
+    || fail_scenario "$name" "the 40-deep in-jail open did not succeed: $(tail -3 "$work/fc-deep.log" | tr '\n' ' ')" "$events"
+  grep -q 'bind-open=[0-9]' "$work/fc-bind.log" \
+    || fail_scenario "$name" "the bind-mounted drive open did not succeed: $(tail -3 "$work/fc-bind.log" | tr '\n' ' '); mount: $(tr '\n' ' ' < "$work/bind-fc-bind.txt" 2>/dev/null)" "$events"
+  grep -q '^oxmoat_firecracker_walk_unknown_total [1-9]' "$work/metrics.txt" \
+    || fail_scenario "$name" "the walk-unknown counter did not move" "$events"
+  local benign
+  benign="$(jq -s '[.[] | select(.kind == "firecracker_escape" and .firecracker.jail == "fc-benign")] | length' "$events")"
+  [ "$benign" -eq 0 ] || fail_scenario "$name" "benign jail produced $benign findings" "$events"
+  grep -q '^oxmoat_firecracker_jails ' "$work/metrics.txt" \
+    || fail_scenario "$name" "oxmoat_firecracker_jails is missing" "$events"
+  grep -q '^oxmoat_firecracker_findings_total' "$work/metrics.txt" \
+    || fail_scenario "$name" "oxmoat_firecracker_findings_total is missing" "$events"
+
+  # Enforce: the inside-jail deep and bind-mounted opens must still succeed
+  # (no false F3/block), while the leaked host char device is denied.
+  sed 's/^mode: audit/mode: enforce/' "$work/policy.yaml" >"$work/policy-enforce.yaml"
+  events="$work/events-enforce.jsonl"
+  log="$work/agent-enforce.log"
+  metrics_port="$(free_port)"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  start_agent "$name-enforce" "$events" "$log" \
+    --config "$work/config.yaml" --policy "$work/policy-enforce.yaml" \
+    --mode enforce --listen "127.0.0.1:$metrics_port" \
+    --log-format json --stats-interval 5
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/readyz" >"$work/readyz-enforce.json" \
+    || fail_scenario "$name" "the enforce /readyz is not reachable" "$events"
+  # F1/F3 can deny only through the CO-RE LSM hooks; without BPF LSM the
+  # built-in rules are observe-only by design, so the block assertion below
+  # only applies where the hook attached.
+  local fc_file_lsm=0
+  if jq_e '.files.method == "lsm" and ((.attached.files // 0) > 0)' \
+      "$work/readyz-enforce.json" >/dev/null; then
+    fc_file_lsm=1
+  fi
+  run_fake_jail fc-deep-e deep \
+    || fail_scenario "$name" "enforce deep jail failed" "$events"
+  wait_for_marker "$work/fc-deep-e.log" "deep-open="
+  prepare_bind_jail fc-bind-e
+  run_fake_jail fc-bind-e bindfile \
+    || fail_scenario "$name" "enforce bind jail failed" "$events"
+  wait_for_marker "$work/fc-bind-e.log" "bind-open="
+  run_fake_jail fc-hostdev-e hostdev || true
+  wait_for_marker "$work/fc-hostdev-e.log" "leaked-open="
+  sleep 2
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/metrics" >"$work/metrics-enforce.txt" 2>/dev/null || true
+  stop_agent
+  for jail in fc-deep-e fc-bind-e; do
+    clean="$(jq -s --arg jail "$jail" '[.[] | select(.kind == "firecracker_escape" and .firecracker.jail == $jail)] | length' "$events")"
+    [ "$clean" -eq 0 ] || fail_scenario "$name" "enforce jail $jail produced $clean findings" "$events"
+  done
+  grep -q 'deep-open=[0-9]' "$work/fc-deep-e.log" \
+    || fail_scenario "$name" "enforce blocked the 40-deep in-jail open" "$events"
+  grep -q 'bind-open=[0-9]' "$work/fc-bind-e.log" \
+    || fail_scenario "$name" "enforce blocked the bind-mounted drive open" "$events"
+  if [ "$fc_file_lsm" = 1 ]; then
+    grep -q 'leaked-open=-1 errno=1' "$work/fc-hostdev-e.log" \
+      || fail_scenario "$name" "enforce did not deny the leaked host char device" "$events"
+    jq_e 'select(.kind == "firecracker_escape" and .signal == "F3_file_escape" and .firecracker.jail == "fc-hostdev-e" and .action == "blocked")' \
+      "$events" >/dev/null \
+      || fail_scenario "$name" "the host char device open was not a blocked F3" "$events"
+  fi
+
+  kill "$FC_HOST_FD_PID" 2>/dev/null || true
+  FC_HOST_FD_PID=""
+
+  local mount
+  for mount in $FC_BIND_MOUNTS; do
+    $SUDO umount "$mount" 2>/dev/null || true
+  done
+  FC_BIND_MOUNTS=""
+
+  $SUDO pkill -KILL -u "$FC_USER" 2>/dev/null || true
+  $SUDO userdel -r -f "$FC_USER" 2>/dev/null || true
+  FC_USER=""
+  printf '1' | $SUDO tee "$FC_CGROUP/cgroup.kill" >/dev/null 2>&1 || true
+  $SUDO rmdir "$FC_CGROUP/firecracker" "$FC_CGROUP/other" "$FC_CGROUP" 2>/dev/null || true
+  FC_CGROUP=""
+  safe_rm_rf "$work" || fail_scenario "$name" "could not remove the test tree" "$events"
+  FC_WORK=""
+  echo "==> [$name] PASS (F1-F10 once each, benign 0, pre-existing+deep+bind+hostdev, audit+enforce F3)"
+}
+
+
+# M15 (b): real Firecracker under the real jailer on a KVM host. Boots a
+# busybox initramfs, drives the API, and proves zero findings with seccomp on;
+# a second boot with --no-seccomp proves F7. SKIP without /dev/kvm.
+run_firecracker_real_scenario() {
+  local name="firecracker-real"
+  if [ ! -e /dev/kvm ]; then
+    echo "==> [$name] SKIP: /dev/kvm is unavailable (nested KVM not enabled)"
+    return 0
+  fi
+  if ! have_tool curl || ! have_tool sha256sum || ! have_tool cpio || ! have_tool busybox; then
+    echo "==> [$name] SKIP: curl, sha256sum, cpio or busybox is missing"
+    return 0
+  fi
+  local arch sha256 kernel_src
+  case "$(uname -m)" in
+    aarch64)
+      arch=aarch64
+      sha256=e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256
+      ;;
+    x86_64)
+      arch=x86_64
+      sha256=06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558
+      ;;
+    *) echo "==> [$name] SKIP: unsupported architecture $(uname -m)"; return 0 ;;
+  esac
+  kernel_src="/usr/src/linux-headers-$(uname -r)/scripts/extract-vmlinux"
+  [ -x "$kernel_src" ] || kernel_src="/usr/src/linux-headers-$(uname -r)/scripts/extract-vmlinux"
+  [ -x "$kernel_src" ] || { echo "==> [$name] SKIP: extract-vmlinux is missing"; return 0; }
+
+  local work events log metrics_port base jailer firecracker_bin uid gid drive
+  work="$(mktemp -d "/tmp/oxmoat-firecracker-real.XXXXXX")"
+  FC_WORK="$work"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  base="$work/jail"
+  drive="$work/drive"
+  metrics_port="$(free_port)"
+  mkdir -p "$base" "$drive"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "==> [$name] downloading pinned firecracker/jailer v1.17.0 ($arch)"
+  if ! curl -fsSL --max-time 180 \
+      "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-$arch.tgz" \
+      -o "$work/firecracker.tgz"; then
+    echo "==> [$name] SKIP: could not download the pinned firecracker release"
+    FC_WORK=""; safe_rm_rf "$work" || true; return 0
+  fi
+  echo "$sha256  $work/firecracker.tgz" | sha256sum -c - >/dev/null 2>&1 \
+    || fail_scenario "$name" "firecracker archive sha256 verification failed" "$events"
+  tar -xzf "$work/firecracker.tgz" -C "$work" >/dev/null 2>&1 \
+    || { echo "==> [$name] SKIP: could not extract the release"; FC_WORK=""; safe_rm_rf "$work" || true; return 0; }
+  jailer="$work/release-v1.17.0-$arch/jailer-v1.17.0-$arch"
+  firecracker_bin="$work/release-v1.17.0-$arch/firecracker-v1.17.0-$arch"
+  [ -x "$jailer" ] && [ -x "$firecracker_bin" ] \
+    || { echo "==> [$name] SKIP: binaries missing from the release"; FC_WORK=""; safe_rm_rf "$work" || true; return 0; }
+  # The jailer uses the exec file's basename as <exec_name>; pin it to the
+  # default so the jail path is `<base>/firecracker/<id>/root`.
+  cp "$firecracker_bin" "$work/firecracker"
+  chmod 755 "$work/firecracker"
+  firecracker_bin="$work/firecracker"
+
+  if [ "$arch" = aarch64 ]; then
+    $SUDO gzip -dc "/boot/vmlinuz-$(uname -r)" >"$work/vmlinux" 2>/dev/null
+  else
+    $SUDO "$kernel_src" "/boot/vmlinuz-$(uname -r)" >"$work/vmlinux" 2>/dev/null
+  fi
+  [ -s "$work/vmlinux" ] \
+    || { echo "==> [$name] SKIP: could not extract the host kernel image"; FC_WORK=""; safe_rm_rf "$work" || true; return 0; }
+  local initrd_dir="$work/initrd"
+  mkdir -p "$initrd_dir"/{bin,dev,proc,sys,run}
+  cp "$(command -v busybox)" "$initrd_dir/bin/busybox"
+  for tool in sh mount poweroff sleep; do ln -s busybox "$initrd_dir/bin/$tool"; done
+  cat >"$initrd_dir/init" <<'INIT'
+#!/bin/busybox sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+echo "oxmoat-fc-guest ready"
+sleep 1
+poweroff -f
+INIT
+  chmod +x "$initrd_dir/init"
+  ( cd "$initrd_dir" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 ) >"$work/initrd.img" \
+    || { echo "==> [$name] SKIP: could not build the initramfs"; FC_WORK=""; safe_rm_rf "$work" || true; return 0; }
+
+  FC_USER="oxmoatfcr$$"
+  $SUDO useradd --no-create-home --shell /usr/sbin/nologin "$FC_USER" \
+    || fail_scenario "$name" "could not create the temporary uid/gid" "$events"
+  uid="$(id -u "$FC_USER")"
+  gid="$(id -g "$FC_USER")"
+
+  cat >"$work/config.yaml" <<EOF
+apiVersion: oxmoat.dev/v1alpha1
+kind: AgentConfig
+mode: audit
+listen: 127.0.0.1:$metrics_port
+firecracker:
+  enabled: true
+  chrootBaseDirs: [$base]
+EOF
+  cat >"$work/policy.yaml" <<'EOF'
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+scope: all
+syscalls:
+  observe: [clone, clone3, fork, vfork, socket, connect, setns, unshare, mount, ptrace]
+EOF
+
+  start_agent "$name" "$events" "$log" \
+    --config "$work/config.yaml" --policy "$work/policy.yaml" \
+    --mode audit --log-format json --stats-interval 5
+
+  # The bind-mounted boot uses a drive directory outside the jail root that
+  # the jail sees through a bind mount (Kata and many deployments lay the
+  # rootfs out exactly like this). F3 must resolve it back to the jail root.
+  cp "$work/vmlinux" "$drive/kernel"
+  cp "$work/initrd.img" "$drive/initrd"
+  chmod 644 "$drive/kernel" "$drive/initrd"
+  chmod 755 "$drive" "$work"
+
+  boot_real_vm() {
+    local id="$1" extra="$2" layout="${3:-copy}"
+    local root="$base/firecracker/$id/root" sock logfile kernel initrd
+    kernel="/kernel"
+    initrd="/initrd"
+    if [ "$layout" = bind ]; then
+      $SUDO mkdir -p "$root/drive" || return 1
+      $SUDO mount --bind "$drive" "$root/drive" || return 1
+      FC_BIND_MOUNTS="$FC_BIND_MOUNTS $root/drive"
+      kernel="/drive/kernel"
+      initrd="/drive/initrd"
+    else
+      mkdir -p "$root"
+      cp "$work/vmlinux" "$root/kernel"
+      cp "$work/initrd.img" "$root/initrd"
+      chmod 644 "$root/kernel" "$root/initrd"
+      chmod 755 "$root"
+    fi
+    logfile="$work/$id.log"
+    timeout 60 $SUDO "$jailer" --id "$id" --exec-file "$firecracker_bin" \
+      --uid "$uid" --gid "$gid" --chroot-base-dir "$base" --new-pid-ns \
+      -- --api-sock /run/firecracker.socket $extra >"$logfile" 2>&1 &
+    local jpid=$!
+    FC_JAILER_PID=$jpid
+    sock="$root/run/firecracker.socket"
+    local i
+    # The jail root is mode 0700 owned by the VMM uid, so the unprivileged
+    # test user cannot stat the socket (or connect to it).
+    for i in $(seq 1 100); do
+      $SUDO test -S "$sock" && break
+      sleep 0.1
+    done
+    if ! $SUDO test -S "$sock"; then
+      kill "$jpid" 2>/dev/null || true
+      wait "$jpid" 2>/dev/null || true
+      FC_JAILER_PID=""
+      return 1
+    fi
+    $SUDO curl -sS --max-time 3 --unix-socket "$sock" -X PUT http://localhost/boot-source \
+      -d "{\"kernel_image_path\":\"$kernel\",\"initrd_path\":\"$initrd\",\"boot_args\":\"console=ttyS0 reboot=k panic=1 pci=off\"}" >/dev/null || true
+    $SUDO curl -sS --max-time 3 --unix-socket "$sock" -X PUT http://localhost/machine-config \
+      -d '{"vcpu_count":1,"mem_size_mib":128,"smt":false}' >/dev/null || true
+    $SUDO curl -sS --max-time 3 --unix-socket "$sock" -X PUT http://localhost/actions \
+      -d '{"action_type":"InstanceStart"}' >/dev/null || true
+    if [ "$id" = "fc-real" ]; then
+      sleep 1
+      $SUDO "$BIN" firecracker list --json --config "$work/config.yaml" >"$work/list.json" 2>/dev/null || true
+      jq_e --arg id "$id" '.[] | select(.jail == $id and .seccomp_filtered == true)' "$work/list.json" >/dev/null 2>&1 || true
+    fi
+    # The guest powers off; the VMM exits and the jailer returns. A wedged
+    # API call leaves the VMM behind, so kill it before returning.
+    wait "$jpid" 2>/dev/null || true
+    $SUDO pkill -KILL -u "$FC_USER" -x firecracker 2>/dev/null || true
+    if [ "$layout" = bind ]; then
+      $SUDO umount "$root/drive" 2>/dev/null || true
+    fi
+    FC_JAILER_PID=""
+    return 0
+  }
+
+  if ! boot_real_vm fc-real ""; then
+    echo "==> [$name] SKIP: Firecracker could not start (nested KVM or kernel image):"
+    tail -5 "$work/fc-real.log" 2>/dev/null | sed 's/^/      /'
+    stop_agent
+    $SUDO pkill -KILL -u "$FC_USER" 2>/dev/null || true
+    $SUDO userdel -r -f "$FC_USER" 2>/dev/null || true
+    FC_USER=""; FC_WORK=""; safe_rm_rf "$work" || true
+    return 0
+  fi
+  # The API accepted the boot and the VMM exited; the guest ran with seccomp
+  # mode 2 on every thread and produced zero findings (asserted below).
+  sleep 2
+  boot_real_vm fc-noseccomp "--no-seccomp" || true
+  sleep 2
+  boot_real_vm fc-bind "" bind \
+    || fail_scenario "$name" "the bind-mounted-rootfs boot failed" "$events"
+  sleep 2
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/metrics" >"$work/metrics.txt" 2>/dev/null || true
+  stop_agent
+
+  local fp
+  fp="$(jq -s '[.[] | select(.kind == "firecracker_escape" and .firecracker.jail == "fc-real")] | length' "$events")"
+  [ "$fp" -eq 0 ] || fail_scenario "$name" "real Firecracker boot produced $fp findings" "$events"
+  fp="$(jq -s '[.[] | select(.kind == "firecracker_escape" and .firecracker.jail == "fc-bind")] | length' "$events")"
+  [ "$fp" -eq 0 ] || fail_scenario "$name" "the bind-mounted rootfs produced $fp findings" "$events"
+  jq_e --arg id fc-real '.[] | select(.jail == $id and .seccomp_filtered == true)' "$work/list.json" >/dev/null 2>&1 \
+    || fail_scenario "$name" "firecracker list does not show seccomp 2 for the real jail" "$events"
+  jq_e 'select(.kind == "firecracker_escape" and .signal == "F7_seccomp" and .firecracker.jail == "fc-noseccomp")' "$events" >/dev/null \
+    || fail_scenario "$name" "no F7 for the --no-seccomp boot" "$events"
+  grep -q '^oxmoat_firecracker_seccomp_disabled ' "$work/metrics.txt" \
+    || fail_scenario "$name" "oxmoat_firecracker_seccomp_disabled is missing" "$events"
+
+  $SUDO pkill -KILL -u "$FC_USER" 2>/dev/null || true
+  $SUDO userdel -r -f "$FC_USER" 2>/dev/null || true
+  FC_USER=""
+  local mount
+  for mount in $FC_BIND_MOUNTS; do
+    $SUDO umount "$mount" 2>/dev/null || true
+  done
+  FC_BIND_MOUNTS=""
+  safe_rm_rf "$work" || true
+  FC_WORK=""
+  echo "==> [$name] PASS (real Firecracker boot and bind-mounted rootfs, zero findings, seccomp 2, --no-seccomp F7)"
+}
+
 # M14: a real gVisor sandbox sends its seccheck points to the agent. The
 # release is pinned and downloaded into a mktemp dir; it is never installed.
 run_gvisor_scenario() {
@@ -3458,6 +4127,8 @@ run_timed systemd run_systemd_scenario
 run_timed container-image run_container_image_scenario
 run_timed cgroup-enforcement run_cgroup_scenario
 run_timed gvisor run_gvisor_scenario
+run_timed firecracker run_firecracker_scenario
+run_timed firecracker-real run_firecracker_real_scenario
 
 echo "==> checking for leftovers"
 if pgrep -x oxmoat >/dev/null 2>&1; then

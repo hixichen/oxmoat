@@ -88,6 +88,8 @@ pub mod consts {
     /// Packed `(action, scope, policy bits)` for the built-in 32-bit guard
     /// (`Array<u64>[1]`, DESIGN §23.2).
     pub const MAP_COMPAT_ENFORCE: &str = "COMPAT_ENFORCE";
+    /// tgid → `JailedTask` for recognised jailed VMMs (DESIGN §27.1).
+    pub const MAP_JAILED: &str = "JAILED";
 
     /// `STATS` counters (`PerCpuArray<u64>[16]`).
     pub const STATS_LEN: u32 = 16;
@@ -124,6 +126,10 @@ pub mod stats {
     pub const CGROUP_DENIED: u32 = 10;
     /// One in-container path that the dentry walk could not complete.
     pub const PATH_TRUNCATED: u32 = 11;
+    /// One syscall forced into observation because the task is a jailed VMM.
+    pub const FIRECRACKER_FORCED: u32 = 12;
+    /// One F3 file walk that could not prove inside/outside (fail open).
+    pub const FIRECRACKER_WALK_UNKNOWN: u32 = 13;
 }
 
 /// `SYSCALL_FILTER` values: ignore / observe / enforce-candidate.
@@ -440,6 +446,8 @@ pub enum EventKind {
     /// A task issued a 32-bit compat syscall (DESIGN §23.2). One record per
     /// rate-limited compat syscall; the number is raw and unnamed.
     CompatSyscall = 12,
+    /// A Firecracker jail signal produced inside the kernel (DESIGN §27).
+    Firecracker = 13,
 }
 
 impl EventKind {
@@ -460,6 +468,7 @@ impl EventKind {
             10 => Some(Self::Egress),
             11 => Some(Self::Device),
             12 => Some(Self::CompatSyscall),
+            13 => Some(Self::Firecracker),
             _ => None,
         }
     }
@@ -572,6 +581,60 @@ pub struct FileEvent {
     pub rule_id: u32,
     pub dev: u64,
     pub ino: u64,
+    pub path: [u8; consts::PATH_BYTES],
+}
+
+/// Firecracker signal codes carried by `FirecrackerEvent.signal` (DESIGN §27).
+pub mod firecracker_signal {
+    pub const EXEC: u32 = 1;
+    pub const FORK: u32 = 2;
+    pub const FILE_ESCAPE: u32 = 3;
+    pub const CREDENTIAL: u32 = 4;
+    pub const NAMESPACE: u32 = 5;
+    pub const DANGEROUS_SYSCALL: u32 = 6;
+    pub const SECCOMP: u32 = 7;
+    pub const NETWORK: u32 = 8;
+    pub const DRIFT: u32 = 9;
+    pub const HOST_TAMPER: u32 = 10;
+}
+
+/// `JAILED: HashMap<tgid, JailedTask>` value (DESIGN §27.1). The exec hook
+/// fills the jail root's `(dev, ino)` from `task->fs->root`; the file hook
+/// walks the opened dentry's parents against it. Threads inherit the tgid key.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JailedTask {
+    pub root_dev: u64,
+    pub root_ino: u64,
+    /// Group leader `start_boottime` in ns. Verified on every kernel lookup;
+    /// a mismatch means pid reuse and deletes the entry.
+    pub start_boottime: u64,
+    /// `jail_flags` bits.
+    pub flags: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub _pad: u32,
+}
+
+/// `jail_flags` bits.
+pub mod jail_flags {
+    /// The record was created by the kernel at the firecracker exec.
+    pub const REGISTERED: u32 = 1 << 0;
+    /// uid/gid were dropped to a non-root user.
+    pub const UID_DROPPED: u32 = 1 << 1;
+}
+
+/// Kernel-produced Firecracker signal (DESIGN §27.2). `detail1`/`detail2`
+/// carry `(dev, ino)` for F3; `path` is the resolved path when the hook can
+/// read one safely.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FirecrackerEvent {
+    pub hdr: EventHeader,
+    pub signal: u32,
+    pub _pad: u32,
+    pub detail1: u64,
+    pub detail2: u64,
     pub path: [u8; consts::PATH_BYTES],
 }
 
@@ -768,6 +831,23 @@ pub struct Config {
     pub offsets: KernelOffsets,
     /// Policies that require `containerExec` to enforce; `0` never enforces.
     pub container_exec_policy_bits: u64,
+    /// Firecracker jail detection is enabled (DESIGN §27).
+    pub firecracker_enabled: u8,
+    /// `lsm/bprm_check_security` may deny an exec from a jailed tgid.
+    pub firecracker_block_exec: u8,
+    /// `lsm/file_open` may deny an open outside the jail root.
+    pub firecracker_block_file: u8,
+    /// `sys_enter` may SIGKILL a jailed task on a namespace syscall.
+    pub firecracker_kill_syscall: u8,
+    /// Policy bits for the built-in firecracker exec rule.
+    pub firecracker_exec_bits: u64,
+    /// Policy bits for the built-in firecracker file rule.
+    pub firecracker_file_bits: u64,
+    /// Policy bits for the built-in firecracker namespace rule.
+    pub firecracker_syscall_bits: u64,
+    /// Host `/` `(dev, ino)`; a jailed VMM's fs root differs from it.
+    pub host_root_dev: u64,
+    pub host_root_ino: u64,
 }
 
 /// Byte offsets of the kernel fields the programs dereference, resolved from
@@ -1079,6 +1159,12 @@ unsafe impl aya::Pod for ExecEvent {}
 unsafe impl aya::Pod for FileEvent {}
 
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for JailedTask {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for FirecrackerEvent {}
+
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for SshAuthEvent {}
 
 #[cfg(feature = "user")]
@@ -1142,7 +1228,9 @@ const _: () = {
     assert!(size_of::<SshSessionEvent>() == 72);
     assert!(size_of::<ForkEvent>() == 96);
     assert!(size_of::<ExitEvent>() == 72);
-    assert!(size_of::<Config>() == 184);
+    assert!(size_of::<JailedTask>() == 40);
+    assert!(size_of::<FirecrackerEvent>() == 352);
+    assert!(size_of::<Config>() == 232);
     assert!(size_of::<KernelOffsets>() == 140);
     assert!(size_of::<TpOffsets>() == 20);
     assert!(size_of::<InodeKey>() == 16);
@@ -1204,7 +1292,7 @@ mod tests {
 
     #[test]
     fn config_layout_is_stable() {
-        assert_eq!(size_of::<Config>(), 184);
+        assert_eq!(size_of::<Config>(), 232);
         assert_eq!(size_of::<EventHeader>(), 72);
     }
 

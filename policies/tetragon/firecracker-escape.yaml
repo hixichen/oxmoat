@@ -1,0 +1,40 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: firecracker-escape
+  annotations:
+    oxmoat.dev/mode: audit
+    oxmoat.dev/severity: critical
+    oxmoat.dev/owner: platform-security
+    oxmoat.dev/runbook: https://runbooks.example/firecracker-escape
+    # Tetragon has no jail-identity or seccomp-state concept. This policy is
+    # the Tetragon-expressible subset of DESIGN §27 (F2 F4 F5 F6 F8 F10):
+    # the anomalous syscalls a jailed VMM never needs. Oxmoat's own
+    # `firecracker:` detector adds F1/F3 (jail root), F7 (seccomp/SIGSYS) and
+    # F9 (namespace/cgroup drift), which have no Tetragon field.
+spec:
+  kprobes:
+    - call: sys_clone
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_setns
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_unshare
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_mount
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_ptrace
+      selectors:
+        - matchActions:
+            - action: Post
+    - call: sys_socket
+      selectors:
+        - matchActions:
+            - action: Post

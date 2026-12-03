@@ -66,6 +66,17 @@ macro_rules! offset_assert {
     }};
 }
 
+/// The pid-reuse guard needs the group leader's start time in the map value.
+#[test]
+fn jailed_task_carries_the_group_start_time() {
+    assert_eq!(core::mem::size_of::<oxmoat_common::JailedTask>(), 40);
+    assert_eq!(
+        core::mem::offset_of!(oxmoat_common::JailedTask, start_boottime),
+        16
+    );
+    assert!(ABI_HEADER.contains("__u64 start_boottime;"));
+}
+
 #[test]
 fn c_header_matches_rust_layouts() {
     if Command::new("cc").arg("--version").output().is_err() {
@@ -139,7 +150,43 @@ fn c_header_matches_rust_layouts() {
         compat_flag,
         syscall_nr_offset,
         offsets,
-        container_exec_policy_bits
+        container_exec_policy_bits,
+        firecracker_enabled,
+        firecracker_block_exec,
+        firecracker_block_file,
+        firecracker_kill_syscall,
+        firecracker_exec_bits,
+        firecracker_file_bits,
+        firecracker_syscall_bits,
+        host_root_dev,
+        host_root_ino
+    );
+    size_assert!(source, "oxmoat_jailed_task", oxmoat_common::JailedTask);
+    offset_assert!(
+        source,
+        "oxmoat_jailed_task",
+        oxmoat_common::JailedTask,
+        root_dev,
+        root_ino,
+        start_boottime,
+        flags,
+        uid,
+        gid
+    );
+    size_assert!(
+        source,
+        "oxmoat_firecracker_event",
+        oxmoat_common::FirecrackerEvent
+    );
+    offset_assert!(
+        source,
+        "oxmoat_firecracker_event",
+        oxmoat_common::FirecrackerEvent,
+        hdr,
+        signal,
+        detail1,
+        detail2,
+        path
     );
     size_assert!(source, "oxmoat_syscall_event", oxmoat_common::SyscallEvent);
     offset_assert!(

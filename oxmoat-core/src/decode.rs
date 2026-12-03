@@ -8,7 +8,7 @@ use std::mem::size_of;
 
 use oxmoat_common::{
     read_struct, CompatSyscallEvent, EventHeader, EventKind, ExecEvent, ExitEvent, FileEvent,
-    ForkEvent, SshAuthEvent, SshSessionEvent, SyscallEvent,
+    FirecrackerEvent, ForkEvent, SshAuthEvent, SshSessionEvent, SyscallEvent,
 };
 use thiserror::Error;
 
@@ -30,6 +30,8 @@ pub enum Decoded {
     Exit(ExitEvent),
     Egress(oxmoat_common::EgressEvent),
     Device(oxmoat_common::DeviceEvent),
+    /// Kernel-produced Firecracker jail signal (DESIGN §27).
+    Firecracker(FirecrackerEvent),
     Agent(EventHeader),
 }
 
@@ -48,6 +50,7 @@ impl Decoded {
             Self::Exit(_) => "exit",
             Self::Egress(_) => "egress",
             Self::Device(_) => "device",
+            Self::Firecracker(_) => "firecracker",
             Self::Agent(_) => "agent",
         }
     }
@@ -65,6 +68,7 @@ impl Decoded {
             Self::Exit(event) => &event.hdr,
             Self::Egress(event) => &event.hdr,
             Self::Device(event) => &event.hdr,
+            Self::Firecracker(event) => &event.hdr,
             Self::Agent(header) => header,
         }
     }
@@ -96,6 +100,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, DecodeError> {
         EventKind::Exit => Ok(Decoded::Exit(read(bytes)?)),
         EventKind::Egress => Ok(Decoded::Egress(read(bytes)?)),
         EventKind::Device => Ok(Decoded::Device(read(bytes)?)),
+        EventKind::Firecracker => Ok(Decoded::Firecracker(read(bytes)?)),
         EventKind::Agent => Ok(Decoded::Agent(header)),
         EventKind::ContainerExec => Err(DecodeError::Unsupported(kind)),
     }
@@ -387,5 +392,26 @@ mod tests {
             decode(as_bytes(&device)).unwrap(),
             Decoded::Device(decoded) if decoded.major == 1 && decoded.minor == 3
         ));
+    }
+    #[test]
+    fn decodes_firecracker_event() {
+        let mut event = FirecrackerEvent {
+            hdr: header(EventKind::Firecracker),
+            signal: oxmoat_common::firecracker_signal::FILE_ESCAPE,
+            _pad: 0,
+            detail1: 10,
+            detail2: 20,
+            path: [0u8; consts::PATH_BYTES],
+        };
+        event.path[..4].copy_from_slice(b"/etc");
+        let decoded = decode(as_bytes(&event)).unwrap();
+        match decoded {
+            Decoded::Firecracker(event) => {
+                assert_eq!(event.signal, oxmoat_common::firecracker_signal::FILE_ESCAPE);
+                assert_eq!(event.detail1, 10);
+                assert_eq!(&event.path[..4], b"/etc");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

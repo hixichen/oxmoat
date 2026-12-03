@@ -64,6 +64,7 @@ pub enum Action {
 }
 
 impl Action {
+    /// Convert to the kernel-shared `oxmoat_common::Action` value.
     #[must_use]
     pub const fn as_common(self) -> oxmoat_common::Action {
         match self {
@@ -400,6 +401,7 @@ pub struct Event {
 }
 
 impl Event {
+    /// Start an event with the schema version, current time and `Observed` action.
     #[must_use]
     pub fn new(kind: EventKind, host: &str, process: Process) -> Self {
         Self {

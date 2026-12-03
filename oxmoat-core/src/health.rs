@@ -20,6 +20,7 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// Stable lowercase name used in health responses and logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -65,6 +66,7 @@ pub struct HealthState {
 }
 
 impl HealthState {
+    /// State in `Startup` whose liveness window is `max_tick_age_ms` milliseconds.
     #[must_use]
     pub const fn new(max_tick_age_ms: u64) -> Self {
         Self {
@@ -98,11 +100,13 @@ impl HealthState {
         self.reason = Some(reason.into());
     }
 
+    /// Current lifecycle phase.
     #[must_use]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// Reason given to the last `degrade` or `fail` call.
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         self.reason.as_deref()

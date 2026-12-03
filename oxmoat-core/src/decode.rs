@@ -55,6 +55,7 @@ impl Decoded {
         }
     }
 
+    /// Shared event header carried by the decoded record.
     #[must_use]
     pub fn header(&self) -> &EventHeader {
         match self {
@@ -74,6 +75,7 @@ impl Decoded {
     }
 }
 
+/// Error decoding one ring-buffer record into a typed event.
 #[derive(Debug, Error)]
 pub enum DecodeError {
     #[error("event record is {got} bytes, need at least {need}")]

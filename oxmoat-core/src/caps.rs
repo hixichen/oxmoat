@@ -23,6 +23,7 @@ pub struct KernelVersion {
 }
 
 impl KernelVersion {
+    /// Kernel version from its major, minor and patch parts.
     #[must_use]
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
         Self {
@@ -104,6 +105,7 @@ pub enum SyscallPrefix {
 }
 
 impl SyscallPrefix {
+    /// Symbol prefix this variant puts before a syscall name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -192,6 +194,7 @@ pub struct AttachAttempt {
 }
 
 impl AttachAttempt {
+    /// Successful attach attempt with the given detail.
     #[must_use]
     pub fn ok(detail: impl Into<String>) -> Self {
         Self {
@@ -200,6 +203,7 @@ impl AttachAttempt {
         }
     }
 
+    /// Failed attach attempt with the given detail.
     #[must_use]
     pub fn failed(detail: impl Into<String>) -> Self {
         Self {
@@ -437,6 +441,7 @@ pub enum Method {
 }
 
 impl Method {
+    /// Stable lowercase name used in plans and logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -451,6 +456,7 @@ impl Method {
         }
     }
 
+    /// True unless no attach method is available.
     #[must_use]
     pub const fn is_available(self) -> bool {
         !matches!(self, Self::None)
@@ -511,6 +517,7 @@ pub enum EnforceMethod {
 }
 
 impl EnforceMethod {
+    /// Stable lowercase name used in reports and logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -531,6 +538,7 @@ pub struct RuleEnforceMethod {
 }
 
 impl Enforcement {
+    /// True when this enforcement level can deny an operation.
     #[must_use]
     pub const fn can_block(self) -> bool {
         !matches!(self, Self::None)

@@ -22,6 +22,7 @@ pub enum Injector {
 }
 
 impl Injector {
+    /// Stable label for the injector kind used in events and logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -169,6 +170,7 @@ impl Default for ExecSessions {
 }
 
 impl ExecSessions {
+    /// Empty session table.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -186,6 +188,7 @@ impl ExecSessions {
         id
     }
 
+    /// Session id previously assigned to `pid`, if any.
     #[must_use]
     pub fn get(&self, pid: u32) -> Option<u64> {
         self.sessions.get(&pid).copied()
@@ -198,15 +201,18 @@ impl ExecSessions {
         }
     }
 
+    /// Forget the session assigned to the exiting `pid`.
     pub fn on_exit(&mut self, pid: u32) {
         self.sessions.remove(&pid);
     }
 
+    /// Number of pids with a tracked session.
     #[must_use]
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
 
+    /// True when no pid has a tracked session.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()

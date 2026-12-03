@@ -20,6 +20,7 @@ const MAX_DEPTH: usize = 32;
 /// Safety cap on entries visited by one expansion pass.
 const MAX_ENTRIES: usize = 100_000;
 
+/// Error expanding a policy glob or walking the filesystem.
 #[derive(Debug, Error)]
 pub enum WatchError {
     #[error("invalid glob {pattern:?}: {source}")]
@@ -60,6 +61,7 @@ pub struct WatchDiff {
 }
 
 impl WatchDiff {
+    /// True when nothing was added or removed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty()
@@ -80,6 +82,7 @@ pub struct RecentPaths {
 }
 
 impl RecentPaths {
+    /// Empty cache holding at most `capacity` paths for at most `ttl`.
     #[must_use]
     pub fn new(capacity: usize, ttl: Duration) -> Self {
         Self {
@@ -90,26 +93,31 @@ impl RecentPaths {
         }
     }
 
+    /// Remember `path` for `key` until `ttl` after `now`.
     pub fn remember(&mut self, key: InodeKey, path: PathBuf, now: Instant) {
         self.entries.insert(key, (path, now));
         self.order.push_back((key, now));
         self.prune(now);
     }
 
+    /// Drop the remembered path for `key`.
     pub fn forget(&mut self, key: InodeKey) {
         self.entries.remove(&key);
     }
 
+    /// Path still remembered for `key`, after pruning expired entries.
     pub fn get(&mut self, key: &InodeKey, now: Instant) -> Option<&Path> {
         self.prune(now);
         self.entries.get(key).map(|(path, _)| path.as_path())
     }
 
+    /// Number of cached paths.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// True when the cache holds no paths.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

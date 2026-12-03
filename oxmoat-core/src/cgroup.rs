@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::policy::RuleAction;
 
+/// Error parsing or compiling a cgroup egress or device rule.
 #[derive(Debug, Error)]
 pub enum CgroupError {
     #[error("{0}")]
@@ -63,6 +64,7 @@ pub struct Devices {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Device class a cgroup device rule matches.
 #[serde(rename_all = "lowercase")]
 pub enum DeviceKind {
     #[default]
@@ -113,6 +115,7 @@ pub struct CompiledCgroup {
 }
 
 impl CompiledCgroup {
+    /// True when no egress or device rule was compiled.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.egress.is_empty() && self.devices.is_empty()
@@ -415,5 +418,99 @@ mod tests {
         assert_eq!(compiled.devices[0].minor, u32::MAX);
         assert_eq!(compiled.devices[0].access, 2 | 4);
         assert_eq!(compiled.devices[0].kind, oxmoat_common::device_kind::CHAR);
+    }
+
+    fn rule(cidr: &str, ports: Vec<u16>, action: RuleAction) -> EgressRuleConfig {
+        EgressRuleConfig {
+            cidr: cidr.to_owned(),
+            ports,
+            port: None,
+            proto: None,
+            action,
+        }
+    }
+
+    fn egress(rules: Vec<EgressRuleConfig>) -> Egress {
+        Egress {
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/x")),
+            rules,
+        }
+    }
+
+    fn device(kind: DeviceKind, action: RuleAction) -> DeviceRuleConfig {
+        DeviceRuleConfig {
+            kind,
+            major: "1".to_owned(),
+            minor: "3".to_owned(),
+            access: "r".to_owned(),
+            action,
+        }
+    }
+
+    #[test]
+    fn a_rule_without_ports_matches_every_port() {
+        let compiled = compile(
+            &egress(vec![rule("10.0.0.0/8", Vec::new(), RuleAction::Block)]),
+            &Devices::default(),
+        )
+        .unwrap();
+        assert_eq!(compiled.egress.len(), 1);
+        assert_eq!(
+            (compiled.egress[0].port_min, compiled.egress[0].port_max),
+            (0, 0)
+        );
+        assert_eq!(compiled.egress[0].prefix, 8);
+    }
+
+    #[test]
+    fn port_lists_cannot_overflow_the_kernel_map() {
+        let max = oxmoat_common::consts::EGRESS_RULES_MAX as u16;
+        let fits = egress(vec![rule(
+            "10.0.0.0/8",
+            (1..=max).collect(),
+            RuleAction::Block,
+        )]);
+        assert_eq!(
+            compile(&fits, &Devices::default()).unwrap().egress.len(),
+            max as usize
+        );
+        let overflows = egress(vec![rule(
+            "10.0.0.0/8",
+            (1..=max + 1).collect(),
+            RuleAction::Block,
+        )]);
+        let err = compile(&overflows, &Devices::default()).unwrap_err();
+        assert!(err.to_string().contains("more than"), "{err}");
+    }
+
+    #[test]
+    fn device_rules_reject_kill_and_overflow() {
+        let section = |rules| Devices {
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/x")),
+            rules,
+        };
+        // A device access cannot be "killed": the hook can only deny it.
+        let err = compile(
+            &Egress::default(),
+            &section(vec![device(DeviceKind::Char, RuleAction::Kill)]),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("kill is not supported"), "{err}");
+        let max = oxmoat_common::consts::DEVICE_RULES_MAX as usize;
+        let fits = section(vec![device(DeviceKind::Block, RuleAction::Block); max]);
+        assert_eq!(
+            compile(&Egress::default(), &fits).unwrap().devices.len(),
+            max
+        );
+        let overflows = section(vec![device(DeviceKind::Block, RuleAction::Block); max + 1]);
+        let err = compile(&Egress::default(), &overflows).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn device_kinds_render_as_their_config_names() {
+        assert_eq!(DeviceKind::Any.to_string(), "any");
+        assert_eq!(DeviceKind::Char.to_string(), "char");
+        assert_eq!(DeviceKind::Block.to_string(), "block");
     }
 }

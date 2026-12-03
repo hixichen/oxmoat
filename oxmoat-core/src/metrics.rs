@@ -17,6 +17,7 @@ pub enum MetricKind {
 }
 
 impl MetricKind {
+    /// Prometheus type name for this metric kind.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -47,6 +48,7 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Empty registry; one is built per scrape.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

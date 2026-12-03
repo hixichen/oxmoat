@@ -56,6 +56,7 @@ pub const fn is_compat_thread_info(arch: Arch, flags: u32, status: u32) -> bool 
 }
 
 impl Arch {
+    /// Both architectures the syscall tables cover.
     pub const ALL: [Arch; 2] = [Arch::X86_64, Arch::Aarch64];
 
     /// Architecture of the machine running this build. Used as the default for
@@ -76,6 +77,7 @@ impl Arch {
         }
     }
 
+    /// Name and native number table for this architecture.
     #[must_use]
     pub const fn table(self) -> &'static [(&'static str, u16)] {
         match self {
@@ -132,6 +134,7 @@ impl Arch {
             .map(|(name, _)| *name)
     }
 
+    /// True when `name` is a syscall on this architecture.
     #[must_use]
     pub fn contains(self, name: &str) -> bool {
         self.nr(name).is_some()

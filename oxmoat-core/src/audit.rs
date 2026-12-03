@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::event::Event;
 
+/// Error returned when an audit event log line cannot be parsed.
 #[derive(Debug, Error)]
 pub enum AuditError {
     #[error("invalid JSON on line {line}: {source}")]
@@ -215,5 +216,48 @@ mod tests {
     fn bad_json_names_the_line() {
         let err = report("not json").unwrap_err();
         assert!(err.to_string().contains("line 1"));
+    }
+
+    #[test]
+    fn rendered_report_names_every_rule_and_flag() {
+        let mut text = String::new();
+        for exe in [
+            "/bin/a", "/bin/b", "/bin/c", "/bin/d", "/bin/e", "/bin/f", "/bin/g",
+        ] {
+            text.push_str(&event("noisy", true, exe));
+            text.push('\n');
+        }
+        text.push_str(&event("quiet", false, "/bin/a"));
+        text.push('\n');
+        let report = report(&text).unwrap();
+        let rendered = report.render();
+        assert!(rendered.starts_with("audit report: 8 events, 2 rules\n"));
+        let noisy = rendered
+            .lines()
+            .find(|line| line.trim_start().starts_with("noisy"))
+            .expect("noisy rule line");
+        assert!(noisy.contains("would_block=7"));
+        assert!(noisy.contains("exes=7"));
+        let quiet = rendered
+            .lines()
+            .find(|line| line.trim_start().starts_with("quiet"))
+            .expect("quiet rule line");
+        assert!(quiet.contains("candidate-for-enforce"));
+        // Samples are capped so the report stays readable.
+        let samples = rendered
+            .lines()
+            .filter(|line| line.contains("sample:"))
+            .count();
+        assert!(samples <= 5 * report.rules.len(), "{samples} sample lines");
+        let flagged = report
+            .rules
+            .iter()
+            .find(|rule| rule.rule == "noisy")
+            .unwrap();
+        assert_eq!(
+            noisy.contains("needs-tuning"),
+            flagged.needs_tuning,
+            "the table and the JSON must agree"
+        );
     }
 }

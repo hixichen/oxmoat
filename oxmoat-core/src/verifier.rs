@@ -345,6 +345,7 @@ pub struct ProgramReport {
 }
 
 impl ProgramReport {
+    /// Report for a program that was not loaded, with `status: skipped`.
     #[must_use]
     pub fn skipped(
         name: impl Into<String>,
@@ -371,6 +372,94 @@ impl ProgramReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal BTF blob: header, the given type records, then strings.
+    fn btf_blob(types: &[u8], strings: &[u8]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&0xeb9f_u16.to_le_bytes()); // magic
+        blob.push(1); // version
+        blob.push(0); // flags
+        blob.extend_from_slice(&24_u32.to_le_bytes()); // hdr_len
+        blob.extend_from_slice(&0_u32.to_le_bytes()); // type_off
+        blob.extend_from_slice(&(types.len() as u32).to_le_bytes()); // type_len
+        blob.extend_from_slice(&(types.len() as u32).to_le_bytes()); // str_off
+        blob.extend_from_slice(&(strings.len() as u32).to_le_bytes()); // str_len
+        blob.extend_from_slice(types);
+        blob.extend_from_slice(strings);
+        blob
+    }
+
+    /// One 12-byte `btf_type` record.
+    fn btf_type(name_off: u32, kind: u32, vlen: u32, type_id: u32) -> Vec<u8> {
+        let mut record = Vec::new();
+        record.extend_from_slice(&name_off.to_le_bytes());
+        record.extend_from_slice(&((kind << 24) | vlen).to_le_bytes());
+        record.extend_from_slice(&type_id.to_le_bytes());
+        record
+    }
+
+    // Strings: 0 = "", 1 = "global_fn", 11 = "static_fn", 21 = "after_struct".
+    const STRINGS: &[u8] = b"\0global_fn\0static_fn\0after_struct\0";
+
+    #[test]
+    fn btf_global_funcs_reports_only_non_static_functions() {
+        let mut types = Vec::new();
+        types.extend(btf_type(1, 12, 1, 0)); // FUNC, linkage global
+        types.extend(btf_type(11, 12, 0, 0)); // FUNC, linkage static
+
+        // A STRUCT with two members (12 bytes each) must be skipped whole.
+        types.extend(btf_type(0, 4, 2, 8));
+        types.extend([0u8; 24]);
+        types.extend(btf_type(21, 12, 2, 0)); // FUNC, linkage extern
+        let names = btf_global_funcs(&btf_blob(&types, STRINGS));
+        assert_eq!(
+            names,
+            vec!["global_fn".to_owned(), "after_struct".to_owned()]
+        );
+    }
+
+    #[test]
+    fn btf_global_funcs_rejects_bad_headers() {
+        let types = btf_type(1, 12, 1, 0);
+        let good = btf_blob(&types, STRINGS);
+        assert_eq!(btf_global_funcs(&good).len(), 1);
+        let mut bad_magic = good.clone();
+        bad_magic[0] = 0;
+        assert!(btf_global_funcs(&bad_magic).is_empty());
+        // Section offsets that point past the end of the blob.
+        let mut bad_len = good.clone();
+        bad_len[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(btf_global_funcs(&bad_len).is_empty());
+        let mut bad_strings = good;
+        bad_strings[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(btf_global_funcs(&bad_strings).is_empty());
+    }
+
+    #[test]
+    fn btf_global_funcs_never_panics_on_truncated_or_random_input() {
+        let mut types = Vec::new();
+        types.extend(btf_type(1, 12, 1, 0));
+        types.extend(btf_type(0, 4, 2, 8));
+        types.extend([0u8; 24]);
+        let good = btf_blob(&types, STRINGS);
+        for len in 0..good.len() {
+            let _ = btf_global_funcs(&good[..len]);
+        }
+        // Deterministic pseudo-random blobs that keep a valid magic.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2000 {
+            let mut blob = good.clone();
+            for byte in &mut blob[2..] {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if state.is_multiple_of(7) {
+                    *byte = (state >> 32) as u8;
+                }
+            }
+            let _ = btf_global_funcs(&blob);
+        }
+    }
 
     #[test]
     fn parses_the_full_stats_line() {

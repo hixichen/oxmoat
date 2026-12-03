@@ -21,6 +21,7 @@ pub const API_VERSION: &str = "oxmoat.dev/v1alpha1";
 /// The only accepted `kind`.
 pub const KIND: &str = "AgentConfig";
 
+/// Error reading or validating an agent configuration document.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read {path}: {source}")]

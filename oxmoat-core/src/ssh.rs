@@ -178,13 +178,16 @@ pub struct PeerLookupLimiter {
 impl PeerLookupLimiter {
     /// Default budget: a burst of 20 lookups, then 10 per second.
     pub const BURST: u32 = 20;
+    /// Default refill rate: ten lookups per second.
     pub const PER_SECOND: u32 = 10;
 
+    /// Limiter with the default burst and rate at `now`.
     #[must_use]
     pub fn new(now: Instant) -> Self {
         Self::with_rate(Self::BURST, Self::PER_SECOND, now)
     }
 
+    /// Full limiter holding `burst` tokens and refilling `per_second` a second.
     #[must_use]
     pub fn with_rate(burst: u32, per_second: u32, now: Instant) -> Self {
         Self {

@@ -58,6 +58,7 @@ impl ParseError {
         }
     }
 
+    /// HTTP reason phrase for rejecting a malformed request head.
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
@@ -210,6 +211,7 @@ pub fn method_not_allowed() -> Vec<u8> {
     bytes
 }
 
+/// HTTP reason phrase for a status code, or `Unknown`.
 #[must_use]
 pub const fn status_reason(status: u16) -> &'static str {
     match status {

@@ -4,6 +4,7 @@
 //! Sources: arch/x86/entry/syscalls/syscall_64.tbl (x86_64) and
 //! include/uapi/asm-generic/unistd.h (aarch64).
 
+/// Syscall name and native number pairs for x86_64, sorted by name.
 pub const TABLE: &[(&str, u16)] = &[
     ("_sysctl", 156),
     ("accept", 43),

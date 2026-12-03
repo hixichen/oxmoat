@@ -45,6 +45,7 @@ pub struct Context {
 }
 
 impl Context {
+    /// Context from the Tetragon proto payload, defaulted when it is absent.
     #[must_use]
     pub fn from_proto(data: Option<&ContextData>) -> Self {
         let Some(data) = data else {

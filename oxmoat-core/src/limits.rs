@@ -88,4 +88,46 @@ mod tests {
             Err(RingbufSizeError::NotPowerOfTwo)
         );
     }
+
+    #[test]
+    fn defaults_are_valid_on_every_supported_page_size() {
+        let limits = Limits::default();
+        // 4 KiB (x86_64, most arm64), 16 KiB and 64 KiB (arm64 options).
+        for page in [4096, 16384, 65536] {
+            assert_eq!(validate_ringbuf_size(limits.ringbuf_bytes, page), Ok(()));
+        }
+        assert_eq!(limits.ringbuf_bytes, DEFAULT_RINGBUF_BYTES);
+        assert!(limits.watched_inodes > 0 && limits.cgroups > 0 && limits.rate_buckets > 0);
+    }
+
+    #[test]
+    fn edge_sizes() {
+        assert_eq!(
+            validate_ringbuf_size(0, 4096),
+            Err(RingbufSizeError::TooSmall { page_size: 4096 })
+        );
+        assert_eq!(validate_ringbuf_size(1 << 31, 4096), Ok(()));
+        assert_eq!(
+            validate_ringbuf_size(u32::MAX, 4096),
+            Err(RingbufSizeError::NotPowerOfTwo)
+        );
+        // One 64 KiB page is valid; 32 KiB is less than a page there.
+        assert_eq!(validate_ringbuf_size(65536, 65536), Ok(()));
+        assert_eq!(
+            validate_ringbuf_size(32768, 65536),
+            Err(RingbufSizeError::TooSmall { page_size: 65536 })
+        );
+    }
+
+    #[test]
+    fn errors_explain_the_fix() {
+        assert_eq!(
+            RingbufSizeError::TooSmall { page_size: 16384 }.to_string(),
+            "ring buffer must be at least one page (16384 bytes)"
+        );
+        assert_eq!(
+            RingbufSizeError::NotPowerOfTwo.to_string(),
+            "ring buffer size must be a power of two"
+        );
+    }
 }

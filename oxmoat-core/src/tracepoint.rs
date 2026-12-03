@@ -38,6 +38,7 @@ pub struct Format {
 }
 
 impl Format {
+    /// Field named `name`, if the format declares one.
     #[must_use]
     pub fn field(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|field| field.name == name)

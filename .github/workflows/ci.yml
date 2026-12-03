@@ -210,8 +210,14 @@ jobs:
         run: |
           set -euo pipefail
           bin="$PWD/target/x86_64-unknown-linux-musl/release/oxmoat"
-          sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" ./testbed/x86_64-compat.sh | tee /tmp/compat.txt
-          grep -qE 'PASS|SKIP' /tmp/compat.txt
+          set +e
+          sudo -E env PATH="$PATH" OXMOAT_BIN="$bin" ./testbed/x86_64-compat.sh 2>&1 | tee /tmp/compat.txt
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ] || ! grep -qE '^(PASS|SKIP)' /tmp/compat.txt; then
+            msg=$(grep -v '^{' /tmp/compat.txt | tail -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=32-bit guard rc=$rc::$msg"
+            exit 1
+          fi
 
   coverage:
     name: coverage (oxmoat-core >= 85 % lines)

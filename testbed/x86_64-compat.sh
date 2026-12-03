@@ -56,12 +56,22 @@ run_agent() { # run_agent <mode> <event-log>
   "$BIN" run --policy "$WORK/policy.yaml" --mode "$1" --log-format json \
     >"$2" 2>"$WORK/agent-$1.log" &
   AGENT=$!
-  sleep 2
-  if ! kill -0 "$AGENT" 2>/dev/null; then
-    echo "agent did not start ($1); log:" >&2
-    cat "$WORK/agent-$1.log" >&2
-    exit 1
-  fi
+  # Wait for the agent's own startup line: a fixed sleep let the helper run
+  # before enforcement was attached on a slow runner (startup verifies every
+  # planned program; ~10 s on a 2-vCPU x86_64 runner).
+  local limit="${OXMOAT_STARTUP_SECS:-60}" i
+  for i in $(seq 1 $((limit * 10))); do
+    grep -q "oxmoat started" "$WORK/agent-$1.log" 2>/dev/null && return 0
+    if ! kill -0 "$AGENT" 2>/dev/null; then
+      echo "FAIL: agent exited during startup ($1); log:" >&2
+      cat "$WORK/agent-$1.log" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+  echo "FAIL: agent did not report startup within ${limit}s ($1); log:" >&2
+  cat "$WORK/agent-$1.log" >&2
+  exit 1
 }
 
 stop_agent() {

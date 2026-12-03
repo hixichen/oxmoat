@@ -163,7 +163,7 @@ struct oxmoat_arg_match {
 	__u8 enabled;
 	__u8 op;
 	__u8 index;
-	__u8 _pad;
+	__u8 _pad[5];
 	__u64 value;
 };
 

@@ -22,6 +22,9 @@ aya-obj = "0.6"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
 libc = "0.2"
+# Safe syscall wrappers (sockets, peer credentials, page size, clock ticks):
+# replaces hand-written libc FFI in the agent. Already in the tree via tempfile.
+rustix = { version = "1.1", features = ["net", "param", "process"] }
 log = "0.4"
 object = { version = "0.40", default-features = false }
 procfs = "0.18"

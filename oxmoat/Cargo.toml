@@ -17,6 +17,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
 aya.workspace = true
 aya-obj.workspace = true
 libc.workspace = true

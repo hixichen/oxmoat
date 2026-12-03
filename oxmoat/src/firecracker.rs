@@ -639,9 +639,7 @@ pub fn scan(config: &Firecracker, host_mnt_ns: u32) -> (JailTable, u64) {
 /// floor-divided value the kernel compares against (see oxmoat_jail.h).
 #[must_use]
 pub fn start_ticks_ns(start_time: u64) -> u64 {
-    // SAFETY: sysconf has no preconditions and touches no caller memory.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    let hz = if ticks > 0 { ticks as u64 } else { 100 };
+    let hz = rustix::param::clock_ticks_per_second().max(1);
     start_time.saturating_mul(1_000_000_000 / hz)
 }
 

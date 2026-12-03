@@ -199,7 +199,7 @@ impl Harness {
                 enabled: 1,
                 op,
                 index,
-                _pad: 0,
+                _pad: [0; 5],
                 value,
             },
             0,

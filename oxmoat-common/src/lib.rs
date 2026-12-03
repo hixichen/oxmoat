@@ -4,10 +4,10 @@
 //! Every struct written into a BPF map or the EVENTS ring buffer is padding-free
 //! by construction (explicit `_pad` fields instead of implicit alignment holes)
 //! so that `aya::Pod` is a sound impl where the `user` feature is enabled.
+#![deny(clippy::undocumented_unsafe_blocks)]
 //
 // Kernel code depends on oxmoat-common only through the `oxmoat-ebpf` crate; this
 // crate itself must stay free of allocation and std.
-
 #![no_std]
 
 use core::mem::size_of;
@@ -803,6 +803,8 @@ pub struct EgressEvent {
     pub rule: u16,
     pub addr: [u8; 16],
     pub _pad2: [u8; 4],
+    /// Explicit tail padding (zero) to the struct's 8-byte alignment.
+    pub _pad3: [u8; 4],
 }
 
 /// Sampled cgroup device decision (DESIGN §24.3).
@@ -845,22 +847,35 @@ pub mod egress_proto {
 /// integer/array aggregates, so every bit pattern is valid.
 #[inline]
 #[must_use]
-pub fn read_struct<T: Copy>(bytes: &[u8]) -> Option<T> {
+pub fn read_struct<T: Plain>(bytes: &[u8]) -> Option<T> {
     if bytes.len() < size_of::<T>() {
         return None;
     }
-    // SAFETY: the length is checked above and `read_unaligned` does not require
-    // alignment. The caller only uses this for `Copy` POD types.
+    // SAFETY: the length is checked above, `read_unaligned` does not require
+    // alignment, and `T: Plain` guarantees every bit pattern is a valid `T`.
     Some(unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
 }
 
 /// View a shared struct as bytes (native endian, matching the kernel).
 #[inline]
 #[must_use]
-pub fn as_bytes<T: Copy>(value: &T) -> &[u8] {
-    // SAFETY: the slice covers exactly the initialized `Copy` value.
+pub fn as_bytes<T: Plain>(value: &T) -> &[u8] {
+    // SAFETY: the slice covers exactly one live `T`, borrowed for the slice's
+    // lifetime, and `T: Plain` has no padding, so every byte is initialised.
     unsafe { core::slice::from_raw_parts(core::ptr::from_ref(value).cast::<u8>(), size_of::<T>()) }
 }
+
+/// Plain-old-data shared between the kernel and user space: any bytes of the
+/// right length are a valid value, and the value has no padding bytes.
+///
+/// # Safety
+///
+/// Implementors must be `#[repr(C)]` and built only from integers, integer
+/// arrays and other `Plain` types, with explicit `_pad` fields instead of
+/// implicit padding (enforced by the size asserts and `tests/abi.rs`). Enums,
+/// `bool`, `char`, references and pointers must never implement it. It is
+/// implemented only by the `impl_plain!` list below.
+pub unsafe trait Plain: Copy {}
 
 // ---------------------------------------------------------------------------
 // Map key/value structs
@@ -907,6 +922,8 @@ pub struct Config {
     /// The policy has at least one in-container path rule. `0` skips the
     /// per-open path walk in the container hooks (DESIGN §11 hot path).
     pub has_container_rules: u8,
+    /// Explicit padding (zero); mirrors `_pad` in `oxmoat_abi.h`.
+    pub _pad: u8,
     /// Compat bit for this arch: x86_64 `TS_COMPAT` (`thread_info.status`),
     /// aarch64 `TIF_32BIT` (`thread_info.flags`); `0` disables compat
     /// detection (DESIGN §23.2). Set whenever the relevant BTF offset is
@@ -927,6 +944,8 @@ pub struct Config {
     pub firecracker_block_file: u8,
     /// `sys_enter` may SIGKILL a jailed task on a namespace syscall.
     pub firecracker_kill_syscall: u8,
+    /// Explicit padding (zero); mirrors `_pad_fc` in `oxmoat_abi.h`.
+    pub _pad_fc: [u8; 4],
     /// Policy bits for the built-in firecracker exec rule.
     pub firecracker_exec_bits: u64,
     /// Policy bits for the built-in firecracker file rule.
@@ -1110,6 +1129,8 @@ pub struct WatchRule {
     pub flags: u32,
     /// `rule_action` value; `BLOCK`/`KILL` make the LSM hooks deny a match.
     pub action: u32,
+    /// Explicit padding (zero); mirrors `_pad` in `oxmoat_abi.h`.
+    pub _pad: u32,
     /// Policies that require this rule to enforce; `0` never enforces.
     pub policy_bits: u64,
 }
@@ -1176,7 +1197,7 @@ pub struct ArgMatch {
     pub op: u8,
     /// Syscall argument index 0..5.
     pub index: u8,
-    pub _pad: u8,
+    pub _pad: [u8; 5],
     pub value: u64,
 }
 
@@ -1232,76 +1253,49 @@ pub struct TokenBucket {
 // shared structs carry them as raw `u8`/`u16`.
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for EventHeader {}
+/// Implements [`Plain`] (and, with the `user` feature, `aya::Pod`) for shared
+/// plain-old-data structs.
+macro_rules! impl_plain {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            // SAFETY: see the section comment above. Each listed type is
+            // `#[repr(C)]`, built only from integers, integer arrays and other
+            // listed types, with explicit `_pad` fields and a size assert, so
+            // every bit pattern is a valid value and there is no padding.
+            unsafe impl Plain for $ty {}
+            // SAFETY: as above; `aya::Pod` requires the same property.
+            #[cfg(feature = "user")]
+            unsafe impl aya::Pod for $ty {}
+        )*
+    };
+}
 
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for SyscallEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for CompatSyscallEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for ExecEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for FileEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for JailedTask {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for FirecrackerEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for SshAuthEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for SshSessionEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for ForkEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for ExitEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for Config {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for KernelOffsets {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for TpOffsets {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for InodeKey {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for WatchRule {}
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for ArgMatch {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for EgressRule {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for DeviceRule {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for EgressEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for DeviceEvent {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for PathRule {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for PathScratch {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for TokenBucket {}
+impl_plain!(
+    EventHeader,
+    SyscallEvent,
+    CompatSyscallEvent,
+    ExecEvent,
+    FileEvent,
+    JailedTask,
+    FirecrackerEvent,
+    SshAuthEvent,
+    SshSessionEvent,
+    ForkEvent,
+    ExitEvent,
+    Config,
+    KernelOffsets,
+    TpOffsets,
+    InodeKey,
+    WatchRule,
+    ArgMatch,
+    EgressRule,
+    DeviceRule,
+    EgressEvent,
+    DeviceEvent,
+    PathRule,
+    PathScratch,
+    TokenBucket,
+);
 
 // ---------------------------------------------------------------------------
 // Layout asserts: every shared struct must stay stable on both sides.
@@ -1360,7 +1354,7 @@ mod tests {
             enabled: 1,
             op: arg_match_op::EQUAL,
             index: 1,
-            _pad: 0,
+            _pad: [0; 5],
             value: 16,
         };
         assert!(arg_match_allows(equal, &args));

@@ -1,9 +1,12 @@
 //! Oxmoat agent and CLI entry point.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(target_os = "linux")]
 mod attach_probe;
 #[cfg(target_os = "linux")]
 mod baseline;
+#[cfg(target_os = "linux")]
+mod bpf_sys;
 #[cfg(target_os = "linux")]
 mod cgroup_attach;
 mod cli;

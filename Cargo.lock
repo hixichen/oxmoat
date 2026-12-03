@@ -863,6 +863,7 @@ dependencies = [
  "oxmoat-common",
  "oxmoat-core",
  "procfs",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

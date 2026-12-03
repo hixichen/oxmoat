@@ -115,22 +115,7 @@ fn handle(stream: UnixStream, tx: &UnboundedSender<Request>) -> Result<()> {
 }
 
 fn peer_credentials(stream: &UnixStream) -> Option<(u32, u32)> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for the duration of the call.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    (result == 0).then_some((cred.pid as u32, cred.uid))
+    let cred = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    let pid = rustix::process::Pid::as_raw(Some(cred.pid));
+    Some((u32::try_from(pid).unwrap_or(0), cred.uid.as_raw()))
 }

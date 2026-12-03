@@ -999,9 +999,9 @@ pub(crate) fn host_page_size() -> u32 {
 }
 
 fn page_size() -> u32 {
-    // SAFETY: `sysconf` has no preconditions; a failure returns -1.
-    let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u32::try_from(value).unwrap_or(4096).max(4096)
+    u32::try_from(rustix::param::page_size())
+        .unwrap_or(4096)
+        .max(4096)
 }
 
 fn validate_ringbuf(bytes: u32) -> Result<()> {
@@ -2592,6 +2592,7 @@ fn build_config(
         },
         compat_enforce_path: 0,
         has_container_rules: u8::from(!compiled.container_path_rules.is_empty()),
+        _pad: 0,
         // The guard is built in: detect compat tasks whenever BTF gives us the
         // arch's field (x86 `thread_info.status`, aarch64 `thread_info.flags`).
         // A missing field disables detection here and the doctor reports it;
@@ -2623,6 +2624,7 @@ fn build_config(
         firecracker_block_exec: u8::from(plan.exec_enforcement.can_block()),
         firecracker_block_file: u8::from(plan.files_enforcement.can_block()),
         firecracker_kill_syscall: u8::from(plan.syscalls.method != Method::None),
+        _pad_fc: [0; 4],
         firecracker_exec_bits: compiled.firecracker_guard.exec.policy_bits,
         firecracker_file_bits: compiled.firecracker_guard.file.policy_bits,
         firecracker_syscall_bits: compiled.firecracker_guard.syscall.policy_bits,
@@ -2844,7 +2846,7 @@ fn write_arg_matches(
             enabled: 1,
             op: entry.operator.common(),
             index: entry.index,
-            _pad: 0,
+            _pad: [0; 5],
             value: entry.value,
         };
         write(&mut observe, entry.nr, value)?;
@@ -2854,7 +2856,7 @@ fn write_arg_matches(
             enabled: 1,
             op: entry.operator.common(),
             index: entry.index,
-            _pad: 0,
+            _pad: [0; 5],
             value: entry.value,
         };
         write(&mut enforce, entry.nr, value)?;

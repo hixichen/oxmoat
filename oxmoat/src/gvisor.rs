@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +25,7 @@ use oxmoat_core::gvisor::eval::{Evaluator, RuleHit};
 use oxmoat_core::gvisor::point::{self, Context};
 use oxmoat_core::gvisor::wire::{self, Decoded};
 use oxmoat_core::policy::{CompiledPolicy, Mode, RuleAction};
+use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType};
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
@@ -219,33 +220,18 @@ pub struct DriftParts {
 /// A stream socket would get `EPROTOTYPE` from a live seqpacket listener and
 /// look "stale", so the probe must use the real type.
 fn connect_socket(path: &Path) -> io::Result<OwnedFd> {
-    // SAFETY: socket() takes no pointers; the returned descriptor is checked before use.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was just returned by the kernel and checked non-negative above; nothing else owns it.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = path.as_os_str().as_encoded_bytes();
-    for (slot, byte) in address.sun_path.iter_mut().zip(bytes.iter()) {
-        *slot = *byte as libc::c_char;
-    }
-    // SAFETY: `address` is a fully initialised sockaddr_un and the length passed is its size; the result is checked.
-    let result = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            std::ptr::addr_of!(address).cast(),
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::connect(&fd, &SocketAddrUnix::new(path)?)?;
     Ok(fd)
 }
+
+/// `sun_path` capacity, including the terminating NUL.
+const SUN_PATH_BYTES: usize = 108;
 
 fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
     let socket = &config.socket;
@@ -305,71 +291,38 @@ fn create_listener(config: &GvisorConfig) -> Result<AsyncFd<OwnedFd>> {
         }
     }
 
-    // SAFETY: socket() takes no pointers; the returned descriptor is checked before use.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error())
-            .context("creating the gVisor SOCK_SEQPACKET socket");
-    }
-    // SAFETY: the descriptor was just returned by the kernel and checked non-negative above; nothing else owns it.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = socket.as_os_str().as_encoded_bytes();
-    if bytes.len() >= address.sun_path.len() {
+    if socket.as_os_str().len() >= SUN_PATH_BYTES {
         bail!(
             "gVisor socket path {} is too long (max {})",
             socket.display(),
-            address.sun_path.len() - 1
+            SUN_PATH_BYTES - 1
         );
     }
-    for (slot, byte) in address.sun_path.iter_mut().zip(bytes.iter()) {
-        *slot = *byte as libc::c_char;
-    }
-    // SAFETY: `address` is a fully initialised sockaddr_un and the length passed is its size; the result is checked.
-    let bind_result = unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            std::ptr::addr_of!(address).cast(),
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-        )
-    };
-    if bind_result != 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("binding the gVisor socket {}", socket.display()));
-    }
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(io::Error::from)
+    .context("creating the gVisor SOCK_SEQPACKET socket")?;
+    let address = SocketAddrUnix::new(socket.as_path())
+        .map_err(io::Error::from)
+        .with_context(|| format!("gVisor socket address {}", socket.display()))?;
+    rustix::net::bind(&fd, &address)
+        .map_err(io::Error::from)
+        .with_context(|| format!("binding the gVisor socket {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("setting {} to 0660", socket.display()))?;
     if config.socket_gid != 0 {
-        // SAFETY: `path` is a NUL-terminated CString that outlives the call; the result is checked.
-        let result = unsafe {
-            libc::chown(
-                std::ffi::CString::new(socket.as_os_str().as_encoded_bytes())
-                    .context("socket path contains a NUL byte")?
-                    .as_ptr(),
-                u32::MAX,
-                config.socket_gid,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("chgrp {} to {}", socket.display(), config.socket_gid));
-        }
+        std::os::unix::fs::chown(socket, None, Some(config.socket_gid))
+            .with_context(|| format!("chgrp {} to {}", socket.display(), config.socket_gid))?;
     }
-    // SAFETY: listen() on a descriptor we own; no pointers.
-    if unsafe { libc::listen(fd.as_raw_fd(), 128) } != 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("listening on {}", socket.display()));
-    }
-    // SAFETY: `fd` is owned by the caller and not registered elsewhere; the
-    // AsyncFd takes over that single registration.
+    rustix::net::listen(&fd, 128)
+        .map_err(io::Error::from)
+        .with_context(|| format!("listening on {}", socket.display()))?;
+    // SAFETY: `fd` is an `OwnedFd` moved into the `AsyncFd`, which owns it for
+    // the whole registration and closes it on drop; no other handle exists.
     unsafe { AsyncFd::register(fd) }.context("registering the gVisor listener with tokio")
 }
 
@@ -380,7 +333,7 @@ async fn accept_loop(listener: AsyncFd<OwnedFd>, state: Arc<Runtime>) -> io::Res
         }
         let mut guard = listener.readable().await?;
         loop {
-            match guard.try_io(|inner| accept_one(inner.get_ref().as_raw_fd())) {
+            match guard.try_io(|inner| accept_one(inner.get_ref())) {
                 Ok(Ok(fd)) => {
                     if let Err(err) = start_connection(fd, &state) {
                         debug!(error = %err, "refused gVisor sandbox");
@@ -396,45 +349,30 @@ async fn accept_loop(listener: AsyncFd<OwnedFd>, state: Arc<Runtime>) -> io::Res
     }
 }
 
-fn accept_one(fd: i32) -> io::Result<OwnedFd> {
-    // SAFETY: accept4 allows null address pointers; the result is checked before it is wrapped.
-    let accepted = unsafe {
-        libc::accept4(
-            fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-        )
-    };
-    if accepted < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was just returned by the kernel and checked non-negative above; nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(accepted) })
+fn accept_one(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    Ok(rustix::net::accept_with(
+        fd,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+    )?)
 }
 
-fn peer_credentials(fd: i32) -> io::Result<libc::ucred> {
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are live locals and `len` is the size of `cred`; the result is checked.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast(),
-            &mut len,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(cred)
+/// The connecting process, from `SO_PEERCRED`.
+#[derive(Debug, Clone, Copy)]
+struct Peer {
+    pid: i32,
+    uid: u32,
+}
+
+fn peer_credentials(fd: &OwnedFd) -> io::Result<Peer> {
+    let cred = rustix::net::sockopt::socket_peercred(fd)?;
+    Ok(Peer {
+        pid: rustix::process::Pid::as_raw(Some(cred.pid)),
+        uid: cred.uid.as_raw(),
+    })
 }
 
 fn start_connection(fd: OwnedFd, state: &Arc<Runtime>) -> Result<()> {
-    let peer = peer_credentials(fd.as_raw_fd()).context("reading SO_PEERCRED")?;
+    let peer = peer_credentials(&fd).context("reading SO_PEERCRED")?;
     if peer.uid != state.allowed_uid {
         warn!(
             peer_pid = peer.pid,
@@ -477,8 +415,9 @@ struct ConnectionStats {
     unknown: u64,
 }
 
-async fn handle_connection(fd: OwnedFd, peer: libc::ucred, state: Arc<Runtime>) -> Result<()> {
-    // SAFETY: the accepted descriptor is owned here and registered once.
+async fn handle_connection(fd: OwnedFd, peer: Peer, state: Arc<Runtime>) -> Result<()> {
+    // SAFETY: `fd` is the accepted connection's `OwnedFd`, moved into the
+    // `AsyncFd`, which owns it until drop; no other handle exists.
     let afd = unsafe { AsyncFd::register(fd) }.context("registering the sandbox connection")?;
     let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_packet(&afd))
         .await
@@ -813,31 +752,23 @@ impl Packet {
 async fn read_packet_into(afd: &AsyncFd<OwnedFd>, small: &mut [u8]) -> io::Result<Option<Packet>> {
     loop {
         let mut guard = afd.readable().await?;
-        match guard.try_io(|inner| recv_packet(inner.get_ref().as_raw_fd(), small)) {
+        match guard.try_io(|inner| recv_packet(inner.get_ref(), small)) {
             Ok(result) => return result,
             Err(_) => continue,
         }
     }
 }
 
-fn peek_length(fd: i32) -> io::Result<usize> {
+/// Length of the next datagram without consuming it (`MSG_PEEK | MSG_TRUNC`
+/// reports the full length even into a one-byte buffer); 0 means the peer
+/// closed the connection.
+fn peek_length(fd: &OwnedFd) -> io::Result<usize> {
     let mut byte = [0u8; 1];
-    // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
-    let length = unsafe {
-        libc::recv(
-            fd,
-            byte.as_mut_ptr().cast(),
-            byte.len(),
-            libc::MSG_PEEK | libc::MSG_TRUNC,
-        )
-    };
-    if length < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(length as usize)
+    let (_, length) = rustix::net::recv(fd, &mut byte, RecvFlags::PEEK | RecvFlags::TRUNC)?;
+    Ok(length)
 }
 
-fn recv_packet(fd: i32, small: &mut [u8]) -> io::Result<Option<Packet>> {
+fn recv_packet(fd: &OwnedFd, small: &mut [u8]) -> io::Result<Option<Packet>> {
     let length = peek_length(fd)?;
     if length == 0 {
         return Ok(None); // peer closed
@@ -846,18 +777,7 @@ fn recv_packet(fd: i32, small: &mut [u8]) -> io::Result<Option<Packet>> {
         // Consume and discard the oversized datagram so the stream stays in
         // sync; neither the header nor the payload is allocated.
         let mut discard = [0u8; 1];
-        // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
-        let consumed = unsafe {
-            libc::recv(
-                fd,
-                discard.as_mut_ptr().cast(),
-                discard.len(),
-                libc::MSG_TRUNC,
-            )
-        };
-        if consumed < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        rustix::net::recv(fd, &mut discard, RecvFlags::TRUNC)?;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -867,20 +787,12 @@ fn recv_packet(fd: i32, small: &mut [u8]) -> io::Result<Option<Packet>> {
         ));
     }
     if length <= small.len() {
-        // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
-        let read = unsafe { libc::recv(fd, small.as_mut_ptr().cast(), small.len(), 0) };
-        if read < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        return Ok(Some(Packet::Small(read as usize)));
+        let (read, _) = rustix::net::recv(fd, &mut *small, RecvFlags::empty())?;
+        return Ok(Some(Packet::Small(read)));
     }
     let mut exact = vec![0u8; length];
-    // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
-    let read = unsafe { libc::recv(fd, exact.as_mut_ptr().cast(), exact.len(), 0) };
-    if read < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    exact.truncate(read as usize);
+    let (read, _) = rustix::net::recv(fd, &mut exact[..], RecvFlags::empty())?;
+    exact.truncate(read);
     Ok(Some(Packet::Exact(exact)))
 }
 
@@ -888,19 +800,8 @@ async fn write_packet(afd: &AsyncFd<OwnedFd>, bytes: &[u8]) -> io::Result<()> {
     loop {
         let mut guard = afd.writable().await?;
         match guard.try_io(|inner| {
-            // SAFETY: the pointer and length describe a live local buffer for the whole call; the return value is checked.
-            let written = unsafe {
-                libc::send(
-                    inner.get_ref().as_raw_fd(),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                    libc::MSG_NOSIGNAL,
-                )
-            };
-            if written < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if written as usize != bytes.len() {
+            let written = rustix::net::send(inner.get_ref(), bytes, SendFlags::NOSIGNAL)?;
+            if written != bytes.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "short SOCK_SEQPACKET send",
@@ -984,7 +885,7 @@ mod tests {
         // Tests run as an unprivileged user in the VM; the default allowed
         // uid is that user, while the peer-uid test passes a different one.
         let allowed_uid = if allowed_uid == 0 {
-            unsafe { libc::geteuid() }
+            rustix::process::geteuid().as_raw()
         } else {
             allowed_uid
         };
@@ -1047,76 +948,34 @@ mod tests {
     }
 
     fn socket_raw() -> OwnedFd {
-        let fd =
-            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let timeout = libc::timeval {
-            tv_sec: 2,
-            tv_usec: 0,
-        };
-        unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                std::ptr::addr_of!(timeout).cast(),
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDTIMEO,
-                std::ptr::addr_of!(timeout).cast(),
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            );
-        }
+        use rustix::net::sockopt::{set_socket_timeout, Timeout};
+        let fd = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let timeout = Some(Duration::from_secs(2));
+        set_socket_timeout(&fd, Timeout::Recv, timeout).unwrap();
+        set_socket_timeout(&fd, Timeout::Send, timeout).unwrap();
         fd
     }
 
     fn connect(path: &Path) -> std::io::Result<OwnedFd> {
         let fd = socket_raw();
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let bytes = path.as_os_str().as_encoded_bytes();
-        for (slot, byte) in address.sun_path.iter_mut().zip(bytes.iter()) {
-            *slot = *byte as libc::c_char;
-        }
-        let result = unsafe {
-            libc::connect(
-                fd.as_raw_fd(),
-                std::ptr::addr_of!(address).cast(),
-                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        rustix::net::connect(&fd, &SocketAddrUnix::new(path)?)?;
         Ok(fd)
     }
 
     fn send(fd: &OwnedFd, bytes: &[u8]) -> std::io::Result<()> {
-        let written = unsafe {
-            libc::send(
-                fd.as_raw_fd(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if written < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        rustix::net::send(fd, bytes, SendFlags::NOSIGNAL)?;
         Ok(())
     }
 
     fn recv(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read =
-            unsafe { libc::recv(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        if read < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(read as usize)
+        let (read, _) = rustix::net::recv(fd, buffer, RecvFlags::empty())?;
+        Ok(read)
     }
 
     fn handshake(path: &Path) -> bool {
@@ -1225,7 +1084,7 @@ mod tests {
 
     #[test]
     fn peer_uid_is_checked() {
-        let current = unsafe { libc::geteuid() };
+        let current = rustix::process::geteuid().as_raw();
         let harness = harness(8, current.wrapping_add(1));
         let harness = with_listener(harness, |_, path| {
             assert!(!handshake(&path));

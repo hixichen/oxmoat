@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use aya::Btf;
 use aya_obj::btf::BtfKind;
@@ -155,7 +155,7 @@ pub fn attach(
             btf_id,
             btf_fd.as_ref().map(AsRawFd::as_raw_fd),
         ) {
-            Ok(program_fd) => match attach_raw(program_fd.as_raw_fd()) {
+            Ok(program_fd) => match crate::bpf_sys::attach_raw(program_fd.as_raw_fd()) {
                 Ok(link) => {
                     tracing::info!(program, function, "fmod_ret attached");
                     attached.programs.push(program_fd);
@@ -261,14 +261,7 @@ fn self_map_fds() -> io::Result<HashMap<String, LiveMap>> {
         let Ok(fd) = name.parse::<RawFd>() else {
             continue;
         };
-        // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-        let mut info = unsafe { std::mem::zeroed::<bpf_map_info>() };
-        // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-        let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
-        attr.info.bpf_fd = fd as u32;
-        attr.info.info_len = size_of::<bpf_map_info>() as u32;
-        attr.info.info = (&mut info as *mut bpf_map_info).cast::<u64>() as u64;
-        if bpf_call(bpf_cmd::BPF_OBJ_GET_INFO_BY_FD, &mut attr).is_ok() {
+        if let Some(info) = crate::bpf_sys::object_info::<bpf_map_info>(fd) {
             let name: String = info
                 .name
                 .iter()
@@ -291,13 +284,10 @@ fn self_map_fds() -> io::Result<HashMap<String, LiveMap>> {
 }
 
 fn load_btf(bytes: &[u8]) -> io::Result<OwnedFd> {
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
+    let mut attr: bpf_attr = crate::bpf_sys::zeroed();
     attr.__bindgen_anon_7.btf = bytes.as_ptr().cast::<u8>() as u64;
     attr.__bindgen_anon_7.btf_size = bytes.len() as u32;
-    let fd = bpf_call(bpf_cmd::BPF_BTF_LOAD, &mut attr)?;
-    // SAFETY: `fd` is a fresh descriptor returned by the kernel.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    crate::bpf_sys::bpf_fd(bpf_cmd::BPF_BTF_LOAD, &mut attr)
 }
 
 fn load_program(
@@ -310,8 +300,7 @@ fn load_program(
         CString::new(license).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let func_info = function.func_info.func_info_bytes();
     let line_info = function.line_info.line_info_bytes();
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
+    let mut attr: bpf_attr = crate::bpf_sys::zeroed();
     {
         attr.__bindgen_anon_3.prog_type = BPF_PROG_TYPE_TRACING as u32;
         attr.__bindgen_anon_3.insn_cnt = function.instructions.len() as u32;
@@ -332,43 +321,9 @@ fn load_program(
                 attr.__bindgen_anon_3.line_info_cnt = function.line_info.len() as u32;
             }
         }
-        let name = truncate_name(&function.name);
-        for (index, byte) in name.bytes().enumerate().take(15) {
-            // SAFETY: `prog_name` is a 16-byte array inside the union member.
-            unsafe {
-                attr.__bindgen_anon_3.prog_name[index] = byte as core::ffi::c_char;
-            }
-        }
+        crate::bpf_sys::set_prog_name(&mut attr, &truncate_name(&function.name));
     }
-    let fd = bpf_call(bpf_cmd::BPF_PROG_LOAD, &mut attr)?;
-    // SAFETY: `fd` is a fresh descriptor returned by the kernel.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn attach_raw(prog_fd: RawFd) -> io::Result<OwnedFd> {
-    let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
-    attr.raw_tracepoint.name = 0;
-    attr.raw_tracepoint.prog_fd = prog_fd as u32;
-    let fd = bpf_call(bpf_cmd::BPF_RAW_TRACEPOINT_OPEN, &mut attr)?;
-    // SAFETY: `fd` is a fresh link descriptor returned by the kernel.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn bpf_call(cmd: bpf_cmd, attr: &mut bpf_attr) -> io::Result<i32> {
-    // SAFETY: `attr` is a valid `bpf_attr` for the duration of the syscall.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            cmd as u32,
-            attr as *mut bpf_attr,
-            size_of::<bpf_attr>(),
-        )
-    };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(i32::try_from(ret).unwrap_or(i32::MAX))
-    }
+    crate::bpf_sys::bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr)
 }
 
 /// One fmod_ret program's verifier result for `doctor --load-all`.
@@ -523,15 +478,7 @@ pub fn verify(btf: &Btf, caps: &Capabilities) -> Vec<VerifyReport> {
 }
 
 fn program_info(fd: RawFd) -> Option<aya_obj::generated::bpf_prog_info> {
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut info = unsafe { std::mem::zeroed::<aya_obj::generated::bpf_prog_info>() };
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
-    attr.info.bpf_fd = fd as u32;
-    attr.info.info_len = size_of::<aya_obj::generated::bpf_prog_info>() as u32;
-    attr.info.info = (&mut info as *mut aya_obj::generated::bpf_prog_info).cast::<u64>() as u64;
-    bpf_call(bpf_cmd::BPF_OBJ_GET_INFO_BY_FD, &mut attr).ok()?;
-    Some(info)
+    crate::bpf_sys::object_info(fd)
 }
 
 #[cfg(test)]

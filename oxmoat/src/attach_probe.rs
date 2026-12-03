@@ -12,8 +12,8 @@
 //! alternative (discovering it at first enforcement) is worse.
 
 use std::io;
-use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use aya::Btf;
 use aya_obj::btf::BtfKind;
@@ -88,7 +88,7 @@ fn probe_rung(btf: &Btf, rung: Rung) -> AttachAttempt {
         Ok(fd) => fd,
         Err(err) => return AttachAttempt::failed(format!("load failed: {err}")),
     };
-    match attach_raw(program.as_raw_fd()) {
+    match crate::bpf_sys::attach_raw(program.as_raw_fd()) {
         Ok(link) => {
             // Detach before returning: dropping the link closes the raw
             // tracepoint and the program fd unloads the program.
@@ -111,8 +111,7 @@ const EXIT: u8 = 0x95;
 
 /// Build `r0 = 0; exit` with `dst`/`src`/`off` zeroed.
 fn trivial_instructions() -> [bpf_insn; 2] {
-    // SAFETY: `bpf_insn` is a plain C struct of integers.
-    let mut instructions = [unsafe { std::mem::zeroed::<bpf_insn>() }; 2];
+    let mut instructions: [bpf_insn; 2] = [crate::bpf_sys::zeroed(); 2];
     instructions[0].code = MOV64_IMM;
     instructions[0].imm = 0;
     instructions[1].code = EXIT;
@@ -128,51 +127,15 @@ fn load_trivial(
     let mut instructions = trivial_instructions();
     // `LICENSE` is a static NUL-terminated string valid for the syscall.
     static LICENSE: &[u8] = b"GPL\0";
-    // SAFETY: a plain C struct/union of integers; all-zero bytes are a valid value and give the zeroed padding the kernel ABI requires.
-    let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
-    {
-        // SAFETY: the union is zero-initialized and the program-load member is
-        // the one `BPF_PROG_LOAD` reads.
-        let load = unsafe { &mut attr.__bindgen_anon_3 };
-        load.prog_type = program_type;
-        load.insn_cnt = u32::try_from(instructions.len()).unwrap_or(0);
-        load.insns = instructions.as_mut_ptr().cast::<u8>() as u64;
-        load.license = LICENSE.as_ptr() as u64;
-        load.expected_attach_type = expected_attach_type;
-        load.attach_btf_id = attach_btf_id;
-        for (index, byte) in name.bytes().enumerate().take(15) {
-            load.prog_name[index] = byte as core::ffi::c_char;
-        }
-    }
-    let fd = bpf_call(bpf_cmd::BPF_PROG_LOAD, &mut attr)?;
-    // SAFETY: `fd` is a fresh descriptor returned by the kernel.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn attach_raw(prog_fd: RawFd) -> io::Result<OwnedFd> {
-    let mut attr = unsafe { std::mem::zeroed::<bpf_attr>() };
-    attr.raw_tracepoint.name = 0;
-    attr.raw_tracepoint.prog_fd = prog_fd as u32;
-    let fd = bpf_call(bpf_cmd::BPF_RAW_TRACEPOINT_OPEN, &mut attr)?;
-    // SAFETY: `fd` is a fresh link descriptor returned by the kernel.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn bpf_call(cmd: bpf_cmd, attr: &mut bpf_attr) -> io::Result<i32> {
-    // SAFETY: `attr` is a valid `bpf_attr` for the duration of the syscall.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            cmd as u32,
-            attr as *mut bpf_attr,
-            size_of::<bpf_attr>(),
-        )
-    };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(i32::try_from(ret).unwrap_or(i32::MAX))
-    }
+    let mut attr: bpf_attr = crate::bpf_sys::zeroed();
+    attr.__bindgen_anon_3.prog_type = program_type;
+    attr.__bindgen_anon_3.insn_cnt = u32::try_from(instructions.len()).unwrap_or(0);
+    attr.__bindgen_anon_3.insns = instructions.as_mut_ptr().cast::<u8>() as u64;
+    attr.__bindgen_anon_3.license = LICENSE.as_ptr() as u64;
+    attr.__bindgen_anon_3.expected_attach_type = expected_attach_type;
+    attr.__bindgen_anon_3.attach_btf_id = attach_btf_id;
+    crate::bpf_sys::set_prog_name(&mut attr, name);
+    crate::bpf_sys::bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr)
 }
 
 #[cfg(test)]

@@ -193,6 +193,7 @@ impl FileWatch {
                                 watch_flags::REQUIRE_EXE
                             },
                         action: rule.action,
+                        _pad: 0,
                         policy_bits: rule.policy_bits,
                     },
                 );

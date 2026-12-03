@@ -1,6 +1,7 @@
 //! Platform-independent oxmoat logic: policy, decoding, detection, cgroup
 //! parsing, and syscall tables. This crate has no `aya` and no `procfs`, so it
 //! builds and tests on macOS and Linux alike.
+#![forbid(unsafe_code)]
 
 pub mod audit;
 pub mod baseline;

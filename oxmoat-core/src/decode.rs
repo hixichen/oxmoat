@@ -108,7 +108,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, DecodeError> {
     }
 }
 
-fn read<T: Copy>(bytes: &[u8]) -> Result<T, DecodeError> {
+fn read<T: oxmoat_common::Plain>(bytes: &[u8]) -> Result<T, DecodeError> {
     read_struct(bytes).ok_or_else(|| short(bytes.len(), size_of::<T>()))
 }
 
@@ -371,6 +371,7 @@ mod tests {
             rule: 7,
             addr: [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             _pad2: [0; 4],
+            _pad3: [0; 4],
         };
         match decode(as_bytes(&egress)).unwrap() {
             Decoded::Egress(decoded) => {

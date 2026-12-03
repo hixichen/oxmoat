@@ -74,6 +74,13 @@ run_agent() { # run_agent <mode> <event-log>
   exit 1
 }
 
+# One plain line per compat event (CI annotations drop JSON lines).
+compat_summary() {
+  jq -r 'select(.kind == "compat_syscall") | "  compat: nr=\(.syscall_nr) action=\(.action) rule=\(.rule // "-") mode=\(.mode // "-") pid=\(.process.pid // "-")"' \
+    "$1" 2>/dev/null | head -20 >&2 || true
+  echo "  ($(jq -c 'select(.kind == "compat_syscall")' "$1" 2>/dev/null | wc -l) compat events, $(wc -l <"$1") events total)" >&2
+}
+
 stop_agent() {
   kill -INT "$AGENT" 2>/dev/null || true
   wait "$AGENT" 2>/dev/null || true
@@ -92,9 +99,12 @@ case "$status" in
   *) echo "FAIL: ia32 helper status $status (expected SIGKILL=137); see $WORK/agent-enforce.log" >&2
      exit 1 ;;
 esac
-if ! jq -e 'select(.kind == "compat_syscall" and .syscall_nr == 26
-      and .action == "killed")' "$WORK/enforce.jsonl" >/dev/null 2>&1; then
-  echo "FAIL: no compat_syscall event with action killed in enforce mode" >&2
+# The guard kills on the task's FIRST compat syscall: for a static -m32 binary
+# that is a startup call (brk, set_thread_area, ...), never ptrace (26).
+if ! jq -e 'select(.kind == "compat_syscall" and .action == "killed"
+      and .rule == "builtin-no-32bit")' "$WORK/enforce.jsonl" >/dev/null 2>&1; then
+  echo "FAIL: no compat_syscall event with action killed in enforce mode; recorded:" >&2
+  compat_summary "$WORK/enforce.jsonl"
   exit 1
 fi
 
@@ -111,7 +121,8 @@ esac
 if ! jq -e 'select(.kind == "compat_syscall" and .syscall_nr == 26
       and .rule == "builtin-no-32bit" and .mode == "audit")' \
     "$WORK/audit.jsonl" >/dev/null 2>&1; then
-  echo "FAIL: no compat_syscall alert for raw nr 26 in audit mode" >&2
+  echo "FAIL: no compat_syscall alert for raw nr 26 in audit mode; recorded:" >&2
+  compat_summary "$WORK/audit.jsonl"
   exit 1
 fi
 

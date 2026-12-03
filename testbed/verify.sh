@@ -6,7 +6,7 @@
 #   testbed/verify.sh --quick         # skip the two vm-test suites
 #   testbed/verify.sh --from-mac --quick
 #
-# Steps: fmt -> clippy -> cargo test -> release build -> static build ->
+# Steps: fmt -> clippy -> doc-check -> cargo test -> release build -> static build ->
 # helm lint + render-vs-golden diff -> doctor --load-all -> vm-test (release)
 # -> vm-test (static) -> leak check. Prints a PASS/FAIL table and exits
 # non-zero if any step failed. Per-step logs stay under /tmp/oxmoat-verify-*.
@@ -151,6 +151,7 @@ obs_check() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/obs-check.sh; }
 
 run_step fmt fmt
 run_step clippy clippy
+run_step doc-check testbed/doc-check.sh
 run_step test tests
 run_step release-build release_build
 run_step static-build static_build

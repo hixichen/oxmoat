@@ -245,3 +245,38 @@ fn audit_report_aggregates_would_block_events() {
     assert!(text.contains("would_block=2"), "{text}");
     assert!(text.contains("exes=2"), "{text}");
 }
+
+#[test]
+fn gvisor_config_prints_pod_init_json() {
+    if !binary_available() {
+        return;
+    }
+    let output = run(&["gvisor", "config", "--socket", "/run/oxmoat/gvisor.sock"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(document["trace_session"]["name"], "Default");
+    assert_eq!(
+        document["trace_session"]["sinks"][0]["config"]["endpoint"],
+        "/run/oxmoat/gvisor.sock"
+    );
+    assert_eq!(document["trace_session"]["sinks"][0]["name"], "remote");
+    assert!(document["trace_session"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|point| point["name"] == "syscall/openat/enter"));
+}
+
+#[test]
+fn gvisor_config_rejects_a_missing_point_file() {
+    if !binary_available() {
+        return;
+    }
+    let output = run(&["gvisor", "config", "--points", "/nonexistent/points.json"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("point list"),
+        "{}",
+        stderr(&output)
+    );
+}

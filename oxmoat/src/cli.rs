@@ -77,8 +77,26 @@ enum Command {
         #[command(subcommand)]
         command: SelftestCommand,
     },
+    /// gVisor seccheck helpers (DESIGN §26).
+    Gvisor {
+        #[command(subcommand)]
+        command: GvisorCommand,
+    },
     /// Print the version.
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum GvisorCommand {
+    /// Print the sandbox-side pod-init JSON for the remote sink.
+    Config {
+        /// Oxmoat listener socket.
+        #[arg(long, value_name = "PATH", default_value = "/run/oxmoat/gvisor.sock")]
+        socket: PathBuf,
+        /// `default`, `all`, or a JSON file with a points array.
+        #[arg(long, value_name = "SELECTION", default_value = "default")]
+        points: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -149,6 +167,19 @@ struct RunArgs {
     /// resolution instead of `/sys/kernel/btf/vmlinux` (BTFHub layout).
     #[arg(long, value_name = "FILE")]
     btf: Option<PathBuf>,
+    /// Listen for gVisor sandboxes on this SOCK_SEQPACKET socket (DESIGN §26).
+    /// Presence enables the source; `off` disables a configured listener.
+    #[arg(long, value_name = "PATH")]
+    gvisor_socket: Option<PathBuf>,
+    /// Only accept this peer uid on the gVisor socket (default 0).
+    #[arg(long, value_name = "UID")]
+    gvisor_uid: Option<u32>,
+    /// Group owner of the gVisor socket.
+    #[arg(long, value_name = "GID")]
+    gvisor_gid: Option<u32>,
+    /// Maximum concurrent gVisor sandbox connections.
+    #[arg(long, value_name = "N")]
+    gvisor_max_connections: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -267,6 +298,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Ports { json } => ports_command(json),
         Command::Audit { command } => audit_command(command),
         Command::Selftest { command } => selftest_command(command),
+        Command::Gvisor { command } => gvisor_command(command),
         Command::Version => {
             println!("oxmoat {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -305,6 +337,10 @@ fn run_agent(args: Box<RunArgs>) -> Result<()> {
             &args.listen,
             args.stats_interval,
             args.ringbuf_size,
+            &args.gvisor_socket,
+            args.gvisor_uid,
+            args.gvisor_gid,
+            args.gvisor_max_connections,
         );
         anyhow::bail!(
             "`oxmoat run` requires Linux; this build targets {}",
@@ -331,6 +367,8 @@ pub struct RunSettings {
     pub btf: Option<PathBuf>,
     /// Cgroup egress/device rules (DESIGN §24.3).
     pub cgroup: oxmoat_core::cgroup::CompiledCgroup,
+    /// gVisor remote-sink listener (DESIGN §26); `None` = source disabled.
+    pub gvisor: Option<crate::gvisor::GvisorConfig>,
 }
 
 /// Baseline detect/learn configuration resolved from the CLI.
@@ -466,6 +504,35 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
         .map(|config| oxmoat_core::cgroup::compile(&config.egress, &config.devices))
         .transpose()?
         .unwrap_or_default();
+    let mut gvisor = config
+        .as_ref()
+        .map(|config| config.gvisor.clone())
+        .unwrap_or_default();
+    if let Some(path) = &args.gvisor_socket {
+        if path.as_os_str() == "off" {
+            gvisor.enabled = false;
+        } else {
+            gvisor.enabled = true;
+            gvisor.socket = path.clone();
+        }
+    }
+    if let Some(uid) = args.gvisor_uid {
+        gvisor.allowed_uid = uid;
+    }
+    if let Some(gid) = args.gvisor_gid {
+        gvisor.socket_gid = gid;
+    }
+    if let Some(max) = args.gvisor_max_connections {
+        gvisor.max_connections = max;
+    }
+    if gvisor.enabled {
+        if !gvisor.socket.is_absolute() {
+            anyhow::bail!("the gVisor socket path must be absolute");
+        }
+        if !(1..=4096).contains(&gvisor.max_connections) {
+            anyhow::bail!("--gvisor-max-connections must be between 1 and 4096");
+        }
+    }
     let settings = RunSettings {
         event_format,
         listen: args
@@ -501,6 +568,12 @@ fn build_run(args: &RunArgs) -> Result<(oxmoat_core::policy::CompiledPolicy, Run
         },
         btf: args.btf.clone(),
         cgroup,
+        gvisor: gvisor.enabled.then(|| crate::gvisor::GvisorConfig {
+            socket: gvisor.socket.clone(),
+            allowed_uid: gvisor.allowed_uid,
+            socket_gid: gvisor.socket_gid,
+            max_connections: gvisor.max_connections as usize,
+        }),
     };
     tracing::info!(
         event_format = %settings.event_format,
@@ -589,6 +662,19 @@ fn selftest_command(command: SelftestCommand) -> Result<()> {
             "`oxmoat selftest` requires Linux; this build targets {}",
             std::env::consts::OS
         )
+    }
+}
+
+fn gvisor_command(command: GvisorCommand) -> Result<()> {
+    match command {
+        GvisorCommand::Config { socket, points } => {
+            let points = oxmoat_core::gvisor::config::Points::parse(&points)
+                .map_err(|err| anyhow::anyhow!(err))?;
+            let document = oxmoat_core::gvisor::config::render(&socket, &points)
+                .map_err(|err| anyhow::anyhow!(err))?;
+            println!("{document}");
+            Ok(())
+        }
     }
 }
 

@@ -270,6 +270,20 @@ pub fn doctor(policy: Option<CompiledPolicy>, load_all: bool, json: bool) -> Res
         let status = if line.supported { "[ok]  " } else { "[warn]" };
         println!("{status} {:<20} {}", line.name, line.detail);
     }
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let socket = oxmoat_core::gvisor::config::DEFAULT_SOCKET;
+        let detail = match fs::symlink_metadata(socket) {
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                format!("listener socket present at {socket}")
+            }
+            Ok(_) => format!("{socket} exists but is not a Unix socket"),
+            Err(_) => {
+                format!("remote sink v1; no listener at {socket} (start with --gvisor-socket)")
+            }
+        };
+        println!("[ok]   {:<20} {detail}", "gvisor");
+    }
 
     let compiled = match policy {
         Some(policy) => policy,

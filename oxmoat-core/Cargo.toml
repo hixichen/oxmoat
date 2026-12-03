@@ -10,11 +10,16 @@ aya-obj.workspace = true
 globset.workspace = true
 object.workspace = true
 oxmoat-common.workspace = true
+prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
 
 [dev-dependencies]
 globset.workspace = true

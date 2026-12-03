@@ -43,6 +43,12 @@ pub enum EventKind {
     Egress,
     /// M12: sampled cgroup device-access decision (DESIGN §24.3).
     Device,
+    /// M14: a gVisor sandbox started (DESIGN §26).
+    Container,
+    /// M14: a gVisor process lifecycle point (clone/fork, DESIGN §26).
+    Process,
+    /// M14: a gVisor network operation (DESIGN §26).
+    Network,
 }
 
 /// Whether the kernel observed or denied the operation.
@@ -206,6 +212,31 @@ pub struct NetInfo {
     pub port: u16,
 }
 
+/// gVisor seccheck provenance (DESIGN §26). The sandbox is the source of these
+/// events, not the host kernel; the context fields are the ones gVisor sends in
+/// `gvisor.common.ContextData`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GvisorInfo {
+    /// gVisor point name, e.g. `syscall/openat/enter`.
+    pub point: String,
+    /// Raw `MessageType` value from the wire header.
+    pub message_type: u16,
+    pub thread_id: i32,
+    /// CLOCK_REALTIME start time of the thread, in nanoseconds.
+    pub thread_start_time_ns: i64,
+    pub group_id: i32,
+    /// CLOCK_REALTIME start time of the thread group, in nanoseconds.
+    pub group_start_time_ns: i64,
+    pub cwd: String,
+    /// Effective uid from the sandbox credentials (the `uid`/`gid` fields of
+    /// `process` carry the real ids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub euid: Option<u32>,
+    /// The task originated from `runsc exec` / `kubectl exec`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_exec_session: bool,
+}
+
 /// One cgroup device-access decision (DESIGN §24.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -335,6 +366,9 @@ pub struct Event {
     /// Target of a sampled cgroup device decision (DESIGN §24.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceInfo>,
+    /// gVisor seccheck provenance (DESIGN §26); absent for host-kernel events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gvisor: Option<GvisorInfo>,
 }
 
 impl Event {
@@ -383,8 +417,27 @@ impl Event {
             reason: None,
             net: None,
             device: None,
+            gvisor: None,
         }
     }
+
+    /// Same as [`Event::new`] with the timestamp taken from a gVisor point
+    /// (`ContextData.time_ns`, CLOCK_REALTIME nanoseconds).
+    #[must_use]
+    pub fn new_at_nanos(kind: EventKind, host: &str, process: Process, time_ns: i64) -> Self {
+        let mut event = Self::new(kind, host, process);
+        event.ts = format_timestamp_nanos(time_ns);
+        event
+    }
+}
+
+/// Format a CLOCK_REALTIME nanosecond count as RFC 3339 UTC with millisecond
+/// precision (the event schema's timestamp).
+#[must_use]
+pub fn format_timestamp_nanos(time_ns: i64) -> String {
+    let secs = time_ns.div_euclid(1_000_000_000);
+    let millis = (time_ns.rem_euclid(1_000_000_000) / 1_000_000) as u32;
+    format_timestamp_secs(secs, millis)
 }
 
 /// Whether an observed record should carry `would_block: true`.

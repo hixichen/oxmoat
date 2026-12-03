@@ -60,5 +60,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "gvisor_wire"
+path = "fuzz_targets/gvisor_wire.rs"
+test = false
+doc = false
+bench = false
+
 # Keep the fuzz crate out of the agent workspace.
 [workspace]

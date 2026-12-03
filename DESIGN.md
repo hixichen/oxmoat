@@ -57,6 +57,7 @@ types, and first-class BPF-LSM support, which is the backbone of enforcement (G2
 | Process / proc parsing | `procfs` (Linux only) |
 | Syscall names | static table generated per arch in `oxmoat-core` (no runtime dep) |
 | BTF parsing | `aya-obj` (validated pure-Rust BTF parser); `object` for its endianness type |
+| gVisor seccheck protobuf (M14) | `prost` (decode); `protox` + `prost-build` build-dependencies compile the vendored `.proto` files without a system `protoc` |
 | Testing | built-in `#[test]`, `insta` (snapshot) optional, `tempfile` |
 
 ### Build tooling
@@ -84,7 +85,9 @@ oxmoat/
 │   ├── src/exec.rs            # G6 + process lifecycle
 │   ├── src/helpers.rs         # task/cgroup/ns readers
 │   └── src/vmlinux.rs         # aya-tool generated
+├── third_party/gvisor/        # pinned seccheck .proto files + Apache-2.0 LICENSE (M14)
 ├── oxmoat-core/               # PLATFORM-INDEPENDENT logic; builds & tests on macOS/Linux
+│   ├── src/gvisor/            # wire decode, point→event map, user-space eval, config generator
 │   ├── src/policy/            # policy schema, parsing, validation, compilation to map entries
 │   ├── src/event.rs           # decoded, enriched, serializable event model
 │   ├── src/decode.rs          # bytes (oxmoat-common structs) -> event
@@ -99,6 +102,7 @@ oxmoat/
 │   └── src/
 │       ├── main.rs            # clap CLI
 │       ├── loader.rs          # load/attach programs, populate maps from compiled policy
+│       ├── gvisor.rs          # gVisor SOCK_SEQPACKET listener -> core::gvisor -> sinks
 │       ├── events.rs          # ring buffer readers -> core::decode -> detectors -> sinks
 │       ├── enrich.rs          # pid -> comm/exe/cmdline/container/pod cache
 │       ├── fswatch.rs         # resolve watched paths to (dev, ino), rescan on change
@@ -522,10 +526,13 @@ Kernel-backed events also carry `"source": "lsm" | "fentry" | "kprobe" | "tracep
 ```
 oxmoat run     --policy policies/default.yaml [--mode audit|enforce]
                [--listen 127.0.0.1:9464|off] [--stats-interval 60]
+               [--gvisor-socket PATH] [--gvisor-uid UID] [--gvisor-gid GID]
+               [--gvisor-max-connections N]
 oxmoat doctor [--policy <file>]   # kernel features: BTF, LSM, ringbuf, override_return, libpam path
 oxmoat doctor --load-all [--json] # load every program variant, print verifier statistics
 oxmoat policy check <file>        # validate + print compiled summary (works on any OS)
 oxmoat policy compile <file>      # dump compiled map entries as JSON (works on any OS)
+oxmoat gvisor config [--socket PATH] [--points default|all|FILE]  # pod-init JSON (any OS)
 oxmoat version
 ```
 `policy check/compile` must work on macOS too (only uses `oxmoat-core`).
@@ -635,7 +642,7 @@ Every feature ships with tests at **every layer that applies**, listed in
 `testbed/TEST-MATRIX.md` (feature → test IDs). A feature without a matrix row is not done;
 `testbed/check-matrix.sh` fails CI if a `DESIGN.md` feature ID has no test ID.
 
-Feature IDs: G1 G2 G3 G4 G5 G6 C1 C2 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 (checked by `testbed/check-matrix.sh`).
+Feature IDs: G1 G2 G3 G4 G5 G6 C1 C2 E1 P1 P2 H1 D1 A1 R1 S1 F1 M1 D2 X1 N1 V1 (checked by `testbed/check-matrix.sh`).
 
 | Layer | What | Tooling | Gate |
 |---|---|---|---|
@@ -734,6 +741,15 @@ absence of collateral blocks; `verify.sh` runs the whole table with both binarie
     v1.4.0 headers, per-arch reference `vmlinux.h`, ABI drift test, build/CI/container
     clang+bpftool prerequisites. `fmod_ret` shells stay in Rust (§25). Numbers: §25.5,
     §19.1, MEMORY.md.
+16. **M14 gVisor runtime monitoring source (done)**: the seccheck `remote`
+    sink consumer (§26). Pinned protobuf schemas vendored and compiled by
+    `protox`/`prost-build` (no `protoc`); pure decode, point→event mapping and
+    user-space policy evaluation in `oxmoat-core::gvisor`; a bounded
+    `SOCK_SEQPACKET` listener with `SO_PEERCRED`, handshake, drop/unknown/
+    oversize accounting and clean shutdown in `oxmoat/src/gvisor.rs`;
+    `oxmoat gvisor config` pod-init generator; deploy recipes and Helm
+    `gvisor.enabled`; `/readyz`/doctor/log/metrics; L1/L2/L3/L4/L5/L6/L8 tests
+    including a real pinned `runsc` scenario.
 
 ---
 
@@ -1749,3 +1765,183 @@ transports are C CO-RE (`file.bpf.c`, `syscall.bpf.c`); `TpOffsets.sys_enter_id`
 `sys_enter_args` are gone. §24.5 records the next trigger: moving the fmod_ret shells
 themselves to C requires a raw-loader path for `BPF_MODIFY_RETURN` in C; that is a
 separate change because it needs its own matrix run.
+
+## 26. gVisor runtime monitoring source (M14)
+
+### 26.1 Why a separate source is required
+
+Inside a gVisor (`runsc`) sandbox the application's syscalls are served by the
+Sentry, a user-space kernel. The host kernel therefore sees only the Sentry's
+own syscalls and memory management; it never sees the workload's `execve`,
+`openat`, `connect` or `ptrace`. Falco's gVisor integration solves this by
+acting as the consumer of gVisor's seccheck `remote` sink. Oxmoat does the
+same: the sandbox serialises trace points as protobuf and sends them over an
+`AF_UNIX` `SOCK_SEQPACKET` socket to the agent (upstream protocol at gVisor
+commit `e0ce3210eb4f47d19da88343562ba9f2d238fc69`, `pkg/sentry/seccheck/`).
+
+This source is additive. eBPF remains authoritative for host and non-gVisor
+container activity; gVisor events carry `source: "gvisor"` and the same
+enriched event schema, policy rule names, detectors and sinks.
+
+### 26.2 Wire protocol and listener
+
+- The **sandbox is the client**; Oxmoat binds and listens. One connection per
+  sandbox, many sandboxes per node, `SOCK_SEQPACKET` so one datagram is one
+  message.
+- Handshake: the first datagram is a bare `gvisor.common.Handshake` protobuf.
+  Oxmoat accepts version `1` (`wire.CurrentVersion`), replies
+  `Handshake{version:1}` (the only write the monitor makes), and closes any
+  other version with a WARN carrying the peer pid/uid. A connected sandbox
+  that does not handshake within 5 s is closed.
+- Every later datagram starts with the native-endian header
+  `{u16 header_size, u16 message_type, u32 dropped_count}`. The payload begins
+  at `header_size` (which may grow), so Oxmoat honours it and rejects a
+  declared size `< 8` or `> datagram length`. A datagram shorter than the
+  header, a protobuf that does not decode, an unknown `message_type` and a
+  datagram larger than 1 MiB are **counted and skipped**; none closes the
+  connection or stops the listener. `dropped_count` is cumulative and wraps
+  at `u32`; the agent exports the wrapping delta as a metric (the first
+  datagram's value counts the drops that happened before it).
+- Security (the Sentry is explicitly untrusted): `SO_PEERCRED` is checked
+  before the handshake; the default accepted uid is 0 (configurable), the
+  socket is `0660 root:<gid>`, the directory `0750`, and a stale socket is
+  removed only when it is a socket that refuses a connection. A regular file
+  or symlink at the path is refused. Concurrent connections are bounded
+  (`maxConnections`, default 256, 1..4096); one tokio task per connection on
+  the existing `current_thread` runtime; each connection reuses a 16 KiB
+  buffer and allocates an exact-size temporary only for a larger message.
+  A slow or malicious sandbox can therefore never block the eBPF event pump,
+  the HTTP endpoint, or grow memory without bound. Shutdown removes the
+  socket.
+
+### 26.3 Protobuf without `protoc`
+
+The four schema files (`common.proto`, `container.proto`, `sentry.proto`,
+`syscall.proto`) are vendored verbatim under
+`third_party/gvisor/pkg/sentry/seccheck/points/` with gVisor's Apache-2.0
+`LICENSE` and a README naming the pinned commit. `oxmoat-core/build.rs`
+compiles them with **`protox`** (a pure-Rust protobuf compiler) and
+`prost-build`, then `include!`s the generated modules. No system `protoc`,
+no network access at build time, and the static musl/CI builds are unchanged
+apart from the `prost` dependency. Decoding and event mapping live in
+`oxmoat-core::gvisor` and are pure (no I/O), so they test on macOS.
+
+### 26.4 Point mapping
+
+| gVisor point / message type | Oxmoat event |
+|---|---|
+| `container/start` (`Start`) | `container` (`op: start`, id, cwd, args/env counts) |
+| `sentry/clone`, `syscall/clone`, `syscall/fork` | `process` (`op: clone`/`fork`; created ids) |
+| `sentry/execve` (`ExecveInfo`; gVisor's actual point name), `syscall/execve` (`Execve`) | `exec` (binary path, argv, `exec_session_id` from `is_exec_session`) |
+| `sentry/task_exit`, `sentry/exit_notify_parent` | `exit` (status) |
+| `syscall/open`, `syscall/openat`, `syscall/creat` (`Open`) | `file` (resolved path, op from flags, `fd_path`) |
+| `syscall/connect`, `bind`, `listen`, `accept`, `socket`, `socketpair` | `network` (family, address, port, socket type) |
+| `syscall/ptrace`, `chroot`, `setid`, `setresid`, `prlimit64` | `syscall` (name + decoded args/detail) |
+| `syscall/mmap` with `PROT_EXEC`; `sentry/mmap` | `syscall: mmap` (path/args; non-exec mmap is ignored) |
+| raw syscall, close/read/write/chdir/pipe/fcntl/dup/signalfd/eventfd/inotify/timerfd | `syscall` with the table name |
+
+`ContextData` supplies pid (`thread_group_id`), tid (`thread_id`), parent tgid,
+`process_name` as `comm`, cwd, real uid/gid, effective uid, thread/group start
+times and `is_exec_session`; the executable path is joined from the sandbox's
+`sentry/execve`/`syscall/execve` stream keyed by `(container_id, tgid)` so
+syscall points can be matched against `match_exe` rules. Relative `openat`
+paths resolve against `fd_path` (dirfd) or `cwd`, lexically. Timestamps come
+from `ContextData.time_ns`. Container id → `container.id` with
+`runtime: gvisor`. The provenance fields live under `gvisor` in both event
+formats; the Tetragon subset uses `process_exec`/`process_exit`/
+`process_kprobe` with `function_name` = the gVisor point name.
+
+### 26.5 Policy evaluation and enforcement semantics
+
+gVisor points arrive **after** the Sentry served the operation; the remote sink
+cannot veto it. Oxmoat therefore evaluates the same compiled policy (native
+or Tetragon-translated) in user space:
+
+- file rules: path globs, `exclude_paths`, ops mask, `allow_exe`/`match_exe`
+  (only when the executable is known from the sandbox exec stream);
+- container path rules: prefix + ops, only for events that carry a container
+  id;
+- syscall rules: name + scope (`containers` vs `host`), including `execve`;
+- `containerExec` (binaries, exclusions, ignored parents);
+- detectors: container escape (namespace/mount/host-path signals on the
+  sandbox syscall and path), process drift (the exec identity against the
+  configured baseline, deduplicated) and the sensitive-file-read rule
+  severities already in the policy.
+
+Rule names, owner/runbook, severity and policy attribution are identical to
+kernel events. Because enforcement is impossible through this source, a
+matching `block`/`kill` rule is recorded as `mode: audit`, `action:
+observed`, `would_block: true`, `reason: gvisor_async`,
+`enforce_method: gvisor_async`; an `observe` rule records the match normally.
+Real blocking inside a gVisor sandbox needs gVisor's own seccomp/`runsc`
+options — Oxmoat alarms on the async trace.
+
+### 26.6 Config generator and deployment
+
+`oxmoat gvisor config [--socket PATH] [--points default|all|<file>]` prints the
+pod-init JSON (gVisor's `--pod-init-config`). `default` enables every point the
+mapper understands; `all` adds the high-volume syscalls; `<file>` is a JSON
+array of point names (or `{"points":[...]}`). All context fields are requested
+on every point; `fd_path`/`env` are optional fields where the schema has them.
+A golden file (`oxmoat-core/tests/golden/gvisor-pod-init.json`) pins the output.
+Deployment recipes live under `deploy/gvisor/`:
+
+1. Docker/podman: `runsc install --runtime=runsc-oxmoat --
+   --pod-init-config=/etc/oxmoat/gvisor-pod-init.json`, socket directory
+   mounted into the agent.
+2. containerd/Kubernetes: `runsc.toml` `pod-init-config` + a `RuntimeClass`
+   named `gvisor`; the DaemonSet mounts `/run/oxmoat` (DirectoryOrCreate) so
+   the agent can bind the socket.
+3. GKE Sandbox: the same session config on the node, with the agent's socket
+   path shared to the node.
+The Helm chart grows an optional `gvisor.enabled` value: it adds the
+`--gvisor-socket` argument, the socket-dir hostPath and documents the node-side
+pod-init step (the chart does not write host configuration from an
+initContainer; that stays an explicit node action).
+
+### 26.7 Observability
+
+Logs: `gvisor listener ready` (socket, uid/gid, cap), `gvisor sandbox
+connected` (peer pid/uid, version), `gvisor sandbox disconnected` (messages,
+drops, unknown, reason), `gvisor handshake failed` (peer, version/error).
+Metrics (when enabled): `oxmoat_gvisor_connections` (current),
+`oxmoat_gvisor_sandboxes_total`, `oxmoat_gvisor_messages_total{type}`,
+`oxmoat_gvisor_dropped_total`, `oxmoat_gvisor_decode_errors_total{reason}`,
+`oxmoat_gvisor_unknown_messages_total`, `oxmoat_gvisor_refused_total{reason}`.
+`/readyz` carries `gvisor{enabled,socket,listening,connections,sandboxes,
+messages,drops,decode_errors,unknown}`; `doctor` prints whether the listener
+socket is present and that the source is available.
+
+### 26.8 Tests
+
+- L1: header parsing (growth, truncation, impossible sizes), handshake
+  versions, every mapped message type, path/sockaddr resolution, flag→file-op
+  classification, policy matching, config generation.
+- L2 `proptest`: arbitrary datagrams never panic; encode→decode round trips.
+- L3 fuzz target `gvisor_wire` with the checked-in fixture seeds.
+- L4 golden events in both formats from fixed protobuf fixtures and the
+  golden pod-init JSON.
+- L5: the listener is tested in-process with a real `SOCK_SEQPACKET` fake
+  sandbox: handshake success/failure, unknown/garbage messages, oversize,
+  wrapped dropped counts, peer-uid refusal, 300 connections against the cap,
+  mid-stream disconnect, regular-file socket refusal, shutdown cleanup.
+- L6: a real pinned gVisor release in the VM (`runsc --network=none
+  --pod-init-config=… do …`), workload exec/open/connect/ptrace, asserts the
+  gvisor events and that the host eBPF did not see the inner exec; SKIP with
+  the runsc error when the kernel cannot run a platform. `testbed/TEST-MATRIX.md`
+  row V1 and `testbed/matrix/run-targets.sh` record PASS/SKIP per target.
+  Measured on the seven-target matrix: gvisor PASS on every target (runsc
+  `release-20261109.0`); Debian 12 uses the `zstd` CLI, Rocky 10 has no zstd
+  CLI and unpacks through `libzstd` via a bounded Python `ctypes` stream.
+- L7 `benign.sh` is unchanged (the source is off unless configured).
+- L8 fault cases are the L5 negative paths plus a sandbox that disconnects
+  mid-stream and a socket path occupied by a non-socket.
+
+**Limits.** The remote sink is post-hoc, so no gVisor rule can block; the
+detector's observation lacks host namespace inodes (a sandbox's namespace ids
+are its own), so the escape detector uses the container id plus the syscall and
+path, not a host namespace comparison. gVisor points are opt-in per sandbox:
+a sandbox started without the pod-init config (or by a runtime that does not
+pass it) is invisible, which `/readyz` makes explicit (zero connections). The
+1 MiB message ceiling matches gVisor's server buffer; larger points are dropped
+by gVisor itself.

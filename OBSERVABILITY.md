@@ -23,6 +23,10 @@ valid JSON.
 | `enforcement mode changed` | INFO | `scope`, `policy`, `old`, `new`, `mask`, `peer_pid`, `peer_uid` | every `oxmoat mode set` |
 | `shutdown summary` | INFO | `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` | `SIGINT`/pump stop; the same data is the `agent` `stopped` event |
 | `health and metrics endpoint listening` | INFO | `address` | after bind |
+| `gvisor listener ready` | INFO | `socket`, `allowed_uid`, `socket_gid`, `max_connections` | the gVisor remote-sink listener bound (DESIGN §26) |
+| `gvisor sandbox connected` | INFO | `peer_pid`, `peer_uid`, `version` | a sandbox completed the handshake |
+| `gvisor sandbox disconnected` | INFO | `peer_pid`, `peer_uid`, `messages`, `drops`, `unknown`, `reason` | connection ended |
+| `gvisor handshake failed` | WARN | `peer_pid`, `peer_uid`, `version`/`error` | bad handshake or version |
 | `oxmoat started` | INFO | `mode`, rule/program counts | once |
 
 A line that is not valid JSON on stderr with `--log-format json` is a contract
@@ -52,6 +56,16 @@ executed file, and the pre-exec comm is `previous_comm`.
 | `agent` `mode_switch` | `message` with `scope`, `policy`, `old`, `new`, `mask`, peers |
 | `agent` `break_glass` | `message`, `reason=break_glass`, `mode: "audit"` |
 | `agent` `stopped` | `message` JSON with `uptime_secs`, `exit_reason`, `kernel_events`, `drops`, `would_block`, `programs_detached` |
+| `container` (gVisor) | `op: start`, `container{id,runtime:gvisor}`, `path` (cwd), `gvisor.point` |
+| `process` (gVisor) | `op: clone\|fork`, `process`, `detail`, `gvisor.point` |
+| `network` (gVisor) | `op: connect\|bind\|listen\|accept\|socket\|socketpair`, `net{family,proto,addr,port}`, `syscall` |
+
+gVisor events carry `source: "gvisor"`, `mode: "audit"` always, and a `gvisor`
+object (`point`, `message_type`, thread/group ids and start times, `cwd`,
+`euid`, `is_exec_session`). A matching block/kill rule adds `rule`, `policy`,
+`severity`, `would_block: true`, `reason: "gvisor_async"` and
+`enforce_method: "gvisor_async"`; the operation itself is never denied
+(DESIGN §26.5).
 | `process_drift` | `drift.reason` (`new_exe`, `new_parent`, `new_user`, `exe_replaced`), `drift.scope`, `drift.exe` |
 | `container_escape` | `signal` (`host_namespace`, `container_mount`, `host_control_write`, …), `detail` |
 | `port_listen` / `port_close` | `port.{proto,family,addr,port,exposure,netns,allowed}` |
@@ -101,12 +115,25 @@ TYPE appear once per name. `testbed/obs-check.sh` parses the entire exposition.
 | `container_escape_total` | `signal` | escape signals |
 | `listening_ports` | `proto,exposure,netns_kind` | inventory |
 | `ports_unexpected` | – | wildcard listeners not allow-listed |
+| `gvisor_connections` | – | current gVisor sandbox connections |
+| `gvisor_sandboxes_total` | – | sandboxes that completed the handshake |
+| `gvisor_messages_total` | `type` | wire messages by gVisor point type (`none` sentinel before the first) |
+| `gvisor_dropped_total` | – | sum of `dropped_count` deltas reported by sandboxes |
+| `gvisor_decode_errors_total` | `reason` = `header\|truncated\|protobuf\|oversize\|handshake\|version\|none` | messages skipped |
+| `gvisor_unknown_messages_total` | – | valid headers whose type this build does not know |
+| `gvisor_refused_total` | `reason` = `peer_uid\|connections` | sandboxes refused before the handshake |
+
+The gVisor series appear only when the source is enabled (`gvisor.enabled` or
+`--gvisor-socket`); `oxmoat_gvisor_messages_total{type="none"}` and
+`oxmoat_gvisor_decode_errors_total{reason="none"}` keep the families visible
+before the first message.
 
 ## Endpoints
 
 - `GET /healthz` — 200 while the event loop and reader tick.
 - `GET /readyz` — 200 with the attach plan JSON, including `mode`,
-  `policy_modes` and `rule_modes`.
+  `policy_modes`, `rule_modes` and, when enabled, `gvisor{enabled,socket,
+  listening,connections,sandboxes,messages,drops,decode_errors,unknown}`.
 - `GET /metrics` — the exposition above.
 - `GET /ports` — the listening-socket inventory as JSON.
 - A `POST` (or any non-GET) is answered 405 and counted in

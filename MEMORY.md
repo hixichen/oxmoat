@@ -222,3 +222,29 @@ exec benchmark is inside noise.
 The C object is DWARF-stripped at build time (`llvm-objcopy --strip-debug`); `.BTF` and
 `.BTF.ext` are kept, so CO-RE relocations and verifier line info still work. This is why
 the binary is smaller than M12 despite the second object.
+
+## 10. M14: gVisor remote sink
+
+The gVisor source adds no BPF map and no event-path allocation. Each of the
+(default) 256 allowed connections keeps a 16 KiB reusable receive buffer; a
+message larger than that allocates an exact-size temporary up to the 1 MiB
+protocol ceiling and is freed immediately. Decoded points are mapped and
+written to the existing sink; the process tracker is an LRU-bounded map
+(10,000 `(container_id, tgid) → executable` entries, cleared when full).
+
+Measured on the 6.8 aarch64 dev VM with the release binary, 20 concurrent fake
+sandboxes speaking the real `SOCK_SEQPACKET` protocol for 14 s:
+
+| Measure | Value |
+|---|---|
+| messages decoded | 2,594,703 (≈185 k/s, no drops, 0 decode errors) |
+| sandboxes | 20 |
+| user-space RSS | **46.9 MiB** (46,932 KiB, flat between the two samples 4 s apart) |
+| BPF map memlock | **3.06 MiB** (3,210,472 B, unchanged) |
+| total | **≈ 50 MiB** (inside the 64 MiB goal and far inside the 256 MiB limit) |
+
+At that rate the `current_thread` runtime is saturated (a `/metrics` scrape
+takes longer than its 2 s budget); the eBPF pump runs on its own blocking
+thread and is unaffected. Real sandboxes send orders of magnitude less: the
+real-`runsc` scenario (`testbed/vm-test.sh` `gvisor`) produced ≈2,500 points
+for a short workload. The idle listener costs no measurable RSS.

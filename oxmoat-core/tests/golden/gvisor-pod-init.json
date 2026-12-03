@@ -1,0 +1,326 @@
+{
+  "trace_session": {
+    "ignore_missing": true,
+    "name": "Default",
+    "points": [
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "container/start",
+        "optional_fields": [
+          "env"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "sentry/clone"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "sentry/execve"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "sentry/exit_notify_parent"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "sentry/task_exit"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "sentry/mmap"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/openat/enter",
+        "optional_fields": [
+          "fd_path"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/execve/enter"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/connect/enter",
+        "optional_fields": [
+          "fd_path"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/bind/enter",
+        "optional_fields": [
+          "fd_path"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/listen/enter",
+        "optional_fields": [
+          "fd_path"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/accept/enter",
+        "optional_fields": [
+          "fd_path"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/socket/enter"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/ptrace/enter"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/chroot/enter"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/prlimit64/enter"
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/mmap/enter",
+        "optional_fields": [
+          "fd_path"
+        ]
+      },
+      {
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "container_id",
+          "credentials",
+          "cwd",
+          "process_name",
+          "parent_thread_group_id",
+          "is_exec_session"
+        ],
+        "name": "syscall/clone/enter"
+      }
+    ],
+    "sinks": [
+      {
+        "config": {
+          "endpoint": "/run/oxmoat/gvisor.sock"
+        },
+        "ignore_setup_error": true,
+        "name": "remote"
+      }
+    ]
+  }
+}

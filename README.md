@@ -24,6 +24,7 @@ security-relevant kernel activity and can block it using BPF LSM.
 | Per-rule audit/enforce modes, root-only runtime switch, promotion report | ✅ | ✅ |
 | Per-container egress deny by CIDR/port and device deny, without BPF LSM (`AgentConfig egress:`/`devices:`) | ✅ sampled events + counters | ✅ (`cgroup/connect*`, `sendmsg*`, `cgroup/dev`) |
 | 32-bit compat syscall guard (`builtin-no-32bit`: one `compat_syscall` event; no 32-bit model) | ✅ | ✅ SIGKILL from `sys_enter`; an attached LSM/fmod_ret hook also denies the operation |
+| gVisor sandboxes (`runsc` seccheck remote sink): exec/file/network/syscall points, same policy rules and detectors | ✅ (audit only) | — inside gVisor; `would_block` + `reason: gvisor_async` (DESIGN §26) |
 
 Enforcement defaults to **audit mode** (`would_block: true` in events). It is switched on per rule or globally.
 
@@ -231,6 +232,36 @@ config and policy ConfigMaps, a headless metrics Service and a DaemonSet with `h
 `deploy/k8s/` is generated from `deploy/helm/oxmoat`; edit the chart values or
 `deploy/k8s/configmap-policies.yaml`, then `kubectl rollout restart ds/oxmoat -n oxmoat`.
 
+### gVisor sandboxes
+
+Inside a gVisor (`runsc`) sandbox the host kernel sees only the Sentry's own
+syscalls, so eBPF cannot see the workload. Oxmoat acts as the consumer of
+gVisor's seccheck `remote` sink (like Falco's gVisor integration) and maps its
+points onto the same events and policies.
+
+```bash
+# 1. Write the sandbox-side session config (all points the mapper understands)
+oxmoat gvisor config --socket /run/oxmoat/gvisor.sock \
+  > /etc/oxmoat/gvisor-pod-init.json
+
+# 2. Point the runtime at it (Docker/podman; containerd and GKE recipes are
+#    in deploy/gvisor/README.md)
+sudo runsc install --runtime=runsc-oxmoat -- \
+  --pod-init-config=/etc/oxmoat/gvisor-pod-init.json
+
+# 3. Start the agent with the listener (root-only socket, root peer by default)
+sudo oxmoat run --policy policies/k8s-control-plane.yaml \
+  --gvisor-socket /run/oxmoat/gvisor.sock
+```
+
+`/readyz` reports `gvisor{listening,connections,sandboxes,...}` and `/metrics`
+exposes `oxmoat_gvisor_*` counters. gVisor events are always `mode: audit`
+because the remote sink is asynchronous: a matching block rule records
+`would_block: true` with `reason: gvisor_async`; real blocking inside a sandbox
+must use gVisor's own seccomp/`runsc` options. The source is off unless
+`--gvisor-socket` (or `gvisor.enabled: true` in the AgentConfig) is set.
+See DESIGN §26 and `deploy/gvisor/`.
+
 ### Install with Helm
 
 The Helm chart (Helm 3, `apiVersion: v2`) renders the same DaemonSet,
@@ -401,11 +432,12 @@ Events are written as JSON Lines:
 | `oxmoat-common` | `no_std` types shared between the kernel and user space |
 | `oxmoat-ebpf` | eBPF programs (tracepoints, LSM, kprobes, uprobes) |
 | `oxmoat-ebpf-fmod` | `fmod_ret/security_*` variants loaded by the raw BPF syscall loader |
-| `oxmoat-core` | Platform-independent logic: policy, decoding, detectors |
-| `oxmoat` | Agent and CLI |
+| `oxmoat-core` | Platform-independent logic: policy, decoding, detectors, gVisor wire/event mapping |
+| `oxmoat` | Agent and CLI (including the gVisor `SOCK_SEQPACKET` listener) |
+| `third_party/gvisor` | Pinned seccheck `.proto` files and Apache-2.0 LICENSE |
 
 Deployment artifacts live in `deploy/`: `Containerfile`, `helm/oxmoat`, `k8s/*.yaml`,
-`systemd/oxmoat.service` and `systemd/oxmoat.env`. `scripts/install.sh` installs the host
+`gvisor/` (runtime/pod-init recipes), `systemd/oxmoat.service` and `systemd/oxmoat.env`. `scripts/install.sh` installs the host
 (systemd) variant. Verification lives in [testbed/](testbed/README.md); the safety
 argument is [SAFETY.md](SAFETY.md).
 

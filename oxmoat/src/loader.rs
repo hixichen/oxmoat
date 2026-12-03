@@ -632,6 +632,27 @@ pub fn run(
                 None
             }
         };
+        let gvisor = match &settings.gvisor {
+            Some(config) => {
+                let drift = settings.baseline.as_ref().map(|setting| {
+                    crate::gvisor::DriftParts {
+                        baseline: setting.baseline.clone(),
+                        learn: setting.learn,
+                    }
+                });
+                Some(crate::gvisor::spawn(
+                    config,
+                    crate::gvisor::RuntimeParts {
+                        telemetry: Arc::clone(&telemetry),
+                        sink: Arc::clone(&sink),
+                        compiled: Arc::clone(&compiled),
+                        escape: settings.escape,
+                        drift,
+                    },
+                )?)
+            }
+            None => None,
+        };
         tracing::info!(
             mode = %compiled.mode,
             scope = %compiled.scope,
@@ -640,6 +661,7 @@ pub fn run(
             container_path_rules = compiled.container_path_rules.len(),
             lsm_programs = attached.files,
             exec_programs = attached.exec,
+            gvisor = settings.gvisor.is_some(),
             "oxmoat started"
         );
         let break_glass_flag = Arc::new(AtomicBool::new(false));
@@ -763,6 +785,9 @@ pub fn run(
                 }
             }
         };
+        if let Some(handle) = &gvisor {
+            handle.shutdown();
+        }
         if let Some(server) = server {
             server.abort();
         }

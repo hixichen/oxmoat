@@ -16,6 +16,8 @@ mod fmod;
 #[cfg(target_os = "linux")]
 mod fswatch;
 #[cfg(target_os = "linux")]
+mod gvisor;
+#[cfg(target_os = "linux")]
 mod loadall;
 #[cfg(target_os = "linux")]
 mod loader;

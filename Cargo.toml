@@ -25,6 +25,9 @@ libc = "0.2"
 log = "0.4"
 object = { version = "0.40", default-features = false }
 procfs = "0.18"
+prost = "0.13"
+prost-build = "0.13"
+protox = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

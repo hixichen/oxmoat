@@ -3235,6 +3235,184 @@ PY
   echo "==> [$name] PASS"
 }
 
+
+# M14: a real gVisor sandbox sends its seccheck points to the agent. The
+# release is pinned and downloaded into a mktemp dir; it is never installed.
+run_gvisor_scenario() {
+  local name="gvisor"
+  if ! have_tool curl || ! have_tool sha512sum; then
+    echo "==> [$name] SKIP: curl or sha512sum is missing"
+    return 0
+  fi
+  # The digests are pinned here, not fetched next to the archive: a checksum
+  # from the same origin proves transport integrity, not the release we chose.
+  local arch sha512
+  case "$(uname -m)" in
+    aarch64)
+      arch=aarch64
+      sha512=a0b5d911512ef5fe70e833821e653a90c4d06c7027246ee49423f1d2fe2b2a509389a637797248958b90e49a069bb079ecde860efe1871b1d980ec0fe17e18ac
+      ;;
+    x86_64)
+      arch=x86_64
+      sha512=0a0041fd862f4ea3042a9db8d41c742f48a01f909699adc2a0256e46d85e53f97b82b9fd154b3dce636f62b8d557677639f91c77d13f3f875ff9fa535275393c
+      ;;
+    *) echo "==> [$name] SKIP: unsupported architecture $(uname -m)"; return 0 ;;
+  esac
+  local release="20261109.0"
+  local work events log metrics_port watched
+  work="$(mktemp -d "/tmp/oxmoat-gvisor.XXXXXX")"
+  events="$work/events.jsonl"
+  log="$work/agent.log"
+  watched="$work/watched"
+  metrics_port="$(free_port)"
+  : >"$events"
+  : >"$log"
+  chmod 666 "$events" "$log"
+  echo "gvisor-secret" >"$watched"
+
+  echo "==> [$name] downloading pinned runsc release $release ($arch)"
+  if ! curl -fsSL --max-time 120 \
+      "https://storage.googleapis.com/gvisor/releases/release/$release/$arch/gvisor.tar.zstd" \
+      -o "$work/gvisor.tar.zstd"; then
+    echo "==> [$name] SKIP: could not download the pinned runsc release"
+    safe_rm_rf "$work" || true
+    return 0
+  fi
+  if ! echo "$sha512  $work/gvisor.tar.zstd" | sha512sum -c - >/dev/null 2>&1; then
+    safe_rm_rf "$work" || true
+    fail_scenario "$name" "runsc archive sha512 verification failed" "$events"
+  fi
+  if ! tar --zstd -xf "$work/gvisor.tar.zstd" -C "$work" >/dev/null 2>&1; then
+    # Some target images have the zstd binary but a tar without --zstd, and
+    # Rocky 10 ships only libzstd. Try the CLI, then libzstd via ctypes.
+    if have_tool zstd && zstd -q -d "$work/gvisor.tar.zstd" -o "$work/gvisor.tar" >/dev/null 2>&1 &&
+        tar -xf "$work/gvisor.tar" -C "$work" >/dev/null 2>&1; then
+      :
+    elif python3 - "$work/gvisor.tar.zstd" "$work/gvisor.tar" <<'PYZSTD' >/dev/null 2>&1 &&
+import ctypes, sys
+
+class In(ctypes.Structure):
+    _fields_ = [("src", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+class Out(ctypes.Structure):
+    _fields_ = [("dst", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+src = open(sys.argv[1], "rb").read()
+lib = ctypes.CDLL("libzstd.so.1")
+lib.ZSTD_createDStream.restype = ctypes.c_void_p
+lib.ZSTD_initDStream.argtypes = [ctypes.c_void_p]
+lib.ZSTD_initDStream.restype = ctypes.c_size_t
+lib.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(Out), ctypes.POINTER(In)]
+lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+lib.ZSTD_isError.restype = ctypes.c_uint
+stream = lib.ZSTD_createDStream()
+if not stream:
+    raise SystemExit(1)
+lib.ZSTD_initDStream(stream)
+in_buf = In(ctypes.cast(ctypes.c_char_p(src), ctypes.c_void_p), len(src), 0)
+out_buf = ctypes.create_string_buffer(1 << 20)
+out = Out(ctypes.cast(out_buf, ctypes.c_void_p), len(out_buf), 0)
+with open(sys.argv[2], "wb") as handle:
+    while True:
+        out.pos = 0
+        ret = lib.ZSTD_decompressStream(stream, ctypes.byref(out), ctypes.byref(in_buf))
+        if lib.ZSTD_isError(ret):
+            raise SystemExit(2)
+        handle.write(out_buf.raw[: out.pos])
+        if ret == 0 and in_buf.pos >= in_buf.size:
+            break
+PYZSTD
+        tar -xf "$work/gvisor.tar" -C "$work" >/dev/null 2>&1; then
+      :
+    else
+      echo "==> [$name] SKIP: no usable zstd (CLI, tar --zstd or libzstd) for the pinned runsc archive"
+      safe_rm_rf "$work" || true
+      return 0
+    fi
+  fi
+  local runsc="$work/runsc"
+  [ -x "$runsc" ] || { echo "==> [$name] SKIP: runsc missing from the release"; safe_rm_rf "$work" || true; return 0; }
+
+  "$BIN" gvisor config --socket "$work/gvisor.sock" >"$work/pod-init.json" \
+    || { safe_rm_rf "$work" || true; fail_scenario "$name" "gvisor config generator failed" "$events"; }
+  cat >"$work/policy.yaml" <<POLICY
+apiVersion: oxmoat.dev/v1alpha1
+kind: Policy
+mode: audit
+files:
+  - name: gvisor-watch
+    paths: ["$watched"]
+    ops: [read]
+    action: block
+syscalls:
+  rules:
+    - name: gvisor-ptrace
+      syscalls: [ptrace]
+      action: block
+    - name: gvisor-connect
+      syscalls: [connect]
+      action: block
+POLICY
+
+  start_agent "$name" "$events" "$log" \
+    --policy "$work/policy.yaml" --gvisor-socket "$work/gvisor.sock" \
+    --mode audit --log-format json --listen "127.0.0.1:$metrics_port"
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/readyz" >"$work/readyz.json" \
+    || fail_scenario "$name" "/readyz is not reachable" "$events"
+  jq_e '.gvisor.enabled == true and .gvisor.listening == true' "$work/readyz.json" >/dev/null \
+    || fail_scenario "$name" "/readyz does not report the gVisor listener" "$events"
+
+  # The sandbox: exec cat on the watched path, open it, connect to loopback and
+  # issue a ptrace. `runsc do` uses the host rootfs and leaves no sandbox.
+  local runsc_log="$work/runsc.log"
+  if ! timeout 90 $SUDO "$runsc" --root "$work/runsc-root" --network=none \
+      --pod-init-config="$work/pod-init.json" do /bin/sh -c '
+        cat "$1" >/dev/null || true
+        python3 -c "import socket; s=socket.socket(); s.settimeout(1); exec(\"try:\\n s.connect((\\\"127.0.0.1\\\", 9))\\nexcept Exception: pass\")" || true
+        python3 -c "import ctypes; ctypes.CDLL(None).ptrace(16,0,0,0)" || true
+        echo gvisor-workload-done
+      ' sh "$watched" >"$runsc_log" 2>&1; then
+    echo "==> [$name] SKIP: runsc could not run a platform on this kernel:"
+    tail -5 "$runsc_log" | sed 's/^/      /'
+    stop_agent
+    safe_rm_rf "$work" || true
+    return 0
+  fi
+  grep -q 'gvisor-workload-done' "$runsc_log" \
+    || fail_scenario "$name" "the sandbox workload did not complete" "$events"
+
+  # Give the listener a moment to drain the last datagrams.
+  sleep 2
+  curl -sS --max-time 2 "http://127.0.0.1:$metrics_port/metrics" >"$work/metrics.txt" 2>/dev/null || true
+  stop_agent
+
+  jq_e 'select(.source == "gvisor")' "$events" >/dev/null \
+    || fail_scenario "$name" "no gVisor events reached the sink" "$events"
+  jq_e 'select(.source == "gvisor" and .kind == "exec" and ((.exec.filename // "") | endswith("/cat")))' "$events" >/dev/null \
+    || fail_scenario "$name" "no gVisor exec event for the inner cat" "$events"
+  jq_e "select(.source == \"gvisor\" and .kind == \"file\" and .path == \"$watched\" and .rule == \"gvisor-watch\" and .would_block == true and .reason == \"gvisor_async\" and .mode == \"audit\")" "$events" >/dev/null \
+    || fail_scenario "$name" "the watched read is not a gVisor audit hit" "$events"
+  jq_e 'select(.source == "gvisor" and .kind == "network" and .op == "connect")' "$events" >/dev/null \
+    || fail_scenario "$name" "no gVisor connect event" "$events"
+  jq_e 'select(.source == "gvisor" and .syscall == "ptrace")' "$events" >/dev/null \
+    || fail_scenario "$name" "no gVisor ptrace event" "$events"
+  # This is why the source exists: the host kernel never saw the inner cat.
+  local host_cat host_watch
+  host_cat="$(jq -s '[.[] | select(.source != "gvisor" and .kind == "exec" and ((.exec.filename // "") | endswith("/cat")))] | length' "$events")"
+  # The Sentry itself opens the backing file on the host (comm runsc), but the
+  # sandbox task's open must not appear: gVisor attributes it.
+  host_watch="$(jq -s --arg path "$watched" '[.[] | select(.source != "gvisor" and .kind == "file" and .path == $path and .process.comm == "cat")] | length' "$events")"
+  [ "$host_cat" -eq 0 ] \
+    || fail_scenario "$name" "the host eBPF saw the inner cat $host_cat times" "$events"
+  [ "$host_watch" -eq 0 ] \
+    || fail_scenario "$name" "the host eBPF saw the sandbox open $host_watch times" "$events"
+  grep -q '^oxmoat_gvisor_connections ' "$work/metrics.txt" \
+    || fail_scenario "$name" "the gVisor connection metric is missing" "$events"
+  safe_rm_rf "$work" || true
+  echo "==> [$name] PASS (real runsc points, host eBPF blind to the sandbox)"
+}
+
 if [ "${OXMOAT_VMTEST_SOURCE_ONLY:-0}" = 1 ]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -3279,15 +3457,28 @@ run_timed no-pin run_no_pin_scenario
 run_timed systemd run_systemd_scenario
 run_timed container-image run_container_image_scenario
 run_timed cgroup-enforcement run_cgroup_scenario
+run_timed gvisor run_gvisor_scenario
 
 echo "==> checking for leftovers"
 if pgrep -x oxmoat >/dev/null 2>&1; then
   echo "FAIL: an oxmoat agent is still running" >&2
   exit 1
 fi
+# Same bounded grace period as assert_no_new_progs: newer kernels free a
+# program through RCU/workqueues after its last fd closes, and the final
+# scenario may have stopped its agent only moments ago.
 LEAKED_PROGS="$(new_bpf_progs "$BASELINE_PROGS" "$(bpf_prog_entries)")"
+for _ in $(seq 1 50); do
+  [ -n "$LEAKED_PROGS" ] || break
+  sleep 0.1
+  LEAKED_PROGS="$(new_bpf_progs "$BASELINE_PROGS" "$(bpf_prog_entries)")"
+done
 if [ -n "$LEAKED_PROGS" ]; then
   echo "FAIL: BPF programs left behind: $LEAKED_PROGS" >&2
+  # Type, name and owning pids make a leak attributable (agent or system).
+  for id in $LEAKED_PROGS; do
+    $SUDO bpftool prog show id "$id" 2>/dev/null | head -3 | sed 's/^/      /' >&2 || true
+  done
   exit 1
 fi
 if $SUDO podman ps -a --format '{{.Names}}' | grep -qx "$PODMAN_CONTAINER"; then
@@ -3303,5 +3494,5 @@ if [ -e "$SYSTEMD_UNIT" ]; then
   exit 1
 fi
 
-echo "PASS: exec, file, k8s-pki, syscall, container-exec, enforcement, break-glass, container paths, ssh auth, health/metrics, capabilities, logging, systemd, install.sh and the container image"
+echo "PASS: exec, file, k8s-pki, syscall, container-exec, enforcement, break-glass, container paths, ssh auth, health/metrics, capabilities, logging, systemd, install.sh, the container image and the real gVisor sandbox"
 exit 0

@@ -180,8 +180,10 @@ jobs:
           sudo -E env PATH="$PATH" "$bin" doctor
           sudo -E env PATH="$PATH" "$bin" doctor --load-all
 
-      - name: vm-test (capability-aware SKIPs)
+      - name: vm-test (capability-aware SKIPs, includes the real gVisor scenario)
         run: |
+          # The suite includes `gvisor`: it downloads the pinned runsc release
+          # and SKIPs with runsc's error when this kernel cannot run a platform.
           # The runner's shell is `bash -eo pipefail`: turn -e off so a failing or
           # timed-out vm-test still reaches the annotation code below.
           set +e

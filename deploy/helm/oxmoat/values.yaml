@@ -91,6 +91,17 @@ policies:
 # Additional policy documents appended to the same ConfigMap.
 extraPolicies: []
 
+# gVisor seccheck remote sink (DESIGN §26). When enabled, the agent listens on
+# a SOCK_SEQPACKET socket in a hostPath so sandboxes on the node can connect.
+# The node-side pod-init config is an operator step; see deploy/gvisor/README.md.
+gvisor:
+  enabled: false
+  socketDir: /run/oxmoat
+  socket: /run/oxmoat/gvisor.sock
+  # Peer uid accepted at SO_PEERCRED (root by default).
+  allowedUid: 0
+  maxConnections: 256
+
 agentConfig:
   logLevel: info
   logFormat: json

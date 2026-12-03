@@ -114,6 +114,8 @@ fn embedded(name: &str) -> &'static str {
         "tetragon-reports.json" => include_str!("golden/tetragon-reports.json"),
         "policy-compile.json" => include_str!("golden/policy-compile.json"),
         "events.json" => include_str!("golden/events.json"),
+        "gvisor-events.json" => include_str!("golden/gvisor-events.json"),
+        "gvisor-pod-init.json" => include_str!("golden/gvisor-pod-init.json"),
         other => panic!("unknown golden {other}"),
     }
 }
@@ -384,4 +386,60 @@ fn both_event_formats_are_stable() {
     }))
     .expect("serializing events");
     golden("events.json", &format!("{actual}\n"));
+}
+
+// ---------------------------------------------------------------------------
+// gVisor points (DESIGN §26)
+
+const GVISOR_FIXTURES: &[(&str, &[u8])] = &[
+    ("openat", include_bytes!("fixtures/gvisor/openat.bin")),
+    ("exec", include_bytes!("fixtures/gvisor/exec.bin")),
+    ("connect", include_bytes!("fixtures/gvisor/connect.bin")),
+    ("ptrace", include_bytes!("fixtures/gvisor/ptrace.bin")),
+    (
+        "container-start",
+        include_bytes!("fixtures/gvisor/container-start.bin"),
+    ),
+];
+
+fn gvisor_event(name: &str, bytes: &[u8]) -> Event {
+    let (_, decoded) = oxmoat_core::gvisor::wire::decode_datagram(bytes)
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
+    let mapped = oxmoat_core::gvisor::point::map(decoded, Arch::X86_64)
+        .unwrap_or_else(|| panic!("{name}: point is ignored"));
+    let mut event = mapped.into_event("golden-host", Some("/usr/bin/cat"));
+    if name != "container-start" {
+        event.rule = Some("gvisor-golden".to_owned());
+        event.severity = Some(oxmoat_core::event::Severity::High);
+        event.mode = Some(oxmoat_core::policy::Mode::Audit);
+        event.would_block = true;
+        event.reason = Some("gvisor_async".to_owned());
+        event.enforce_method = Some("gvisor_async".to_owned());
+    }
+    event
+}
+
+#[test]
+fn gvisor_events_are_stable_in_both_formats() {
+    let mut entries = Vec::new();
+    for (name, bytes) in GVISOR_FIXTURES {
+        let event = gvisor_event(name, bytes);
+        entries.push(json!({
+            "fixture": name,
+            "oxmoat": event,
+            "tetragon": tetragon::render(&event, "golden-host"),
+        }));
+    }
+    let actual = serde_json::to_string_pretty(&entries).expect("serializing gVisor events");
+    golden("gvisor-events.json", &format!("{actual}\n"));
+}
+
+#[test]
+fn gvisor_pod_init_config_is_stable() {
+    let actual = oxmoat_core::gvisor::config::render(
+        std::path::Path::new("/run/oxmoat/gvisor.sock"),
+        &oxmoat_core::gvisor::config::Points::Default,
+    )
+    .unwrap();
+    golden("gvisor-pod-init.json", &format!("{actual}\n"));
 }

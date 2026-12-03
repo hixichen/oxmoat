@@ -13,7 +13,9 @@ behind the eBPF claims.
 | ABI (L1) | any OS with `cc` | `cargo test -p oxmoat-common --test abi` | `oxmoat-ebpf-c/include/oxmoat_abi.h` matches the Rust `EventHeader`/`ExecEvent`/`Config` layout (generated `_Static_assert`s, skips without `cc`) |
 | Property (L2) | any OS | `cargo test -p oxmoat-core --test proptest_properties` (`PROPTEST_CASES=10000` nightly) | Policy YAML (native + Tetragon), verifier stats, `/proc`/tracefs parsers, HTTP, metrics, globs, decode never panic and are deterministic |
 | Fuzz (L3) | VM, nightly | `testbed/fuzz.sh 120` | `fuzz/` cargo-fuzz crate: policy, HTTP, control socket, baseline, ring-buffer decode, BTF; checked-in corpora; no crash |
-| Golden (L4) | any OS | `cargo test -p oxmoat-core --test golden` (`UPDATE_GOLDEN=1` regenerates) | Tetragon reports, both event formats, `policy compile`; Helm render is checked by `verify.sh` |
+| Golden (L4) | any OS | `cargo test -p oxmoat-core --test golden` (`UPDATE_GOLDEN=1` regenerates) | Tetragon reports, both event formats, `policy compile`, the gVisor pod-init JSON; Helm render is checked by `verify.sh` |
+| gVisor listener (L5) | VM, root/non-root | `cargo test -p oxmoat --bin oxmoat gvisor::tests` | Real `SOCK_SEQPACKET` fake sandbox: handshake ok/bad version, unknown/garbage/oversize, wrapped `dropped_count`, peer uid, 300 connections against the cap, mid-stream disconnect, non-socket path refusal, cleanup |
+| gVisor real sandbox (L6) | VM, root | `testbed/vm-test.sh` scenario `gvisor` | Pinned `runsc` (`--network=none --pod-init-config=… do …`) sends real points; matching gvisor events; the host eBPF did not see the inner exec; SKIP with the runsc error when the kernel cannot run a platform |
 | False positives (L7) | VM, root | `testbed/benign.sh` | package dry-run, compile, ssh, podman, log rotation, allow-listed PKI rotation → 0 blocks / 0 allow-listed events |
 | Performance (L9) | VM, root | `testbed/perf.sh` | syscall/open/exec overhead vs. no agent, events/s, drops, RSS + map memlock (JSON) |
 | Soak (L10) | VM, root | `testbed/soak.sh 15` | memory/fd/map growth plateaus, no drops at the nominal rate |
@@ -117,6 +119,8 @@ five cgroup programs, 11 fmod_ret programs where they attach, and the four
 | ubuntu26-7.0 | 7.0.0 | 41 / 11 / 0 | 389,920 (39.0 %) | 43 / 11 / 0 |
 | 6.8 dev VM (release + static) | 6.8.0 | 52 / 0 / 0 | 258,401 (25.8 %) | 54 / 0 / 0 |
 
+The `gvisor` scenario PASSes where the pinned `runsc` platform runs and SKIPs with
+runsc's own error otherwise; it never changes the host kernel or installs runsc.
 SKIPs are predicted by the probe (no BPF trampolines on 5.15/5.14 and Debian 6.1; no
 `override_return` on Debian/Rocky; no `lsm=bpf` on stock-nolsm/Ubuntu 26). The AL2023 VM in this
 round had no repository mount and no podman, so the suite ran from a copy of the tree and skipped
@@ -164,6 +168,7 @@ the static binary run every scenario.
 | `mode-race` | a blocked read followed immediately by `mode set audit` still reports `mode=enforce` (20 iterations under CPU load; `header_flags::ENFORCED_RULE`) |
 | `cgroup-enforcement` | cgroup v2 egress deny (connect on a loopback port) and device deny (a temp `char 1:3` node) for a process moved into a temp cgroup; sampled `egress`/`device` events; detach after SIGINT; passes on LSM-less kernels; no cgroup/temp file left |
 | `preflight-compare` | (inside `testbed/matrix/run.sh`) every `expect feature=1` from `preflight.sh` has `[ok] feature` in `doctor`; summary.tsv has a `preflight` column |
+| `gvisor` | M14: downloads the pinned `runsc` release into a mktemp dir (sha512), starts the agent with `--gvisor-socket`, runs a workload that execs `cat`, opens a watched path, connects to loopback and ptraces; asserts `source=gvisor` events and that the inner exec is absent from host eBPF events; SKIPs with the runsc error when the kernel cannot run a platform |
 | `fault-*` | L8: SIGKILL mid-enforce, one-page ring-buffer overflow (drops counted), simulated missing LSM/BTF/ring buffer, unreadable policy, occupied port, sink write error → fail open (or refuse cleanly), WARN/metric, no leaked program |
 
 ## Reading a failure

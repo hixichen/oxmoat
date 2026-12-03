@@ -25,11 +25,14 @@ pub fn render(event: &Event, node_name: &str) -> Value {
     let action = action_name(event);
     let policy_name = event.rule.clone().unwrap_or_else(|| "oxmoat".to_owned());
     let mut body = match event.kind {
-        EventKind::Exec | EventKind::ContainerExec => {
+        EventKind::Exec | EventKind::ContainerExec | EventKind::Container | EventKind::Process => {
             let mut body = Map::new();
             body.insert("process".to_owned(), process.clone());
             if let Some(parent) = &parent {
                 body.insert("parent".to_owned(), parent.clone());
+            }
+            if let Some(gvisor) = &event.gvisor {
+                body.insert("function_name".to_owned(), json!(gvisor.point));
             }
             return json!({
                 "process_exec": Value::Object(body),
@@ -43,6 +46,9 @@ pub fn render(event: &Event, node_name: &str) -> Value {
             body.insert("process".to_owned(), process.clone());
             if let Some(parent) = &parent {
                 body.insert("parent".to_owned(), parent.clone());
+            }
+            if let Some(gvisor) = &event.gvisor {
+                body.insert("function_name".to_owned(), json!(gvisor.point));
             }
             return json!({
                 "process_exit": Value::Object(body),
@@ -129,6 +135,11 @@ fn action_name(event: &Event) -> &'static str {
 }
 
 fn function_name(event: &Event) -> String {
+    // DESIGN §26: gVisor points keep their own names so a Tetragon consumer
+    // can filter on `container/start`, `sentry/exec`, `syscall/openat/enter`.
+    if let Some(gvisor) = &event.gvisor {
+        return gvisor.point.clone();
+    }
     match event.kind {
         // The kernel hook Oxmoat attaches for each operation (DESIGN §5), so Tetragon users
         // filtering on `function_name` see the function their policy's `call` named.
@@ -159,6 +170,9 @@ fn function_name(event: &Event) -> String {
         EventKind::SshAuth | EventKind::SshSession => "oxmoat_ssh".to_owned(),
         EventKind::Egress => "oxmoat_cgroup_egress".to_owned(),
         EventKind::Device => "oxmoat_cgroup_device".to_owned(),
+        EventKind::Container => "oxmoat_container_start".to_owned(),
+        EventKind::Process => "process_exec".to_owned(),
+        EventKind::Network => "oxmoat_network".to_owned(),
     }
 }
 
@@ -177,7 +191,7 @@ fn args_value(event: &Event) -> Value {
 }
 
 fn oxmoat_value(event: &Event) -> Value {
-    json!({
+    let mut value = json!({
         "source": event.source,
         "rule": event.rule,
         "syscall_nr": event.syscall_nr,
@@ -199,7 +213,13 @@ fn oxmoat_value(event: &Event) -> Value {
         "reason": event.reason,
         "net": event.net,
         "device": event.device,
-    })
+    });
+    // Additive field: absent for host-kernel events (existing goldens stay
+    // byte-identical).
+    if let Some(gvisor) = &event.gvisor {
+        value["gvisor"] = json!(gvisor);
+    }
+    value
 }
 
 #[cfg(test)]

@@ -1,0 +1,533 @@
+[
+  {
+    "fixture": "openat",
+    "oxmoat": {
+      "action": "observed",
+      "args": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "container": {
+        "id": "0123456789abcdef",
+        "runtime": "gvisor"
+      },
+      "enforce_method": "gvisor_async",
+      "gvisor": {
+        "cwd": "/etc/kubernetes/pki",
+        "euid": 1000,
+        "group_id": 100,
+        "group_start_time_ns": 1767225600000000000,
+        "message_type": 7,
+        "point": "syscall/open",
+        "thread_id": 101,
+        "thread_start_time_ns": 1767225600000000000
+      },
+      "host": "golden-host",
+      "kind": "file",
+      "mode": "audit",
+      "op": "read",
+      "path": "/etc/kubernetes/pki/ca.key",
+      "process": {
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "pid": 100,
+        "ppid": 1,
+        "tid": 101,
+        "uid": 0
+      },
+      "reason": "gvisor_async",
+      "rule": "gvisor-golden",
+      "severity": "high",
+      "source": "gvisor",
+      "syscall": "openat",
+      "ts": "2026-01-01T00:00:00.123Z",
+      "v": 1,
+      "would_block": true
+    },
+    "tetragon": {
+      "node_name": "golden-host",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": null,
+        "device": null,
+        "drift": null,
+        "enforce_method": "gvisor_async",
+        "gvisor": {
+          "cwd": "/etc/kubernetes/pki",
+          "euid": 1000,
+          "group_id": 100,
+          "group_start_time_ns": 1767225600000000000,
+          "message_type": 7,
+          "point": "syscall/open",
+          "thread_id": 101,
+          "thread_start_time_ns": 1767225600000000000
+        },
+        "kind": "file",
+        "mode": "audit",
+        "net": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": "gvisor_async",
+        "rule": "gvisor-golden",
+        "runbook": null,
+        "severity": "high",
+        "signal": null,
+        "source": "gvisor",
+        "syscall_nr": null,
+        "would_block": true
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_POST",
+        "args": [
+          {
+            "file_arg": {
+              "path": "/etc/kubernetes/pki/ca.key"
+            },
+            "index": 0
+          }
+        ],
+        "function_name": "syscall/open",
+        "policy_name": "gvisor-golden",
+        "process": {
+          "arguments": "cat",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 100,
+          "start_time": "",
+          "tid": 101,
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.123Z"
+    }
+  },
+  {
+    "fixture": "exec",
+    "oxmoat": {
+      "action": "observed",
+      "container": {
+        "id": "0123456789abcdef",
+        "runtime": "gvisor"
+      },
+      "detail": "binary_uid=0 binary_gid=0 mode=0o0",
+      "enforce_method": "gvisor_async",
+      "exec": {
+        "argv": [
+          "cat",
+          "ca.key"
+        ],
+        "filename": "/usr/bin/cat",
+        "flags": 0,
+        "vpid": 100
+      },
+      "gvisor": {
+        "cwd": "/etc/kubernetes/pki",
+        "euid": 1000,
+        "group_id": 100,
+        "group_start_time_ns": 1767225600000000000,
+        "message_type": 3,
+        "point": "sentry/execve",
+        "thread_id": 101,
+        "thread_start_time_ns": 1767225600000000000
+      },
+      "host": "golden-host",
+      "kind": "exec",
+      "mode": "audit",
+      "op": "exec",
+      "path": "/usr/bin/cat",
+      "process": {
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "pid": 100,
+        "ppid": 1,
+        "tid": 101,
+        "uid": 0
+      },
+      "reason": "gvisor_async",
+      "rule": "gvisor-golden",
+      "severity": "high",
+      "source": "gvisor",
+      "ts": "2026-01-01T00:00:00.123Z",
+      "v": 1,
+      "would_block": true
+    },
+    "tetragon": {
+      "node_name": "golden-host",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": "binary_uid=0 binary_gid=0 mode=0o0",
+        "device": null,
+        "drift": null,
+        "enforce_method": "gvisor_async",
+        "gvisor": {
+          "cwd": "/etc/kubernetes/pki",
+          "euid": 1000,
+          "group_id": 100,
+          "group_start_time_ns": 1767225600000000000,
+          "message_type": 3,
+          "point": "sentry/execve",
+          "thread_id": 101,
+          "thread_start_time_ns": 1767225600000000000
+        },
+        "kind": "exec",
+        "mode": "audit",
+        "net": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": "gvisor_async",
+        "rule": "gvisor-golden",
+        "runbook": null,
+        "severity": "high",
+        "signal": null,
+        "source": "gvisor",
+        "syscall_nr": null,
+        "would_block": true
+      },
+      "process_exec": {
+        "function_name": "sentry/execve",
+        "process": {
+          "arguments": "cat",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 100,
+          "start_time": "",
+          "tid": 101,
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.123Z"
+    }
+  },
+  {
+    "fixture": "connect",
+    "oxmoat": {
+      "action": "observed",
+      "container": {
+        "id": "0123456789abcdef",
+        "runtime": "gvisor"
+      },
+      "enforce_method": "gvisor_async",
+      "gvisor": {
+        "cwd": "/etc/kubernetes/pki",
+        "euid": 1000,
+        "group_id": 100,
+        "group_start_time_ns": 1767225600000000000,
+        "message_type": 10,
+        "point": "syscall/connect",
+        "thread_id": 101,
+        "thread_start_time_ns": 1767225600000000000
+      },
+      "host": "golden-host",
+      "kind": "network",
+      "mode": "audit",
+      "net": {
+        "addr": "10.0.0.7",
+        "family": "inet",
+        "port": 8080,
+        "proto": "tcp"
+      },
+      "op": "connect",
+      "process": {
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "pid": 100,
+        "ppid": 1,
+        "tid": 101,
+        "uid": 0
+      },
+      "reason": "gvisor_async",
+      "rule": "gvisor-golden",
+      "severity": "high",
+      "source": "gvisor",
+      "syscall": "connect",
+      "ts": "2026-01-01T00:00:00.123Z",
+      "v": 1,
+      "would_block": true
+    },
+    "tetragon": {
+      "node_name": "golden-host",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": null,
+        "device": null,
+        "drift": null,
+        "enforce_method": "gvisor_async",
+        "gvisor": {
+          "cwd": "/etc/kubernetes/pki",
+          "euid": 1000,
+          "group_id": 100,
+          "group_start_time_ns": 1767225600000000000,
+          "message_type": 10,
+          "point": "syscall/connect",
+          "thread_id": 101,
+          "thread_start_time_ns": 1767225600000000000
+        },
+        "kind": "network",
+        "mode": "audit",
+        "net": {
+          "addr": "10.0.0.7",
+          "family": "inet",
+          "port": 8080,
+          "proto": "tcp"
+        },
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": "gvisor_async",
+        "rule": "gvisor-golden",
+        "runbook": null,
+        "severity": "high",
+        "signal": null,
+        "source": "gvisor",
+        "syscall_nr": null,
+        "would_block": true
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_POST",
+        "args": [],
+        "function_name": "syscall/connect",
+        "policy_name": "gvisor-golden",
+        "process": {
+          "arguments": "cat",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 100,
+          "start_time": "",
+          "tid": 101,
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.123Z"
+    }
+  },
+  {
+    "fixture": "ptrace",
+    "oxmoat": {
+      "action": "observed",
+      "args": [
+        16,
+        42,
+        0,
+        0,
+        0,
+        0
+      ],
+      "container": {
+        "id": "0123456789abcdef",
+        "runtime": "gvisor"
+      },
+      "detail": "PTRACE_ATTACH (16)",
+      "enforce_method": "gvisor_async",
+      "gvisor": {
+        "cwd": "/etc/kubernetes/pki",
+        "euid": 1000,
+        "group_id": 100,
+        "group_start_time_ns": 1767225600000000000,
+        "message_type": 38,
+        "point": "syscall/ptrace",
+        "thread_id": 101,
+        "thread_start_time_ns": 1767225600000000000
+      },
+      "host": "golden-host",
+      "kind": "syscall",
+      "mode": "audit",
+      "op": "ptrace",
+      "process": {
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "pid": 100,
+        "ppid": 1,
+        "tid": 101,
+        "uid": 0
+      },
+      "reason": "gvisor_async",
+      "rule": "gvisor-golden",
+      "severity": "high",
+      "source": "gvisor",
+      "syscall": "ptrace",
+      "ts": "2026-01-01T00:00:00.123Z",
+      "v": 1,
+      "would_block": true
+    },
+    "tetragon": {
+      "node_name": "golden-host",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": "PTRACE_ATTACH (16)",
+        "device": null,
+        "drift": null,
+        "enforce_method": "gvisor_async",
+        "gvisor": {
+          "cwd": "/etc/kubernetes/pki",
+          "euid": 1000,
+          "group_id": 100,
+          "group_start_time_ns": 1767225600000000000,
+          "message_type": 38,
+          "point": "syscall/ptrace",
+          "thread_id": 101,
+          "thread_start_time_ns": 1767225600000000000
+        },
+        "kind": "syscall",
+        "mode": "audit",
+        "net": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": "gvisor_async",
+        "rule": "gvisor-golden",
+        "runbook": null,
+        "severity": "high",
+        "signal": null,
+        "source": "gvisor",
+        "syscall_nr": null,
+        "would_block": true
+      },
+      "process_kprobe": {
+        "action": "KPROBE_ACTION_OVERRIDE",
+        "args": [
+          {
+            "index": 0,
+            "int_arg": 16
+          },
+          {
+            "index": 1,
+            "int_arg": 42
+          },
+          {
+            "index": 2,
+            "int_arg": 0
+          },
+          {
+            "index": 3,
+            "int_arg": 0
+          },
+          {
+            "index": 4,
+            "int_arg": 0
+          },
+          {
+            "index": 5,
+            "int_arg": 0
+          }
+        ],
+        "function_name": "syscall/ptrace",
+        "policy_name": "gvisor-golden",
+        "process": {
+          "arguments": "cat",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 100,
+          "start_time": "",
+          "tid": 101,
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.123Z"
+    }
+  },
+  {
+    "fixture": "container-start",
+    "oxmoat": {
+      "action": "observed",
+      "container": {
+        "id": "0123456789abcdef",
+        "runtime": "gvisor"
+      },
+      "detail": "terminal=false args=1 env=0",
+      "gvisor": {
+        "cwd": "/etc/kubernetes/pki",
+        "euid": 1000,
+        "group_id": 100,
+        "group_start_time_ns": 1767225600000000000,
+        "message_type": 1,
+        "point": "container/start",
+        "thread_id": 101,
+        "thread_start_time_ns": 1767225600000000000
+      },
+      "host": "golden-host",
+      "kind": "container",
+      "mode": "audit",
+      "op": "start",
+      "path": "/app",
+      "process": {
+        "comm": "cat",
+        "exe": "/usr/bin/cat",
+        "gid": 0,
+        "pid": 100,
+        "ppid": 1,
+        "tid": 101,
+        "uid": 0
+      },
+      "source": "gvisor",
+      "ts": "2026-01-01T00:00:00.123Z",
+      "v": 1
+    },
+    "tetragon": {
+      "node_name": "golden-host",
+      "oxmoat": {
+        "arch": null,
+        "break_glass": false,
+        "detail": "terminal=false args=1 env=0",
+        "device": null,
+        "drift": null,
+        "enforce_method": null,
+        "gvisor": {
+          "cwd": "/etc/kubernetes/pki",
+          "euid": 1000,
+          "group_id": 100,
+          "group_start_time_ns": 1767225600000000000,
+          "message_type": 1,
+          "point": "container/start",
+          "thread_id": 101,
+          "thread_start_time_ns": 1767225600000000000
+        },
+        "kind": "container",
+        "mode": "audit",
+        "net": null,
+        "owner": null,
+        "policy": null,
+        "port": null,
+        "previous_comm": null,
+        "reason": null,
+        "rule": null,
+        "runbook": null,
+        "severity": null,
+        "signal": null,
+        "source": "gvisor",
+        "syscall_nr": null,
+        "would_block": false
+      },
+      "process_exec": {
+        "function_name": "container/start",
+        "process": {
+          "arguments": "cat",
+          "binary": "/usr/bin/cat",
+          "gid": 0,
+          "pid": 100,
+          "start_time": "",
+          "tid": 101,
+          "uid": 0
+        }
+      },
+      "time": "2026-01-01T00:00:00.123Z"
+    }
+  }
+]

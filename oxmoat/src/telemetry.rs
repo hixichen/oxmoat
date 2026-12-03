@@ -99,6 +99,15 @@ pub struct Telemetry {
     process_cache_entries: AtomicUsize,
     break_glass: AtomicBool,
     last_tick_unix: AtomicU64,
+    gvisor_enabled: AtomicBool,
+    gvisor_socket: Mutex<String>,
+    gvisor_connections: AtomicU64,
+    gvisor_sandboxes: AtomicU64,
+    gvisor_messages: Mutex<BTreeMap<String, u64>>,
+    gvisor_dropped: AtomicU64,
+    gvisor_decode_errors: Mutex<BTreeMap<String, u64>>,
+    gvisor_unknown: AtomicU64,
+    gvisor_refused: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Telemetry {
@@ -128,6 +137,15 @@ impl Telemetry {
             process_cache_entries: AtomicUsize::new(0),
             break_glass: AtomicBool::new(false),
             last_tick_unix: AtomicU64::new(unix_now()),
+            gvisor_enabled: AtomicBool::new(false),
+            gvisor_socket: Mutex::new(String::new()),
+            gvisor_connections: AtomicU64::new(0),
+            gvisor_sandboxes: AtomicU64::new(0),
+            gvisor_messages: Mutex::new(BTreeMap::new()),
+            gvisor_dropped: AtomicU64::new(0),
+            gvisor_decode_errors: Mutex::new(BTreeMap::new()),
+            gvisor_unknown: AtomicU64::new(0),
+            gvisor_refused: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -156,7 +174,87 @@ impl Telemetry {
             .iter()
             .map(|(_, rule, mode)| (rule.clone(), mode.clone()))
             .collect::<BTreeMap<String, String>>());
+        if self.gvisor_enabled.load(Ordering::Relaxed) {
+            value["gvisor"] = self.gvisor_json();
+        }
         value.to_string()
+    }
+
+    /// Live gVisor source state for `/readyz` and `/metrics`.
+    #[must_use]
+    pub fn gvisor_json(&self) -> serde_json::Value {
+        let messages: u64 = self
+            .gvisor_messages
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .sum();
+        let decode_errors: u64 = self
+            .gvisor_decode_errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .sum();
+        serde_json::json!({
+            "enabled": self.gvisor_enabled.load(Ordering::Relaxed),
+            "socket": self.gvisor_socket.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
+            "listening": self.gvisor_enabled.load(Ordering::Relaxed),
+            "connections": self.gvisor_connections.load(Ordering::Relaxed),
+            "sandboxes": self.gvisor_sandboxes.load(Ordering::Relaxed),
+            "messages": messages,
+            "drops": self.gvisor_dropped.load(Ordering::Relaxed),
+            "decode_errors": decode_errors,
+            "unknown": self.gvisor_unknown.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Record that the listener is up.
+    pub fn set_gvisor_listener(&self, socket: &str) {
+        self.gvisor_enabled.store(true, Ordering::Relaxed);
+        *self
+            .gvisor_socket
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = socket.to_owned();
+    }
+
+    pub fn set_gvisor_connections(&self, count: u64) {
+        self.gvisor_connections.store(count, Ordering::Relaxed);
+    }
+
+    pub fn record_gvisor_sandbox(&self) {
+        self.gvisor_sandboxes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_gvisor_message(&self, message_type: &str) {
+        let mut messages = self
+            .gvisor_messages
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *messages.entry(message_type.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn add_gvisor_dropped(&self, delta: u64) {
+        self.gvisor_dropped.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn record_gvisor_decode_error(&self, reason: &str) {
+        let mut errors = self
+            .gvisor_decode_errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *errors.entry(reason.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn inc_gvisor_unknown(&self) {
+        self.gvisor_unknown.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_gvisor_refused(&self, reason: &str) {
+        let mut refused = self
+            .gvisor_refused
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *refused.entry(reason.to_owned()).or_insert(0) += 1;
     }
 
     /// Milliseconds since the agent state was created.
@@ -233,6 +331,8 @@ impl Telemetry {
                 | EventKind::File
                 | EventKind::Exec
                 | EventKind::ContainerExec
+                | EventKind::Network
+                | EventKind::Process
         );
         if verdict_event {
             if let Some(rule) = &event.rule {
@@ -702,6 +802,86 @@ impl Telemetry {
                 );
             }
         }
+        if self.gvisor_enabled.load(Ordering::Relaxed) {
+            registry.gauge(
+                "oxmoat_gvisor_connections",
+                "Current gVisor sandbox connections.",
+                &[],
+                self.gvisor_connections.load(Ordering::Relaxed) as f64,
+            );
+            registry.counter(
+                "oxmoat_gvisor_sandboxes_total",
+                "gVisor sandboxes that completed the handshake.",
+                &[],
+                self.gvisor_sandboxes.load(Ordering::Relaxed),
+            );
+            let messages = self
+                .gvisor_messages
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if messages.is_empty() {
+                registry.counter(
+                    "oxmoat_gvisor_messages_total",
+                    "gVisor wire messages by point type.",
+                    &[("type", "none")],
+                    0,
+                );
+            } else {
+                for (message_type, count) in messages.iter() {
+                    registry.counter(
+                        "oxmoat_gvisor_messages_total",
+                        "gVisor wire messages by point type.",
+                        &[("type", message_type)],
+                        *count,
+                    );
+                }
+            }
+            registry.counter(
+                "oxmoat_gvisor_dropped_total",
+                "Points gVisor reported as dropped (sum of dropped_count deltas).",
+                &[],
+                self.gvisor_dropped.load(Ordering::Relaxed),
+            );
+            let errors = self
+                .gvisor_decode_errors
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if errors.is_empty() {
+                registry.counter(
+                    "oxmoat_gvisor_decode_errors_total",
+                    "gVisor messages that could not be decoded.",
+                    &[("reason", "none")],
+                    0,
+                );
+            } else {
+                for (reason, count) in errors.iter() {
+                    registry.counter(
+                        "oxmoat_gvisor_decode_errors_total",
+                        "gVisor messages that could not be decoded.",
+                        &[("reason", reason)],
+                        *count,
+                    );
+                }
+            }
+            registry.counter(
+                "oxmoat_gvisor_unknown_messages_total",
+                "Wire messages whose type this build does not know.",
+                &[],
+                self.gvisor_unknown.load(Ordering::Relaxed),
+            );
+            let refused = self
+                .gvisor_refused
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for (reason, count) in refused.iter() {
+                registry.counter(
+                    "oxmoat_gvisor_refused_total",
+                    "Sandbox connections refused before the handshake.",
+                    &[("reason", reason)],
+                    *count,
+                );
+            }
+        }
         registry.gauge(
             "oxmoat_ports_unexpected",
             "Wildcard listeners that match no allow entry.",
@@ -823,6 +1003,9 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::PortClose => "port_close",
         EventKind::Egress => "egress",
         EventKind::Device => "device",
+        EventKind::Container => "container",
+        EventKind::Process => "process",
+        EventKind::Network => "network",
     }
 }
 

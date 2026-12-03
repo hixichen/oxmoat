@@ -45,6 +45,14 @@ spec:
             - {{ .Values.agentConfig.logFormat }}
             - --log-level
             - {{ .Values.agentConfig.logLevel }}
+            {{- if .Values.gvisor.enabled }}
+            - --gvisor-socket
+            - {{ .Values.gvisor.socket }}
+            - --gvisor-uid
+            - "{{ .Values.gvisor.allowedUid }}"
+            - --gvisor-max-connections
+            - "{{ .Values.gvisor.maxConnections }}"
+            {{- end }}
           ports:
             - name: metrics
               containerPort: {{ .Values.listen.port }}
@@ -84,6 +92,10 @@ spec:
             - name: policies
               mountPath: /etc/oxmoat/policies
               readOnly: true
+            {{- if .Values.gvisor.enabled }}
+            - name: gvisor-socket
+              mountPath: {{ .Values.gvisor.socketDir }}
+            {{- end }}
       volumes:
         {{- range .Values.hostMounts }}
         - name: {{ .name }}
@@ -97,3 +109,9 @@ spec:
         - name: policies
           configMap:
             name: {{ include "oxmoat.fullname" . }}-policies
+        {{- if .Values.gvisor.enabled }}
+        - name: gvisor-socket
+          hostPath:
+            path: {{ .Values.gvisor.socketDir }}
+            type: DirectoryOrCreate
+        {{- end }}

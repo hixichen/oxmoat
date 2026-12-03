@@ -95,7 +95,9 @@ static_build() { ./scripts/build-static.sh --target "$TARGET"; }
 helm_lint() { "$HELM" lint deploy/helm/oxmoat; }
 helm_golden() {
   "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat >"$RUN_DIR/render.yaml" &&
-    diff -u deploy/helm/oxmoat/tests/golden/default.yaml "$RUN_DIR/render.yaml"
+    diff -u deploy/helm/oxmoat/tests/golden/default.yaml "$RUN_DIR/render.yaml" &&
+    "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat       --set gvisor.enabled=true >"$RUN_DIR/render-gvisor.yaml" &&
+    diff -u deploy/helm/oxmoat/tests/golden/gvisor.yaml "$RUN_DIR/render-gvisor.yaml"
 }
 verifier() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/verifier-report.sh; }
 matrix() { ./testbed/check-matrix.sh; }

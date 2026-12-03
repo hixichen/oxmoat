@@ -24,7 +24,7 @@ RUN_DIR="$(mktemp -d /tmp/oxmoat-fuzz.XXXXXX)"
 RESULTS=()
 FAILED=0
 
-for target in policy http decode btf control baseline agentconfig; do
+for target in policy http decode btf control baseline agentconfig gvisor_wire; do
   log="$RUN_DIR/$target.log"
   echo "==> fuzz $target for ${SECONDS_PER_TARGET}s"
   # The target binaries link the fuzz crate; stale artifacts are rebuilt first.

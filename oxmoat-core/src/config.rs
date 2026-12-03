@@ -95,6 +95,45 @@ pub struct PortAllow {
     pub addr: Option<String>,
 }
 
+/// gVisor seccheck remote-sink listener (DESIGN §26). Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Gvisor {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_gvisor_socket")]
+    pub socket: PathBuf,
+    /// Peer uid accepted at `SO_PEERCRED` (default root).
+    #[serde(default)]
+    pub allowed_uid: u32,
+    /// Group owner of the socket file.
+    #[serde(default)]
+    pub socket_gid: u32,
+    /// Bound on concurrent sandbox connections.
+    #[serde(default = "default_gvisor_max_connections")]
+    pub max_connections: u32,
+}
+
+impl Default for Gvisor {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            socket: default_gvisor_socket(),
+            allowed_uid: 0,
+            socket_gid: 0,
+            max_connections: default_gvisor_max_connections(),
+        }
+    }
+}
+
+fn default_gvisor_socket() -> PathBuf {
+    PathBuf::from("/run/oxmoat/gvisor.sock")
+}
+
+const fn default_gvisor_max_connections() -> u32 {
+    256
+}
+
 /// The parsed agent configuration document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -130,6 +169,9 @@ pub struct AgentConfig {
     /// Per-cgroup device rules (DESIGN §24.3).
     #[serde(default)]
     pub devices: Devices,
+    /// gVisor seccheck remote sink (DESIGN §26).
+    #[serde(default)]
+    pub gvisor: Gvisor,
 }
 
 impl AgentConfig {
@@ -219,6 +261,20 @@ impl AgentConfig {
         // explicit absolute cgroup directory for any non-empty rule set.
         crate::cgroup::compile(&self.egress, &self.devices)
             .map_err(|err| ConfigError::Invalid(err.to_string()))?;
+        if self.gvisor.enabled {
+            if !self.gvisor.socket.is_absolute() {
+                return Err(invalid(format!(
+                    "gvisor.socket {:?} must be an absolute path",
+                    self.gvisor.socket.display()
+                )));
+            }
+            if !(1..=4096).contains(&self.gvisor.max_connections) {
+                return Err(invalid(format!(
+                    "gvisor.maxConnections {} must be between 1 and 4096",
+                    self.gvisor.max_connections
+                )));
+            }
+        }
         if let Some(dir) = &self.policies_dir {
             if dir.as_os_str().is_empty() || !dir.to_string_lossy().starts_with('/') {
                 return Err(invalid(format!(
@@ -252,6 +308,10 @@ mod tests {
         assert!(config.detectors.ssh.is_none());
         assert!(config.detectors.container_escape.is_none());
         assert!(config.ports.allow.is_empty());
+        assert!(!config.gvisor.enabled);
+        assert_eq!(config.gvisor.socket, Path::new("/run/oxmoat/gvisor.sock"));
+        assert_eq!(config.gvisor.allowed_uid, 0);
+        assert_eq!(config.gvisor.max_connections, 256);
     }
 
     #[test]
@@ -352,6 +412,34 @@ devices:
         assert_eq!(compiled.devices.len(), 1);
         assert_eq!(compiled.egress[0].port_min, 53);
         assert_eq!(compiled.devices[0].kind, oxmoat_common::device_kind::CHAR);
+    }
+
+    #[test]
+    fn gvisor_section_validates() {
+        let config = parse(
+            r#"
+gvisor:
+  enabled: true
+  socket: /run/oxmoat/gvisor.sock
+  allowedUid: 1000
+  socketGid: 1000
+  maxConnections: 32
+"#,
+        );
+        assert!(config.gvisor.enabled);
+        assert_eq!(config.gvisor.allowed_uid, 1000);
+        assert_eq!(config.gvisor.max_connections, 32);
+        let relative = format!("{BASE}gvisor:\n  enabled: true\n  socket: relative\n");
+        assert!(AgentConfig::from_yaml_str(&relative)
+            .unwrap_err()
+            .to_string()
+            .contains("absolute"));
+        let zero = format!("{BASE}gvisor:\n  enabled: true\n  maxConnections: 0\n");
+        assert!(AgentConfig::from_yaml_str(&zero)
+            .unwrap_err()
+            .to_string()
+            .contains("maxConnections"));
+        assert!(AgentConfig::from_yaml_str(&format!("{BASE}gvisor:\n  bogus: 1\n")).is_err());
     }
 
     #[test]

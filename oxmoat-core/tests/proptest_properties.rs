@@ -10,6 +10,8 @@ use oxmoat_core::caps::{
 };
 use oxmoat_core::control::parse_request;
 use oxmoat_core::decode::decode;
+use oxmoat_core::gvisor::proto::{common, container, sentry, syscall};
+use oxmoat_core::gvisor::wire::{self, Decoded};
 use oxmoat_core::http::{parse_request_head, Method, Route};
 use oxmoat_core::metrics::Registry;
 use oxmoat_core::policy::tetragon::TracingPolicy;
@@ -18,6 +20,7 @@ use oxmoat_core::syscalls::Arch;
 use oxmoat_core::tracepoint::parse_format;
 use oxmoat_core::verifier::parse_verifier_stats;
 use proptest::prelude::*;
+use prost::Message;
 
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES")
@@ -216,5 +219,122 @@ proptest! {
             prop_assert_eq!(arch.nr(name), Some(nr));
         }
     }
+
+    // gVisor wire input is untrusted (gVisor asks monitors to assume the
+    // Sentry may be compromised). Decoding any bytes must terminate without a
+    // panic and must never allocate beyond the message limit.
+    #[test]
+    fn gvisor_wire_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+        let _ = wire::decode_handshake(&bytes);
+        if let Ok((header, decoded)) = wire::decode_datagram(&bytes) {
+            let _ = wire::message_type_name(header.message_type);
+            let _ = oxmoat_core::gvisor::point::map(decoded, Arch::X86_64);
+        }
+    }
+
+    // encode -> decode round trip for the mapped protobuf types.
+    #[test]
+    fn gvisor_points_round_trip(
+        tgid in any::<i32>(),
+        tid in any::<i32>(),
+        sysno in any::<u64>(),
+        arg in any::<u64>(),
+        path in "[a-z/]{0,40}",
+        container_id in "[a-z0-9]{0,40}",
+    ) {
+        let context = common::ContextData {
+            time_ns: 1_700_000_000_000_000_000,
+            thread_id: tid,
+            thread_group_id: tgid,
+            container_id,
+            process_name: "p".to_owned(),
+            ..Default::default()
+        };
+        let open = syscall::Open {
+            context_data: Some(context.clone()),
+            exit: None,
+            sysno,
+            fd: -100,
+            fd_path: String::new(),
+            pathname: path.clone(),
+            flags: 0,
+            mode: 0,
+        };
+        let bytes = wire::encode_datagram(
+            common::MessageType::MessageSyscallOpen as u16,
+            7,
+            &open.encode_to_vec(),
+        );
+        let (header, decoded) = wire::decode_datagram(&bytes).unwrap();
+        prop_assert_eq!(header.dropped_count, 7);
+        match decoded {
+            Decoded::Open(value) => {
+                prop_assert_eq!(value.pathname, path.clone());
+                prop_assert_eq!(value.context_data.unwrap().thread_group_id, tgid);
+            }
+            other => prop_assert!(false, "wrong type {other:?}"),
+        }
+
+        let raw = syscall::Syscall {
+            context_data: Some(context),
+            exit: None,
+            sysno,
+            arg1: arg,
+            arg2: 0,
+            arg3: 0,
+            arg4: 0,
+            arg5: 0,
+            arg6: 0,
+        };
+        let bytes = wire::encode_datagram(
+            common::MessageType::MessageSyscallRaw as u16,
+            0,
+            &raw.encode_to_vec(),
+        );
+        match wire::decode_datagram(&bytes).unwrap().1 {
+            Decoded::RawSyscall(value) => prop_assert_eq!(value.arg1, arg),
+            other => prop_assert!(false, "wrong type {other:?}"),
+        }
+
+        let start = container::Start {
+            context_data: Some(common::ContextData {
+                thread_group_id: tgid,
+                ..Default::default()
+            }),
+            id: "c".to_owned(),
+            cwd: "/".to_owned(),
+            args: vec![],
+            env: vec![],
+            terminal: false,
+        };
+        let bytes = wire::encode_datagram(
+            common::MessageType::MessageContainerStart as u16,
+            0,
+            &start.encode_to_vec(),
+        );
+        prop_assert!(matches!(
+            wire::decode_datagram(&bytes).unwrap().1,
+            Decoded::ContainerStart(_)
+        ));
+
+        let exec = sentry::ExecveInfo {
+            context_data: Some(common::ContextData {
+                thread_group_id: tgid,
+                ..Default::default()
+            }),
+            binary_path: path,
+            ..Default::default()
+        };
+        let bytes = wire::encode_datagram(
+            common::MessageType::MessageSentryExec as u16,
+            0,
+            &exec.encode_to_vec(),
+        );
+        prop_assert!(matches!(
+            wire::decode_datagram(&bytes).unwrap().1,
+            Decoded::SentryExec(_)
+        ));
+    }
+
 
 }

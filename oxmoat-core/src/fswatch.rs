@@ -209,8 +209,6 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, WatchError> {
     })
 }
 
-/// Floor between two event-triggered (forced) rescans.
-pub const FORCED_RESCAN_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// A forced rescan may run again only after this many times its own cost.
 pub const FORCED_RESCAN_COST_FACTOR: u32 = 10;
 
@@ -219,12 +217,17 @@ pub const FORCED_RESCAN_COST_FACTOR: u32 = 10;
 /// Every event for an inode user space does not know used to force a full
 /// rescan, so a slow scan (19 s on a large filesystem) stalled event
 /// processing for each such event, and anyone able to create files in a
-/// watched directory could keep the agent busy. Cheap scans stay responsive
-/// (cert rotation), expensive ones get at most ~1/`FORCED_RESCAN_COST_FACTOR`
-/// of the event loop. The 30 s periodic rescan is not limited by this.
+/// watched directory could keep the agent busy. The bound is relative to the
+/// scan's own cost, so forced rescans never take more than about
+/// 1/`FORCED_RESCAN_COST_FACTOR` of the event loop. There is deliberately no
+/// fixed floor: a cheap scan must stay immediately available, because a file
+/// created right after a scan (cert rotation, an sshd drop-in written just
+/// after startup) is only named by the rescan its first event triggers. A
+/// 250 ms floor made that event carry an empty path. The 30 s periodic
+/// rescan is not limited by this.
 #[must_use]
 pub fn forced_rescan_allowed(since_last: Duration, last_cost: Duration) -> bool {
-    since_last >= FORCED_RESCAN_MIN_INTERVAL.max(last_cost * FORCED_RESCAN_COST_FACTOR)
+    since_last >= last_cost * FORCED_RESCAN_COST_FACTOR
 }
 
 /// Where each pattern can match, without walking more than it needs.
@@ -551,9 +554,11 @@ mod tests {
     #[test]
     fn forced_rescans_are_rate_limited_by_their_cost() {
         let ms = Duration::from_millis;
-        // Cheap scans: the 250 ms floor applies.
-        assert!(!forced_rescan_allowed(ms(100), ms(2)));
-        assert!(forced_rescan_allowed(ms(250), ms(2)));
+        // Regression: a file created right after a cheap scan must be
+        // resolvable at once (an sshd drop-in 0-250 ms after startup).
+        assert!(forced_rescan_allowed(ms(5), Duration::from_micros(300)));
+        assert!(forced_rescan_allowed(ms(20), ms(2)));
+        assert!(!forced_rescan_allowed(ms(10), ms(2)));
         // A 19 s scan may not be forced again for 190 s.
         assert!(!forced_rescan_allowed(ms(60_000), ms(19_000)));
         assert!(forced_rescan_allowed(ms(190_000), ms(19_000)));

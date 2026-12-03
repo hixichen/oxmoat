@@ -1401,8 +1401,10 @@ reports `byte_order` only as that refusal. Status per item:
      compat from the same field and emits **one** event kind,
      `compat_syscall`, carrying the raw number, `arch` and the usual
      pid/cgroup/container fields. It is rate-limited per task like every noisy
-     syscall event. The tracepoint is attached whenever the guard enforces,
-     even when the policy has no syscall rules.
+     syscall event. The tracepoint is attached whenever compat syscalls are
+     detectable (the kernel accepts them and BTF resolved the marker field),
+     in audit mode (alert) as in enforce mode (kill), even when the policy has
+     no syscall rules; a kernel without CONFIG_COMPAT keeps the zero-cost path.
    - One built-in rule, `builtin-no-32bit` (action `block`, scope `all`), gives
      the event a rule and a mode. Its mode resolves exactly like every other
      rule: agent mode ∧ policy mask ∧ selector. It is audit unless the agent

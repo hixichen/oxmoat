@@ -1725,7 +1725,11 @@ fn attach_planned(
         attached.files = crate::fmod::count(&attached.fmod, "files");
         attached.path_chmod = true;
     }
-    attached.syscalls = attach_syscall(ebpf, plan, compiled);
+    // The 32-bit guard alerts in audit mode too, so `sys_enter` is needed
+    // whenever it can detect anything: the kernel accepts compat syscalls and
+    // BTF resolved the arch's marker field (DESIGN §23.2).
+    let compat_detectable = capabilities.compat_syscalls && capabilities.compat_guard;
+    attached.syscalls = attach_syscall(ebpf, plan, compiled, compat_detectable);
     attached.ssh = attach_ssh_auth(ebpf, plan, compiled);
     let (method, downgraded) =
         attach_syscall_enforcement(ebpf, plan, capabilities, compiled, btf.as_ref(), maps);
@@ -2136,15 +2140,21 @@ fn attach_ssh_auth(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy
 
 /// Attach the planned syscall program: raw tracepoint first, tracepoint
 /// fallback (DESIGN §14.2). Failure degrades syscall monitoring with a warning.
-fn attach_syscall(ebpf: &mut Ebpf, plan: &AttachPlan, compiled: &CompiledPolicy) -> usize {
-    // No syscall rule and no observe entry: attaching `sys_enter` would add a
-    // program invocation to every syscall for nothing. This was 36 ns/syscall
-    // in the M12 benchmark. The one exception is the built-in 32-bit guard in
-    // enforce mode: it kills from `sys_enter` where compat is detected, so
-    // that tracepoint is required even with no user syscall rules.
+fn attach_syscall(
+    ebpf: &mut Ebpf,
+    plan: &AttachPlan,
+    compiled: &CompiledPolicy,
+    compat_detectable: bool,
+) -> usize {
+    // No syscall rule, no observe entry and no way for the built-in 32-bit
+    // guard to fire: attaching `sys_enter` would add a program invocation to
+    // every syscall for nothing (36 ns/syscall in the M12 benchmark). The
+    // guard needs `sys_enter` in audit mode (alert) as well as in enforce mode
+    // (kill), so it is attached whenever compat syscalls are detectable; a
+    // kernel without CONFIG_COMPAT keeps the zero-cost path.
     let compat_kills = compiled.compat_guard.mode == Mode::Enforce
         && compiled.compat_guard.action != RuleAction::Observe;
-    if compiled.syscall_filter.is_empty() && !compat_kills {
+    if compiled.syscall_filter.is_empty() && !compat_kills && !compat_detectable {
         return 0;
     }
     let result = match plan.syscalls.method {

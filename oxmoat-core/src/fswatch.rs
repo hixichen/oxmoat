@@ -46,6 +46,10 @@ pub struct Expansion {
     /// Reverse map used by user space to fill `FileEvent.path` (the kernel
     /// path is best-effort and the watched inode set is refreshed on events).
     pub paths: BTreeMap<InodeKey, PathBuf>,
+    /// Directory entries examined. Bounded by what the patterns can match: a
+    /// literal path is one `lstat`, and a glob walks only below its deepest
+    /// existing literal directory, no deeper than the pattern reaches.
+    pub visited: usize,
 }
 
 /// Difference between two expansions.
@@ -169,8 +173,23 @@ pub fn expand_with_excludes(
         Some(build_globset(exclude_paths)?)
     };
     let mut expansion = Expansion::default();
-    for root in search_roots(patterns) {
-        walk(&root, &set, excludes.as_ref(), &mut expansion);
+    let plan = search_plan(patterns);
+    for path in &plan.literals {
+        expansion.visited += 1;
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !excludes
+            .as_ref()
+            .is_some_and(|exclude| exclude.is_match(path))
+        {
+            let key = inode_key(&metadata);
+            expansion.inodes.insert(key);
+            expansion.paths.insert(key, path.clone());
+        }
+    }
+    for (root, levels) in &plan.roots {
+        walk(root, *levels, &set, excludes.as_ref(), &mut expansion);
     }
     Ok(expansion)
 }
@@ -190,30 +209,82 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, WatchError> {
     })
 }
 
-/// Directory to start walking for each pattern: the longest literal prefix.
-fn search_roots(patterns: &[String]) -> BTreeSet<PathBuf> {
-    let mut roots = BTreeSet::new();
-    for pattern in patterns {
-        let end = pattern
-            .char_indices()
-            .find(|(_, ch)| matches!(ch, '*' | '?' | '[' | '{'))
-            .map_or(pattern.len(), |(index, _)| index);
-        let prefix = Path::new(&pattern[..end]);
-        let root = if prefix.is_dir() {
-            prefix.to_path_buf()
-        } else {
-            prefix
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("/"))
-                .to_path_buf()
-        };
-        roots.insert(root);
-    }
-    roots
+/// Floor between two event-triggered (forced) rescans.
+pub const FORCED_RESCAN_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// A forced rescan may run again only after this many times its own cost.
+pub const FORCED_RESCAN_COST_FACTOR: u32 = 10;
+
+/// Whether an event-triggered rescan may run now.
+///
+/// Every event for an inode user space does not know used to force a full
+/// rescan, so a slow scan (19 s on a large filesystem) stalled event
+/// processing for each such event, and anyone able to create files in a
+/// watched directory could keep the agent busy. Cheap scans stay responsive
+/// (cert rotation), expensive ones get at most ~1/`FORCED_RESCAN_COST_FACTOR`
+/// of the event loop. The 30 s periodic rescan is not limited by this.
+#[must_use]
+pub fn forced_rescan_allowed(since_last: Duration, last_cost: Duration) -> bool {
+    since_last >= FORCED_RESCAN_MIN_INTERVAL.max(last_cost * FORCED_RESCAN_COST_FACTOR)
 }
 
-fn walk(root: &Path, set: &GlobSet, excludes: Option<&GlobSet>, expansion: &mut Expansion) {
+/// Where each pattern can match, without walking more than it needs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SearchPlan {
+    /// Patterns without glob characters: one `lstat` each, no walk.
+    literals: BTreeSet<PathBuf>,
+    /// Walk roots and how many levels below the root a match can be.
+    roots: BTreeMap<PathBuf, usize>,
+}
+
+fn is_glob_char(ch: char) -> bool {
+    matches!(ch, '*' | '?' | '[' | '{')
+}
+
+/// A glob walks from its deepest literal *directory* (the prefix up to the
+/// last `/` before the first glob character) and never from a parent: a
+/// missing prefix means nothing can match yet, and the periodic rescan picks
+/// it up once it exists. Widening to the parent used to walk all of
+/// `/var/lib` for `/var/lib/etcd/**` on a node without etcd (19 s on a CI
+/// runner with container images), and the whole parent subtree for every
+/// exact file path.
+fn search_plan(patterns: &[String]) -> SearchPlan {
+    let mut plan = SearchPlan::default();
+    for pattern in patterns {
+        let Some(first_glob) = pattern.find(is_glob_char) else {
+            plan.literals.insert(PathBuf::from(pattern));
+            continue;
+        };
+        let Some(slash) = pattern[..first_glob].rfind('/') else {
+            continue;
+        };
+        let root = if slash == 0 {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(&pattern[..slash])
+        };
+        let rest = &pattern[slash + 1..];
+        let levels = if rest.contains("**") {
+            MAX_DEPTH
+        } else {
+            rest.split('/')
+                .filter(|part| !part.is_empty())
+                .count()
+                .min(MAX_DEPTH)
+        };
+        let entry = plan.roots.entry(root).or_insert(0);
+        *entry = (*entry).max(levels);
+    }
+    plan
+}
+
+/// Walk `root`, examining entries up to `levels` below it.
+fn walk(
+    root: &Path,
+    levels: usize,
+    set: &GlobSet,
+    excludes: Option<&GlobSet>,
+    expansion: &mut Expansion,
+) {
     let mut budget = MAX_ENTRIES;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -221,7 +292,10 @@ fn walk(root: &Path, set: &GlobSet, excludes: Option<&GlobSet>, expansion: &mut 
             continue;
         };
         let dir_key = inode_key(&metadata);
-        if set.is_match(&dir) && !excludes.is_some_and(|exclude| exclude.is_match(&dir)) {
+        // `root/**` matches the root directory as `root/` (with the slash):
+        // watching it is what catches files created directly inside it.
+        let matched = set.is_match(&dir) || (depth == 0 && set.is_match(dir.join("")));
+        if matched && !excludes.is_some_and(|exclude| exclude.is_match(&dir)) {
             expansion.inodes.insert(dir_key);
             expansion.paths.insert(dir_key, dir.clone());
         }
@@ -233,6 +307,7 @@ fn walk(root: &Path, set: &GlobSet, excludes: Option<&GlobSet>, expansion: &mut 
                 return;
             }
             budget -= 1;
+            expansion.visited += 1;
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             let Ok(file_type) = entry.file_type() else {
@@ -250,7 +325,9 @@ fn walk(root: &Path, set: &GlobSet, excludes: Option<&GlobSet>, expansion: &mut 
                 // read/write (and block unrelated files). Recursive globs
                 // already match their directories explicitly.
             }
-            if file_type.is_dir() && depth < MAX_DEPTH {
+            // Entries of `dir` sit at level `depth + 1`; descend only while a
+            // deeper level can still match.
+            if file_type.is_dir() && depth + 1 < levels {
                 stack.push((path, depth + 1));
             }
         }
@@ -394,6 +471,92 @@ mod tests {
         let pattern = format!("{}/does-not-exist/**", dir.path().display());
         let expansion = expand(&[pattern]).unwrap();
         assert!(expansion.inodes.is_empty());
+    }
+
+    #[test]
+    fn missing_glob_prefix_does_not_walk_the_parent() {
+        // Regression: `/var/lib/etcd/**` without etcd walked all of /var/lib.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            write(&dir.path().join(format!("big/{i}/{i}/file")));
+        }
+        let pattern = format!("{}/etcd/**", dir.path().display());
+        let expansion = expand(&[pattern]).unwrap();
+        assert!(expansion.inodes.is_empty());
+        assert_eq!(expansion.visited, 0, "a missing prefix must not be walked");
+    }
+
+    #[test]
+    fn literal_paths_are_one_lstat_and_never_walk_the_parent() {
+        // Regression: an exact file path walked its whole parent subtree.
+        let dir = tempfile::tempdir().unwrap();
+        let kubelet = dir.path().join("bin/kubelet");
+        write(&kubelet);
+        for i in 0..50 {
+            write(&dir.path().join(format!("bin/sub{i}/deep/file")));
+        }
+        let missing = dir.path().join("bin/kubeadm");
+        let patterns = vec![kubelet.display().to_string(), missing.display().to_string()];
+        let expansion = expand(&patterns).unwrap();
+        assert_eq!(expansion.inodes.len(), 1);
+        assert!(expansion.inodes.contains(&key(&kubelet)));
+        assert_eq!(
+            expansion.visited, 2,
+            "two literal patterns, two lstat calls"
+        );
+    }
+
+    #[test]
+    fn single_level_glob_does_not_descend() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("kubernetes/admin.conf");
+        write(&conf);
+        for i in 0..50 {
+            write(&dir.path().join(format!("kubernetes/sub{i}/deep/x.conf")));
+        }
+        let pattern = format!("{}/kubernetes/*.conf", dir.path().display());
+        let expansion = expand(&[pattern]).unwrap();
+        assert_eq!(expansion.inodes.len(), 1);
+        assert!(expansion.inodes.contains(&key(&conf)));
+        // admin.conf plus the 50 sub-directories at level 1, nothing deeper.
+        assert_eq!(expansion.visited, 51);
+    }
+
+    #[test]
+    fn search_plan_roots_and_levels() {
+        let plan = search_plan(&[
+            "/etc/kubernetes/pki/**".to_owned(),
+            "/etc/kubernetes/*.conf".to_owned(),
+            "/home/*/.ssh/authorized_keys".to_owned(),
+            "/var/log/kube-*.log".to_owned(),
+            "/usr/bin/kubelet".to_owned(),
+            "/*.key".to_owned(),
+        ]);
+        assert_eq!(
+            plan.literals,
+            BTreeSet::from([PathBuf::from("/usr/bin/kubelet")])
+        );
+        assert_eq!(
+            plan.roots,
+            BTreeMap::from([
+                (PathBuf::from("/"), 1),
+                (PathBuf::from("/etc/kubernetes"), 1),
+                (PathBuf::from("/etc/kubernetes/pki"), MAX_DEPTH),
+                (PathBuf::from("/home"), 3),
+                (PathBuf::from("/var/log"), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn forced_rescans_are_rate_limited_by_their_cost() {
+        let ms = Duration::from_millis;
+        // Cheap scans: the 250 ms floor applies.
+        assert!(!forced_rescan_allowed(ms(100), ms(2)));
+        assert!(forced_rescan_allowed(ms(250), ms(2)));
+        // A 19 s scan may not be forced again for 190 s.
+        assert!(!forced_rescan_allowed(ms(60_000), ms(19_000)));
+        assert!(forced_rescan_allowed(ms(190_000), ms(19_000)));
     }
 
     #[test]

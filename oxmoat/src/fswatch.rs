@@ -42,6 +42,8 @@ pub struct FileWatch {
     recent: RecentPaths,
     exe: BTreeMap<InodeKey, u32>,
     last_scan: Instant,
+    /// Duration of the last rescan; bounds event-triggered rescans.
+    last_scan_cost: Duration,
 }
 
 impl FileWatch {
@@ -76,6 +78,7 @@ impl FileWatch {
             recent: RecentPaths::new(RECENT_CAPACITY, RECENT_TTL),
             exe: BTreeMap::new(),
             last_scan: Instant::now(),
+            last_scan_cost: Duration::ZERO,
         };
         state.rescan(true)?;
         Ok(state)
@@ -152,6 +155,9 @@ impl FileWatch {
         if let Some(path) = self.path_for(dev, ino) {
             return Some(path);
         }
+        if !fswatch::forced_rescan_allowed(self.last_scan.elapsed(), self.last_scan_cost) {
+            return None;
+        }
         self.rescan(true).ok()?;
         self.path_for(dev, ino)
     }
@@ -172,6 +178,7 @@ impl FileWatch {
             let Expansion {
                 inodes,
                 paths: rule_paths,
+                ..
             } = expansion;
             paths.extend(rule_paths);
             for key in inodes {
@@ -227,6 +234,7 @@ impl FileWatch {
         }
         self.desired = desired;
         self.paths = paths;
+        self.last_scan_cost = started.elapsed();
 
         self.refresh_exe_allow()?;
         Ok(changed)

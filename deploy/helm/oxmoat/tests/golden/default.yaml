@@ -5,11 +5,13 @@ kind: Namespace
 metadata:
   name: oxmoat
   labels:
+    helm.sh/chart: oxmoat-0.2.0
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
     app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.2.0
 ---
 # Source: oxmoat/templates/serviceaccount.yaml
 apiVersion: v1
@@ -18,12 +20,15 @@ metadata:
   name: oxmoat
   namespace: oxmoat
   labels:
+    helm.sh/chart: oxmoat-0.2.0
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
     app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.2.0
-# The agent uses no Kubernetes API; do not project a token.
+# The agent never calls the Kubernetes API, so no token is projected and the
+# chart ships no RBAC objects.
 automountServiceAccountToken: false
 ---
 # Source: oxmoat/templates/configmap-agent.yaml
@@ -33,11 +38,13 @@ metadata:
   name: oxmoat-config
   namespace: oxmoat
   labels:
+    helm.sh/chart: oxmoat-0.2.0
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
     app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.2.0
 data:
   oxmoat.yaml: |
     apiVersion: oxmoat.dev/v1alpha1
@@ -64,11 +71,13 @@ metadata:
   name: oxmoat-policies
   namespace: oxmoat
   labels:
+    helm.sh/chart: oxmoat-0.2.0
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
     app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.2.0
 data:
   default.yaml: |
     apiVersion: oxmoat.dev/v1alpha1
@@ -145,11 +154,13 @@ metadata:
   name: oxmoat-metrics
   namespace: oxmoat
   labels:
+    helm.sh/chart: oxmoat-0.2.0
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
     app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.2.0
 spec:
   clusterIP: None
   type: ClusterIP
@@ -169,11 +180,13 @@ metadata:
   name: oxmoat
   namespace: oxmoat
   labels:
+    helm.sh/chart: oxmoat-0.2.0
     app.kubernetes.io/name: oxmoat
     app.kubernetes.io/instance: oxmoat
     app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: oxmoat-0.2.0
 spec:
   selector:
     matchLabels:
@@ -183,18 +196,26 @@ spec:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 10%
+  minReadySeconds: 10
+  revisionHistoryLimit: 5
   template:
     metadata:
       labels:
+        helm.sh/chart: oxmoat-0.2.0
         app.kubernetes.io/name: oxmoat
         app.kubernetes.io/instance: oxmoat
+        app.kubernetes.io/version: "0.2.0"
+        app.kubernetes.io/component: agent
+        app.kubernetes.io/part-of: oxmoat
+        app.kubernetes.io/managed-by: Helm
       annotations:
-        checksum/policies: 82e150c2d9be37a1b5bf3445ca6f9629a4dc6c68792c872b0a682cc9447ec07c
-        checksum/config: 1f0cacf94df084077d6f94cb9ce119d357079a41a619f3277c67591ec9e288b4
+        checksum/config: c94887449a3d8f497d549cfb7f14e60909eab643356bf6414c125beef4ba87fa
+        checksum/policies: 57babdf423ef50354b5b010cab6c2fd8dbbe055843ff0bf9a7af4db12590dcc3
     spec:
-      hostPID: true
       serviceAccountName: oxmoat
       automountServiceAccountToken: false
+      hostPID: true
+      dnsPolicy: ClusterFirst
       priorityClassName: system-node-critical
       terminationGracePeriodSeconds: 30
       nodeSelector:
@@ -203,7 +224,7 @@ spec:
         - operator: Exists
       containers:
         - name: oxmoat
-          image: ghcr.io/hixichen/oxmoat:0.2.0
+          image: "ghcr.io/hixichen/oxmoat:0.2.0"
           imagePullPolicy: IfNotPresent
           command: ["/oxmoat"]
           args:
@@ -216,14 +237,33 @@ spec:
             - json
             - --log-level
             - info
+            - --mode
+            - audit
+            - --listen
+            - "0.0.0.0:9464"
           ports:
             - name: metrics
               containerPort: 9464
               protocol: TCP
           securityContext:
-            allowPrivilegeEscalation: true
-            privileged: true
+            privileged: false
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
             readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - BPF
+                - PERFMON
+                - SYS_ADMIN
+                - SYS_RESOURCE
+                - SYS_PTRACE
+                - DAC_READ_SEARCH
+            seccompProfile:
+              type: Unconfined
           resources:
             limits:
               cpu: 500m
@@ -231,6 +271,15 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            successThreshold: 1
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /healthz
@@ -238,6 +287,7 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 30
             timeoutSeconds: 5
+            successThreshold: 1
             failureThreshold: 3
           readinessProbe:
             httpGet:
@@ -246,6 +296,7 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
+            successThreshold: 1
             failureThreshold: 3
           volumeMounts:
             - name: btf
@@ -288,54 +339,123 @@ spec:
             - name: policies
               mountPath: /etc/oxmoat/policies
               readOnly: true
+            - name: run
+              mountPath: /run
       volumes:
         - name: btf
           hostPath:
             path: /sys/kernel/btf
-            type: Directory
+            type: "Directory"
         - name: debugfs
           hostPath:
             path: /sys/kernel/debug
-            type: Directory
+            type: "Directory"
         - name: tracing
           hostPath:
             path: /sys/kernel/tracing
-            type: Directory
+            type: "Directory"
         - name: securityfs
           hostPath:
             path: /sys/kernel/security
-            type: Directory
+            type: "Directory"
         - name: bpf
           hostPath:
             path: /sys/fs/bpf
-            type: DirectoryOrCreate
+            type: "DirectoryOrCreate"
         - name: kube
           hostPath:
             path: /etc/kubernetes
-            type: DirectoryOrCreate
+            type: "DirectoryOrCreate"
         - name: etcd
           hostPath:
             path: /var/lib/etcd
-            type: DirectoryOrCreate
+            type: "DirectoryOrCreate"
         - name: kubelet
           hostPath:
             path: /var/lib/kubelet
-            type: DirectoryOrCreate
+            type: "DirectoryOrCreate"
         - name: containerd
           hostPath:
             path: /var/lib/containerd
-            type: DirectoryOrCreate
+            type: "DirectoryOrCreate"
         - name: docker
           hostPath:
             path: /var/lib/docker
-            type: DirectoryOrCreate
+            type: "DirectoryOrCreate"
         - name: ssh
           hostPath:
             path: /etc/ssh
-            type: Directory
+            type: "Directory"
         - name: agent-config
           configMap:
             name: oxmoat-config
         - name: policies
-          configMap:
-            name: oxmoat-policies
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: oxmoat-policies
+        # The scratch root filesystem is read-only; /run holds the root-only
+        # mode socket (and is the parent of the gVisor hostPath mount).
+        - name: run
+          emptyDir: {}
+---
+# Source: oxmoat/templates/tests/readyz-test.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: oxmoat-readyz-test
+  namespace: oxmoat
+  labels:
+    helm.sh/chart: oxmoat-0.2.0
+    app.kubernetes.io/name: oxmoat
+    app.kubernetes.io/instance: oxmoat
+    app.kubernetes.io/version: "0.2.0"
+    app.kubernetes.io/component: agent
+    app.kubernetes.io/part-of: oxmoat
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: readyz
+      image: "docker.io/library/busybox:1.36.1"
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          url="http://oxmoat-metrics:9464/readyz"
+          i=0
+          while [ "$i" -lt 30 ]; do
+            if wget -q -O /dev/null "$url"; then
+              echo "readyz OK: $url"
+              exit 0
+            fi
+            i=$((i + 1))
+            sleep 2
+          done
+          echo "readyz did not return HTTP 200: $url" >&2
+          exit 1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 50m
+          memory: 32Mi

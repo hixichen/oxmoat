@@ -1,0 +1,35 @@
+oxmoat {{ .Chart.AppVersion }} is deployed to namespace {{ .Release.Namespace }} in
+{{ .Values.mode }} mode. It runs one pod per Linux node that has BPF, BTF and the
+required capabilities (see "kubectl describe ds/{{ include "oxmoat.fullname" . }}").
+
+Check the rollout (one pod per node; can take tens of seconds per node):
+
+  kubectl rollout status daemonset/{{ include "oxmoat.fullname" . }} -n {{ .Release.Namespace }}
+  kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "oxmoat.name" . }}
+
+Read the agent's JSON Lines events and startup report:
+
+  kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "oxmoat.name" . }} -f
+
+Check readiness and metrics (the image has no shell or curl, so port-forward):
+
+  kubectl port-forward -n {{ .Release.Namespace }} daemonset/{{ include "oxmoat.fullname" . }} {{ .Values.service.port }}:{{ .Values.listen.port }}
+  curl http://127.0.0.1:{{ .Values.service.port }}/readyz
+  curl http://127.0.0.1:{{ .Values.service.port }}/metrics
+
+Switch modes without a restart (every switch is an `agent` event):
+
+  kubectl exec -n {{ .Release.Namespace }} daemonset/{{ include "oxmoat.fullname" . }} -- /oxmoat mode get
+  kubectl exec -n {{ .Release.Namespace }} daemonset/{{ include "oxmoat.fullname" . }} -- /oxmoat mode set enforce
+  kubectl exec -n {{ .Release.Namespace }} daemonset/{{ include "oxmoat.fullname" . }} -- /oxmoat mode set audit
+
+`{{ .Values.mode }}` is the agent-level cap from values. A policy whose own document
+says `mode: audit` still only reports `would_block`, even after `mode set enforce`.
+
+Verify the chart's readiness test (needs tests.enabled=true, the default):
+
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+Run the agent itself as a node check (loads every program without attaching):
+
+  kubectl exec -n {{ .Release.Namespace }} daemonset/{{ include "oxmoat.fullname" . }} -- /oxmoat doctor --load-all

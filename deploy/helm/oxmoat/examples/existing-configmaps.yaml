@@ -1,0 +1,11 @@
+# Use ConfigMaps managed outside the chart (GitOps, a secrets manager, ...).
+#
+# The policy ConfigMap is projected into /etc/oxmoat/policies next to any
+# inline policies; the agent config ConfigMap must contain an `oxmoat.yaml`
+# key and is mounted at /etc/oxmoat/oxmoat.yaml.
+policies: null
+extraPolicies: []
+existingPolicyConfigMap: oxmoat-policies-custom
+
+agentConfig:
+  existingConfigMap: oxmoat-config-custom

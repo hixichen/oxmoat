@@ -1,0 +1,6 @@
+# Trace gVisor sandboxes through the runsc seccheck remote sink.
+#
+# The socket directory is the chart's only writable host mount. Install the
+# pod-init config from deploy/gvisor/ on the node first.
+gvisor:
+  enabled: true

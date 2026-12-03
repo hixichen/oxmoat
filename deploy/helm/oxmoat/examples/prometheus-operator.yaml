@@ -1,0 +1,23 @@
+# Prometheus Operator scraping plus an ingress restriction.
+#
+# The ServiceMonitor/PodMonitor objects are rendered only when the
+# monitoring.coreos.com/v1 API is present.
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+  podMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus

@@ -1,0 +1,57 @@
+{{- if .Values.tests.enabled }}
+{{- if not .Values.service.enabled }}
+{{- fail "tests.enabled requires service.enabled: the helm test reaches /readyz through the metrics Service" }}
+{{- end }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "oxmoat.fullname" . }}-readyz-test
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oxmoat.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: readyz
+      image: "{{ .Values.tests.image.repository }}:{{ .Values.tests.image.tag }}"
+      imagePullPolicy: {{ .Values.tests.image.pullPolicy }}
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          url="http://{{ default (include "oxmoat.metricsServiceName" .) .Values.tests.service }}:{{ .Values.service.port }}/readyz"
+          i=0
+          while [ "$i" -lt 30 ]; do
+            if wget -q -O /dev/null "$url"; then
+              echo "readyz OK: $url"
+              exit 0
+            fi
+            i=$((i + 1))
+            sleep 2
+          done
+          echo "readyz did not return HTTP 200: $url" >&2
+          exit 1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 50m
+          memory: 32Mi
+{{- end }}

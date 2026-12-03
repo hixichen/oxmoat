@@ -1,8 +1,14 @@
 {{- if .Values.namespace.create }}
+{{- if and .Values.namespace.name (ne .Values.namespace.name .Release.Namespace) }}
+{{- fail (printf "namespace.name %q must match the Helm release namespace %q (or set namespace.create=false)" .Values.namespace.name .Release.Namespace) }}
+{{- end }}
+{{- $namespace := include "oxmoat.namespaceName" . }}
+{{- if ne $namespace "default" }}
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .Values.namespace.name }}
+  name: {{ $namespace }}
   labels:
     {{- include "oxmoat.labels" . | nindent 4 }}
+{{- end }}
 {{- end }}

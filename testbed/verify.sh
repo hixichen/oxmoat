@@ -92,12 +92,28 @@ clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
 tests() { cargo test --workspace; }
 release_build() { cargo build --release -p oxmoat; }
 static_build() { ./scripts/build-static.sh --target "$TARGET"; }
-helm_lint() { "$HELM" lint deploy/helm/oxmoat; }
+helm_lint() {
+  "$HELM" lint --strict deploy/helm/oxmoat &&
+    for values in deploy/helm/oxmoat/examples/*.yaml; do
+      "$HELM" lint --strict deploy/helm/oxmoat -f "$values" || return 1
+    done &&
+    "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat \
+      --api-versions monitoring.coreos.com/v1 \
+      -f deploy/helm/oxmoat/examples/prometheus-operator.yaml >/dev/null &&
+    for bad in mode=bogus bogusKey=1 image.tag=latest; do
+      if "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat --set "$bad" >/dev/null 2>&1; then
+        echo "helm template accepted --set $bad (values schema not enforced)" >&2
+        return 1
+      fi
+    done
+}
 helm_golden() {
   "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat >"$RUN_DIR/render.yaml" &&
     diff -u deploy/helm/oxmoat/tests/golden/default.yaml "$RUN_DIR/render.yaml" &&
-    "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat       --set gvisor.enabled=true >"$RUN_DIR/render-gvisor.yaml" &&
-    diff -u deploy/helm/oxmoat/tests/golden/gvisor.yaml "$RUN_DIR/render-gvisor.yaml"
+    "$HELM" template oxmoat deploy/helm/oxmoat --namespace oxmoat \
+      --set gvisor.enabled=true >"$RUN_DIR/render-gvisor.yaml" &&
+    diff -u deploy/helm/oxmoat/tests/golden/gvisor.yaml "$RUN_DIR/render-gvisor.yaml" &&
+    HELM="$HELM" ./scripts/render-k8s.sh --check
 }
 verifier() { OXMOAT_BIN="$RELEASE_BIN" ./testbed/verifier-report.sh; }
 matrix() { ./testbed/check-matrix.sh; }

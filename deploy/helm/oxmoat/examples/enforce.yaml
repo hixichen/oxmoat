@@ -1,0 +1,20 @@
+# Enforce one narrow rule and keep everything else in audit.
+#
+# The agent-level `mode` caps every policy: enforce only promotes rules whose
+# own policy document resolves to enforce. Roll out in audit first, confirm
+# the `would_block` events are the ones you expect, then apply this file.
+mode: enforce
+policies:
+  deny-ptrace: |
+    apiVersion: oxmoat.dev/v1alpha1
+    kind: Policy
+    mode: enforce
+    scope: all
+    output:
+      - stdout
+    syscalls:
+      rules:
+        - name: deny-ptrace-in-containers
+          syscalls: [ptrace]
+          scope: containers
+          action: block

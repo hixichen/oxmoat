@@ -1,3 +1,6 @@
-tests/
+# Golden files and examples are development inputs, not part of the package.
+tests/golden/
+examples/
 .git/
+.gitignore
 *.swp

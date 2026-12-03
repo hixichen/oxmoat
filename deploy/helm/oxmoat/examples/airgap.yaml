@@ -1,0 +1,7 @@
+# Digest-pinned image and private registry credentials.
+image:
+  repository: registry.internal.example/security/oxmoat
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  pullPolicy: IfNotPresent
+  imagePullSecrets:
+    - name: registry-credentials

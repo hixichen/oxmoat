@@ -237,6 +237,52 @@ jobs:
             exit 1
           fi
 
+  helm:
+    name: helm chart, schema, goldens and static manifests
+    runs-on: ubuntu-24.04
+    env:
+      HELM_VERSION: v3.16.3
+      # sha256 of helm-v3.16.3-linux-amd64.tar.gz, pinned here (not fetched next to the archive).
+      HELM_SHA256: f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Helm
+        run: |
+          set -euo pipefail
+          archive="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "/tmp/$archive" "https://get.helm.sh/$archive"
+          echo "$HELM_SHA256  /tmp/$archive" | sha256sum -c -
+          tar -xzf "/tmp/$archive" -C /tmp linux-amd64/helm
+          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm version
+      - name: Lint defaults and every example
+        run: |
+          set -euo pipefail
+          helm lint --strict deploy/helm/oxmoat
+          for values in deploy/helm/oxmoat/examples/*.yaml; do
+            helm lint --strict deploy/helm/oxmoat -f "$values"
+          done
+          helm template oxmoat deploy/helm/oxmoat --namespace oxmoat \
+            --api-versions monitoring.coreos.com/v1 \
+            -f deploy/helm/oxmoat/examples/prometheus-operator.yaml >/dev/null
+      - name: Reject bad values through the schema
+        run: |
+          set -uo pipefail
+          for bad in "mode=bogus" "bogusKey=1" "image.tag=latest"; do
+            if helm template oxmoat deploy/helm/oxmoat --namespace oxmoat --set "$bad" >/dev/null 2>&1; then
+              echo "::error title=helm schema::accepted --set $bad"
+              exit 1
+            fi
+          done
+      - name: Goldens and generated static manifests
+        run: |
+          set -euo pipefail
+          helm template oxmoat deploy/helm/oxmoat --namespace oxmoat > /tmp/default.yaml
+          diff -u deploy/helm/oxmoat/tests/golden/default.yaml /tmp/default.yaml
+          helm template oxmoat deploy/helm/oxmoat --namespace oxmoat --set gvisor.enabled=true > /tmp/gvisor.yaml
+          diff -u deploy/helm/oxmoat/tests/golden/gvisor.yaml /tmp/gvisor.yaml
+          scripts/render-k8s.sh --check
+
   coverage:
     name: coverage (oxmoat-core >= 85 % lines)
     runs-on: ubuntu-24.04

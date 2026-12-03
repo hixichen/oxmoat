@@ -1,3 +1,4 @@
+{{- include "oxmoat.validateHostMounts" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -12,27 +13,51 @@ spec:
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: 10%
+      maxUnavailable: {{ .Values.updateStrategy.maxUnavailable }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   template:
     metadata:
       labels:
-        {{- include "oxmoat.selectorLabels" . | nindent 8 }}
+        {{- include "oxmoat.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
-        checksum/policies: {{ include (print $.Template.BasePath "/configmap-policies.yaml") . | sha256sum }}
+        {{- if not .Values.agentConfig.existingConfigMap }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap-agent.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if or .Values.policies .Values.extraPolicies }}
+        checksum/policies: {{ include (print $.Template.BasePath "/configmap-policies.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if and .Values.securityContext.appArmorProfile (not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version)) }}
+        container.apparmor.security.beta.kubernetes.io/oxmoat: {{ .Values.securityContext.appArmorProfile | quote }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
-      hostPID: true
+      {{- with .Values.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ include "oxmoat.serviceAccountName" . }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      hostPID: {{ .Values.hostPID }}
+      dnsPolicy: {{ .Values.dnsPolicy }}
       priorityClassName: {{ .Values.priorityClassName }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       nodeSelector:
-        {{- toYaml .Values.nodeSelector | nindent 8 }}
+        {{- include "oxmoat.nodeSelector" . | nindent 8 }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       tolerations:
         {{- toYaml .Values.tolerations | nindent 8 }}
       containers:
         - name: oxmoat
-          image: {{ include "oxmoat.image" . }}
+          image: {{ include "oxmoat.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/oxmoat"]
           args:
@@ -45,45 +70,116 @@ spec:
             - {{ .Values.agentConfig.logFormat }}
             - --log-level
             - {{ .Values.agentConfig.logLevel }}
+            - --mode
+            - {{ .Values.mode }}
+            - --listen
+            - "{{ .Values.listen.address }}:{{ .Values.listen.port }}"
+            {{- if .Values.modeSocket.enabled }}
+            {{- if ne .Values.modeSocket.path "/run/oxmoat.sock" }}
+            - --mode-socket
+            - {{ .Values.modeSocket.path }}
+            {{- end }}
+            {{- else }}
+            - --mode-socket
+            - "off"
+            {{- end }}
             {{- if .Values.gvisor.enabled }}
             - --gvisor-socket
             - {{ .Values.gvisor.socket }}
             - --gvisor-uid
-            - "{{ .Values.gvisor.allowedUid }}"
+            - {{ .Values.gvisor.allowedUid | quote }}
+            - --gvisor-gid
+            - {{ .Values.gvisor.socketGid | quote }}
             - --gvisor-max-connections
-            - "{{ .Values.gvisor.maxConnections }}"
+            - {{ .Values.gvisor.maxConnections | quote }}
             {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: metrics
               containerPort: {{ .Values.listen.port }}
               protocol: TCP
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            privileged: {{ .Values.securityContext.privileged }}
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+            runAsNonRoot: false
+            readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+            allowPrivilegeEscalation: {{ or .Values.securityContext.privileged .Values.securityContext.allowPrivilegeEscalation }}
+            capabilities:
+              drop:
+                {{- toYaml .Values.securityContext.capabilities.drop | nindent 16 }}
+              add:
+                {{- toYaml .Values.securityContext.capabilities.add | nindent 16 }}
+            seccompProfile:
+              type: {{ .Values.securityContext.seccompProfile.type }}
+              {{- if eq .Values.securityContext.seccompProfile.type "Localhost" }}
+              localhostProfile: {{ required "securityContext.seccompProfile.localhostProfile is required for type Localhost" .Values.securityContext.seccompProfile.localhostProfile | quote }}
+              {{- end }}
+            {{- with .Values.securityContext.appArmorProfile }}
+            {{- if semverCompare ">=1.30-0" $.Capabilities.KubeVersion.Version }}
+            appArmorProfile:
+              {{- if hasPrefix "localhost/" . }}
+              type: Localhost
+              localhostProfile: {{ trimPrefix "localhost/" . | quote }}
+              {{- else if eq . "unconfined" }}
+              type: Unconfined
+              {{- else }}
+              type: RuntimeDefault
+              {{- end }}
+            {{- end }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- with .Values.probes.startup }}
+          {{- if .enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: {{ .initialDelaySeconds }}
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            successThreshold: {{ .successThreshold }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
+          {{- with .Values.probes.liveness }}
+          {{- if .enabled }}
           livenessProbe:
             httpGet:
               path: /healthz
               port: metrics
-            initialDelaySeconds: 10
-            periodSeconds: 30
-            timeoutSeconds: 5
-            failureThreshold: 3
+            initialDelaySeconds: {{ .initialDelaySeconds }}
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            successThreshold: {{ .successThreshold }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
+          {{- with .Values.probes.readiness }}
+          {{- if .enabled }}
           readinessProbe:
             httpGet:
               path: /readyz
               port: metrics
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 3
+            initialDelaySeconds: {{ .initialDelaySeconds }}
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            successThreshold: {{ .successThreshold }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
           volumeMounts:
             {{- range .Values.hostMounts }}
             - name: {{ .name }}
               mountPath: {{ .mountPath }}
-              {{- if .readOnly }}
               readOnly: true
-              {{- end }}
             {{- end }}
             - name: agent-config
               mountPath: /etc/oxmoat/oxmoat.yaml
@@ -92,26 +188,49 @@ spec:
             - name: policies
               mountPath: /etc/oxmoat/policies
               readOnly: true
+            - name: run
+              mountPath: /run
             {{- if .Values.gvisor.enabled }}
             - name: gvisor-socket
               mountPath: {{ .Values.gvisor.socketDir }}
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
         {{- range .Values.hostMounts }}
         - name: {{ .name }}
           hostPath:
             path: {{ .hostPath }}
-            type: {{ .type }}
+            type: {{ .type | quote }}
         {{- end }}
         - name: agent-config
           configMap:
-            name: {{ include "oxmoat.fullname" . }}-config
+            name: {{ default (include "oxmoat.agentConfigMapName" .) .Values.agentConfig.existingConfigMap }}
         - name: policies
-          configMap:
-            name: {{ include "oxmoat.fullname" . }}-policies
+          projected:
+            defaultMode: 0444
+            sources:
+              {{- if or .Values.policies .Values.extraPolicies }}
+              - configMap:
+                  name: {{ include "oxmoat.policyConfigMapName" . }}
+              {{- end }}
+              {{- with .Values.existingPolicyConfigMap }}
+              - configMap:
+                  name: {{ . }}
+              {{- end }}
+        # The scratch root filesystem is read-only; /run holds the root-only
+        # mode socket (and is the parent of the gVisor hostPath mount).
+        - name: run
+          emptyDir: {}
         {{- if .Values.gvisor.enabled }}
+        # The only writable host mount: a dedicated socket directory shared
+        # with runsc. It is not a host system directory.
         - name: gvisor-socket
           hostPath:
             path: {{ .Values.gvisor.socketDir }}
             type: DirectoryOrCreate
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}

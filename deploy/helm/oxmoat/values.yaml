@@ -1,24 +1,47 @@
 # Default values for the oxmoat DaemonSet.
+#
+# The chart is the single source of truth for the Kubernetes deployment:
+# `scripts/render-k8s.sh` regenerates `deploy/k8s/` from this render and the
+# Rust manifest tests fail when the two drift apart.
+
+# -- Override the chart name used in resource names.
+nameOverride: ""
+# -- Override the fully qualified resource name. When empty, the release name
+# is used (and "<release>-<chart>" when the release name does not contain the
+# chart name).
+fullnameOverride: ""
 
 namespace:
-  # Create the namespace. Set to false when installing into an existing one.
+  # -- Create the Namespace object. Set to false when installing into an
+  # existing namespace.
   create: true
-  name: oxmoat
+  # -- Namespace to create. Defaults to the Helm release namespace; the chart
+  # never moves resources into a different namespace. Rendering without
+  # `--namespace` (the `default` namespace) creates no Namespace object.
+  name: ""
 
 image:
+  # -- Image repository. The image is a static binary on `scratch`.
   repository: ghcr.io/hixichen/oxmoat
-  # Defaults to the chart's appVersion when empty; never use :latest.
+  # -- Image tag. Defaults to the chart appVersion when empty; `latest` is
+  # rejected by the values schema.
   tag: ""
+  # -- Image digest (`sha256:...`). Takes precedence over `tag` when set.
+  digest: ""
+  # -- Kubernetes imagePullPolicy.
   pullPolicy: IfNotPresent
+  # -- Image pull secrets (`[{name: my-secret}]`).
+  imagePullSecrets: []
 
-# Global enforcement mode: audit (default) or enforce.
+# -- Agent-level mode cap: `audit` (default, never blocks) or `enforce`.
+# `enforce` only promotes rules whose policy also resolves to enforce; see the
+# chart README.
 mode: audit
 
-# Policies are a name -> YAML map. Each entry is written to
-# /etc/oxmoat/policies/<name>.yaml and the agent loads the whole directory with
-# --policy-dir, so both native `oxmoat.dev/v1alpha1 Policy` and Tetragon
-# `cilium.io/v1alpha1 TracingPolicy` documents can be mixed.
-policyName: default
+# Inline rule policies, a map of file base name -> YAML document. Every entry
+# is rendered as `<name>.yaml` into the policies ConfigMap and loaded with
+# `--policy-dir`. Both native `oxmoat.dev/v1alpha1 Policy` and Tetragon
+# `cilium.io/v1alpha1 TracingPolicy` documents are accepted.
 policies:
   default: |
     apiVersion: oxmoat.dev/v1alpha1
@@ -88,69 +111,220 @@ policies:
       action: observe
       ignore_parent_comm: []
 
-# Additional policy documents appended to the same ConfigMap.
+# -- Additional policy documents appended as `extra-<n>.yaml`. Use a list for
+# generated documents; use `policies` when stable file names matter.
 extraPolicies: []
 
-# gVisor seccheck remote sink (DESIGN §26). When enabled, the agent listens on
-# a SOCK_SEQPACKET socket in a hostPath so sandboxes on the node can connect.
-# The node-side pod-init config is an operator step; see deploy/gvisor/README.md.
-gvisor:
-  enabled: false
-  socketDir: /run/oxmoat
-  socket: /run/oxmoat/gvisor.sock
-  # Peer uid accepted at SO_PEERCRED (root by default).
-  allowedUid: 0
-  maxConnections: 256
+# -- Existing ConfigMap containing `*.yaml` policy documents. When set, it is
+# projected into the same directory as the inline policies (both are loaded);
+# without inline policies, the chart renders no policy ConfigMap of its own.
+existingPolicyConfigMap: ""
 
 agentConfig:
+  # -- Existing ConfigMap with an `oxmoat.yaml` key, used instead of the
+  # rendered agent config. The chart still mounts it at
+  # `/etc/oxmoat/oxmoat.yaml`.
+  existingConfigMap: ""
+  # -- Log level passed as `--log-level` (RUST_LOG wins when set).
   logLevel: info
+  # -- Log format on stderr: `json` or `text`.
   logFormat: json
+  # -- Period of the `stats` INFO line, in seconds.
   statsInterval: 60
-  # oxmoat | tetragon
+  # -- Event JSON schema: `oxmoat` or `tetragon`.
   eventFormat: oxmoat
+  # -- Refuse to start when a block/kill rule cannot be enforced.
   requireEnforcement: false
 
+# gVisor seccheck remote sink (DESIGN section 26). Off by default. Enabling it
+# adds the only writable host mount in the chart: a dedicated socket directory
+# shared with `runsc`. It must not be a host system directory.
+gvisor:
+  enabled: false
+  # -- Host directory containing the socket; mounted read-write.
+  socketDir: /run/oxmoat
+  # -- Socket path, shared with the runsc pod-init configuration.
+  socket: /run/oxmoat/gvisor.sock
+  # -- Peer uid accepted at SO_PEERCRED.
+  allowedUid: 0
+  # -- Group owner of the socket file.
+  socketGid: 0
+  # -- Maximum concurrent sandbox connections (1-4096).
+  maxConnections: 256
+
+# -- Root-only Unix socket for runtime mode switches. It lives in the writable
+# `/run` emptyDir, so it works with a read-only root filesystem.
+modeSocket:
+  enabled: true
+  path: /run/oxmoat.sock
+
 listen:
+  # -- Health/metrics bind address inside the pod.
   address: 0.0.0.0
+  # -- Health/metrics port.
   port: 9464
 
 service:
+  # -- Create the metrics Service.
   enabled: true
+  # -- Use a headless Service (`clusterIP: None`).
   headless: true
+  # -- Service port.
   port: 9464
+  # -- Extra Service annotations.
+  annotations: {}
 
 metrics:
   serviceMonitor:
+    # -- Create a Prometheus Operator ServiceMonitor. Skipped when the
+    # `monitoring.coreos.com/v1` API is not present.
     enabled: false
+    # -- Scrape interval.
     interval: 30s
-    # Extra labels for the ServiceMonitor (for example release: prometheus).
+    # -- Scrape timeout.
+    scrapeTimeout: 10s
+    # -- Extra ServiceMonitor labels (for example `release: prometheus`).
     labels: {}
+    # -- Optional relabeling rules passed through verbatim.
+    relabelings: []
+    # -- Optional metric relabeling rules passed through verbatim.
+    metricRelabelings: []
+  podMonitor:
+    # -- Create a Prometheus Operator PodMonitor. Skipped when the
+    # `monitoring.coreos.com/v1` API is not present.
+    enabled: false
+    # -- Scrape interval.
+    interval: 30s
+    # -- Scrape timeout.
+    scrapeTimeout: 10s
+    # -- Extra PodMonitor labels.
+    labels: {}
+    # -- Optional relabeling rules passed through verbatim.
+    relabelings: []
+
+networkPolicy:
+  # -- Create a NetworkPolicy that allows ingress only to the metrics port.
+  enabled: false
+  # -- Sources allowed to scrape metrics (Kubernetes NetworkPolicyPeer
+  # objects). An empty list allows every source, still only on the metrics port.
+  ingressFrom: []
 
 resources:
   requests:
     cpu: 100m
     memory: 128Mi
   limits:
+    # DESIGN section 11.1: the agent's hard memory budget. memlock/BPF map
+    # memory is charged to this cgroup, so exceeding it OOM-kills only the pod.
     cpu: 500m
     memory: 256Mi
 
-# Privileged is required for BPF LSM loads and host tracing. A capability-only
-# variant has to keep the same security invariants (see deploy_manifests tests).
-securityContext:
-  privileged: true
-  readOnlyRootFilesystem: true
-  allowPrivilegeEscalation: true
+probes:
+  # Startup covers loading and attaching every eBPF program; large hosts can
+  # take tens of seconds. Probes start only after the endpoint is listening.
+  startup:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    successThreshold: 1
+    failureThreshold: 60
+  liveness:
+    enabled: true
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+    successThreshold: 1
+    failureThreshold: 3
+  readiness:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    successThreshold: 1
+    failureThreshold: 3
 
+securityContext:
+  # -- Run privileged. Defaults to false: the explicit capability set below is
+  # enough on kernels with BPF LSM/fentry support. Set true only for kernels
+  # or container runtimes that reject the capability-only set; see README.
+  privileged: false
+  # -- UID. Must stay 0: BPF and host /proc access are root-only.
+  runAsUser: 0
+  runAsGroup: 0
+  # -- Keep the scratch root filesystem read-only; only /run is writable.
+  readOnlyRootFilesystem: true
+  # -- No setuid/setcap path is used. Forced to true when privileged is true.
+  allowPrivilegeEscalation: false
+  # The kernel filters seccomp calls used by bpf(2)/perf_event_open under
+  # RuntimeDefault on several runtimes. Unconfined is required; see README.
+  seccompProfile:
+    type: Unconfined
+    # -- Only used when type is `Localhost`.
+    localhostProfile: ""
+  # -- Optional AppArmor profile, for example `runtime/default` or
+  # `localhost/oxmoat`. Applied as a pod annotation on Kubernetes < 1.30 and as
+  # the container securityContext on >= 1.30.
+  appArmorProfile: ""
+  capabilities:
+    drop:
+      - ALL
+    add:
+      - BPF
+      - PERFMON
+      - SYS_ADMIN
+      - SYS_RESOURCE
+      - SYS_PTRACE
+      - DAC_READ_SEARCH
+
+# -- Priority class. An agent must run on every node, including under pressure.
 priorityClassName: system-node-critical
+
+updateStrategy:
+  # -- Maximum pods unavailable during a rollout (`10%` or an integer).
+  maxUnavailable: 10%
+
+# -- Seconds a new agent pod must stay ready before the rollout continues.
+minReadySeconds: 10
+# -- Old DaemonSet revisions retained for rollback.
+revisionHistoryLimit: 5
+# -- Time between SIGTERM and SIGKILL. SIGTERM exits the agent immediately (the
+# kernel detaches every program); SIGINT runs the bounded 2 s drain.
 terminationGracePeriodSeconds: 30
-nodeSelector:
-  kubernetes.io/os: linux
-# Tolerate every taint so control-plane and custom-tainted nodes are covered.
+
+# -- Join the host PID namespace. Required: /proc enrichment, the baseline,
+# Firecracker jail discovery, port inventory and peer-credential matching all
+# read host pids. Without it the agent sees only its own namespace.
+hostPID: true
+# -- Pod DNS policy. Keep ClusterFirst unless you add hostNetwork.
+dnsPolicy: ClusterFirst
+
+# -- Additional node selector entries. `kubernetes.io/os: linux` is always set
+# and cannot be overridden.
+nodeSelector: {}
+# -- Optional affinity, passed through verbatim.
+affinity: {}
+# -- Tolerate every taint by default, so the DaemonSet covers control-plane and
+# custom-tainted nodes too.
 tolerations:
   - operator: Exists
 
-# Every host path is mounted read-only. The agent never writes bpffs: the
-# Rust and CO-RE C programs are one statically linked object (DESIGN §25.3).
+# -- Extra pod annotations.
+podAnnotations: {}
+# -- Extra pod labels (in addition to the standard labels).
+podLabels: {}
+# -- Extra environment variables (Kubernetes EnvVar objects).
+extraEnv: []
+# -- Extra arguments appended to the agent command line.
+extraArgs: []
+# -- Extra volumes, passed through verbatim.
+extraVolumes: []
+# -- Extra volume mounts, passed through verbatim.
+extraVolumeMounts: []
+
+# Host paths mounted read-only at their real paths, so policy paths and events
+# match the host as written. `readOnly` is fixed to true by the schema; the
+# only writable host mount is the opt-in gVisor socket directory.
 hostMounts:
   - name: btf
     mountPath: /sys/kernel/btf
@@ -207,3 +381,26 @@ hostMounts:
     hostPath: /etc/ssh
     readOnly: true
     type: Directory
+
+serviceAccount:
+  # -- Create the ServiceAccount.
+  create: true
+  # -- ServiceAccount name. Defaults to the fullname.
+  name: ""
+  # -- ServiceAccount annotations (for example an IRSA role ARN).
+  annotations: {}
+  # -- The agent never calls the Kubernetes API: do not project a token.
+  automountServiceAccountToken: false
+
+tests:
+  # -- Render the `helm test` pod. `helm template` includes the pod; the static
+  # manifests are rendered with `--skip-tests`.
+  enabled: true
+  image:
+    # -- Image used by the readiness test (needs a POSIX shell and wget).
+    repository: docker.io/library/busybox
+    # -- Pin the test image; it is only pulled when `helm test` runs.
+    tag: "1.36.1"
+    pullPolicy: IfNotPresent
+  # -- Service the test probes. Defaults to the rendered metrics Service.
+  service: ""

@@ -1,20 +1,25 @@
 {{- $policies := dict -}}
 {{- range $name, $policy := .Values.policies -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]{1,250}$" $name) -}}
+{{- fail (printf "policies key %q is not a valid ConfigMap key (letters, digits, '.', '_', '-')" $name) -}}
+{{- end -}}
 {{- $_ := set $policies $name $policy -}}
 {{- end -}}
 {{- range $index, $policy := .Values.extraPolicies -}}
-{{- $_ := set $policies (printf "extra-%d" (int $index)) $policy -}}
+{{- $name := printf "extra-%d" (int $index) -}}
+{{- if hasKey $policies $name -}}
+{{- fail (printf "extraPolicies[%d] collides with the policies key %q" (int $index) $name) -}}
 {{- end -}}
-{{- if not $policies -}}
-{{- fail "values.policies must contain at least one policy document" -}}
+{{- $_ := set $policies $name $policy -}}
 {{- end -}}
-{{- if not (hasKey $policies .Values.policyName) -}}
-{{- fail (printf "values.policyName %q is not a key of values.policies/extraPolicies" .Values.policyName) -}}
+{{- if and (not $policies) (not .Values.existingPolicyConfigMap) -}}
+{{- fail "no policy configured: set policies, extraPolicies, or existingPolicyConfigMap" -}}
 {{- end -}}
+{{- if $policies }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "oxmoat.fullname" . }}-policies
+  name: {{ include "oxmoat.policyConfigMapName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "oxmoat.labels" . | nindent 4 }}
@@ -23,3 +28,4 @@ data:
   {{ $name }}.yaml: |
     {{- $policy | nindent 4 }}
   {{- end }}
+{{- end }}

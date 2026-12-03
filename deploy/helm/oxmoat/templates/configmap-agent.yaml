@@ -1,7 +1,8 @@
+{{- if not .Values.agentConfig.existingConfigMap }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "oxmoat.fullname" . }}-config
+  name: {{ include "oxmoat.agentConfigMapName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "oxmoat.labels" . | nindent 4 }}
@@ -23,3 +24,4 @@ data:
       ssh:
         config: true
         auth: true
+{{- end }}

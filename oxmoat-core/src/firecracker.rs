@@ -557,6 +557,9 @@ impl JailRecord {
             .map(|(tid, mode)| (*tid, *mode))
     }
 
+    /// Build a record for `tgid` from a recognised jail identity.
+    ///
+    /// Seccomp modes, cgroup id, and root device/inode start empty.
     #[must_use]
     pub fn from_identity(identity: &JailIdentity, tgid: u32, seq: u64) -> Self {
         Self {
@@ -596,6 +599,7 @@ impl Default for JailTable {
 }
 
 impl JailTable {
+    /// Create an empty table holding at most `capacity` jails (minimum one).
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -606,21 +610,25 @@ impl JailTable {
         }
     }
 
+    /// Number of jail records currently tracked.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// True when no jail is tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Number of records evicted so far to stay within capacity.
     #[must_use]
     pub fn evicted(&self) -> u64 {
         self.evicted
     }
 
+    /// All tracked records.
     #[must_use]
     pub fn entries(&self) -> &[JailRecord] {
         &self.entries
@@ -678,16 +686,19 @@ impl JailTable {
         Some(self.entries.remove(index))
     }
 
+    /// Look up a jailed process by its thread-group id.
     #[must_use]
     pub fn by_tgid(&self, tgid: u32) -> Option<&JailRecord> {
         self.entries.iter().find(|entry| entry.tgid == tgid)
     }
 
+    /// Mutable lookup by thread-group id, for updating a live record.
     #[must_use]
     pub fn get_mut(&mut self, tgid: u32) -> Option<&mut JailRecord> {
         self.entries.iter_mut().find(|entry| entry.tgid == tgid)
     }
 
+    /// Look up a tracked jail by its jail id.
     #[must_use]
     pub fn by_id(&self, id: &str) -> Option<&JailRecord> {
         self.entries.iter().find(|entry| entry.id == id)
@@ -796,16 +807,19 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// Stable rule id for this finding's signal.
     #[must_use]
     pub fn rule(&self) -> &'static str {
         self.signal.rule()
     }
 
+    /// Severity of this finding's signal (DESIGN §27.2).
     #[must_use]
     pub fn severity(&self) -> Severity {
         self.signal.severity()
     }
 
+    /// What the kernel ladder can do for this finding's signal.
     #[must_use]
     pub const fn enforcement(&self) -> Enforcement {
         self.signal.enforcement()

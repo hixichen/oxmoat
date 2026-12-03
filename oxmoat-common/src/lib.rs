@@ -16,6 +16,7 @@ use core::mem::size_of;
 // Map names, sizes, and action/flag constants
 // ---------------------------------------------------------------------------
 
+/// Map names, sizes, limits, and constants shared by the kernel programs and loader.
 pub mod consts {
     /// Default ring-buffer capacity. The loader may override it with
     /// `--ringbuf-size`; 2 MiB is the §24.1 default.
@@ -36,6 +37,7 @@ pub mod consts {
 
     /// Bounded user string slots carried by `SyscallEvent`.
     pub const SYSCALL_STR_BYTES: usize = 128;
+    /// String slots per syscall event record.
     pub const SYSCALL_STR_SLOTS: usize = 3;
 
     /// `CONTAINER_PATH_RULES: Array<PathRule>[64]`.
@@ -44,10 +46,14 @@ pub mod consts {
     /// Dentry-walk bound: components per path and bytes per component
     /// (DESIGN §5.4). Deeper/longer paths are reported, never blocked.
     pub const MAX_PATH_COMPONENTS: usize = 8;
+    /// Maximum bytes per dentry-walk path component.
     pub const MAX_COMPONENT_BYTES: usize = 64;
 
+    /// Bytes in a task `comm` name (`TASK_COMM_LEN`), NUL padding included.
     pub const COMM_LEN: usize = 16;
+    /// Bytes in a captured executable filename.
     pub const FILENAME_BYTES: usize = 256;
+    /// Bytes in a captured filesystem path.
     pub const PATH_BYTES: usize = 256;
     /// Per-CPU container path scratch. Larger than `PATH_BYTES` so the
     /// verifier can bound a dynamic write at `pos + 63` without a second
@@ -55,20 +61,34 @@ pub mod consts {
     pub const SCRATCH_PATH_BYTES: usize = 512;
     /// Hash slots in `PathScratch`: one per prefix length (0..=PREFIX_BYTES).
     pub const HASH_SLOTS: usize = PREFIX_BYTES + 1;
+    /// Bytes in a container path-rule prefix.
     pub const PREFIX_BYTES: usize = 128;
 
+    /// Name of the `CONFIG` map holding the fixed configuration.
     pub const MAP_CONFIG: &str = "CONFIG";
+    /// Name of the `SYSCALL_FILTER` per-syscall action map.
     pub const MAP_SYSCALL_FILTER: &str = "SYSCALL_FILTER";
+    /// Name of the `CGROUP_SCOPE` map of scoped cgroups.
     pub const MAP_CGROUP_SCOPE: &str = "CGROUP_SCOPE";
+    /// Name of the `WATCH_INODES` file rule map.
     pub const MAP_WATCH_INODES: &str = "WATCH_INODES";
+    /// Name of the `EXE_ALLOW` executable filter map.
     pub const MAP_EXE_ALLOW: &str = "EXE_ALLOW";
+    /// Name of the `CONTAINER_PATH_RULES` prefix rule map.
     pub const MAP_CONTAINER_PATH_RULES: &str = "CONTAINER_PATH_RULES";
+    /// Name of the `PAM_INFLIGHT` map of in-flight PAM calls.
     pub const MAP_PAM_INFLIGHT: &str = "PAM_INFLIGHT";
+    /// Name of the per-tgid syscall rate-limit map.
     pub const MAP_RATE: &str = "RATE";
+    /// Name of the ring buffer or perf-event map carrying events.
     pub const MAP_EVENTS: &str = "EVENTS";
+    /// Name of the `PerfEventArray` backing `EVENTS` when used.
     pub const MAP_PERF_EVENTS: &str = "PERF_EVENTS";
+    /// Name of the per-CPU `STATS` counters map.
     pub const MAP_STATS: &str = "STATS";
+    /// Name of the syscall enforcement map.
     pub const MAP_ENFORCE: &str = "ENFORCE";
+    /// Name of the LSM-hook enforcement map.
     pub const MAP_LSM_ENFORCE: &str = "LSM_ENFORCE";
     /// Runtime policy-enforce bitmask (`Array<u64>[1]`, DESIGN §16.1).
     pub const MAP_POLICY_MASK: &str = "POLICY_MASK";
@@ -78,12 +98,15 @@ pub mod consts {
     pub const MAP_ENFORCE_ARG_MATCH: &str = "ENFORCE_ARG_MATCH";
     /// Maximum number of file rules (each gets a bit in `EXE_ALLOW`).
     pub const MAX_FILE_RULES: usize = 32;
+    /// Name of the `TP_OFFSETS` tracepoint field-offset map.
     pub const MAP_TP_OFFSETS: &str = "TP_OFFSETS";
     /// `EGRESS_RULES: Array<EgressRule>[64]` (DESIGN §24.3).
     pub const EGRESS_RULES_MAX: u32 = 64;
+    /// Name of the `EGRESS_RULES` cgroup egress map.
     pub const MAP_EGRESS_RULES: &str = "EGRESS_RULES";
     /// `DEVICE_RULES: Array<DeviceRule>[32]` (DESIGN §24.3).
     pub const DEVICE_RULES_MAX: u32 = 32;
+    /// Name of the `DEVICE_RULES` cgroup device-access map.
     pub const MAP_DEVICE_RULES: &str = "DEVICE_RULES";
     /// Packed `(action, scope, policy bits)` for the built-in 32-bit guard
     /// (`Array<u64>[1]`, DESIGN §23.2).
@@ -134,8 +157,11 @@ pub mod stats {
 
 /// `SYSCALL_FILTER` values: ignore / observe / enforce-candidate.
 pub mod syscall_action {
+    /// Do not emit or enforce this syscall.
     pub const IGNORE: u8 = 0;
+    /// Emit records for this syscall but never enforce.
     pub const OBSERVE: u8 = 1;
+    /// Candidate for enforcement, subject to the rule action.
     pub const ENFORCE: u8 = 2;
 }
 
@@ -143,6 +169,7 @@ pub mod syscall_action {
 pub mod watch_flags {
     /// Bits 8..15 hold the errno magnitude for `Override` rules.
     pub const ERRNO_SHIFT: u32 = 8;
+    /// Bits of `WatchRule.flags` holding the errno magnitude.
     pub const ERRNO_MASK: u32 = 0xff << ERRNO_SHIFT;
     /// The rule only matches when the current executable is in `EXE_ALLOW`
     /// (Tetragon `matchBinaries In/Prefix`).
@@ -151,25 +178,41 @@ pub mod watch_flags {
 
 /// File operation bitmask (`WatchRule.flags`, `PathRule.ops_mask`).
 pub mod file_op {
+    /// Read access.
     pub const READ: u32 = 1 << 0;
+    /// Write access.
     pub const WRITE: u32 = 1 << 1;
+    /// Rename of the path.
     pub const RENAME: u32 = 1 << 2;
+    /// Deletion (unlink).
     pub const UNLINK: u32 = 1 << 3;
+    /// Mode (permission) change.
     pub const CHMOD: u32 = 1 << 4;
+    /// Owner or group change.
     pub const CHOWN: u32 = 1 << 5;
+    /// Creation.
     pub const CREATE: u32 = 1 << 6;
+    /// Truncation.
     pub const TRUNCATE: u32 = 1 << 7;
 }
 
 /// `FileEvent.op` values (one hook invocation per event).
 pub mod file_event_op {
+    /// Event op value for a read.
     pub const READ: u32 = 1;
+    /// Event op value for a write.
     pub const WRITE: u32 = 2;
+    /// Event op value for an unlink.
     pub const UNLINK: u32 = 3;
+    /// Event op value for a rename.
     pub const RENAME: u32 = 4;
+    /// Event op value for a chmod.
     pub const CHMOD: u32 = 5;
+    /// Event op value for a chown.
     pub const CHOWN: u32 = 6;
+    /// Event op value for a create.
     pub const CREATE: u32 = 7;
+    /// Event op value for a truncate.
     pub const TRUNCATE: u32 = 8;
     /// Diagnostic: the dentry walk hit its component/length bound, so an
     /// in-container prefix rule could not be evaluated (DESIGN §5.4).
@@ -179,14 +222,23 @@ pub mod file_event_op {
 /// `struct iattr.ia_valid` bits (`include/linux/fs.h`), used by the
 /// `inode_setattr` hook to classify a setattr into one policy operation.
 pub mod setattr {
+    /// `iattr` carries a mode change.
     pub const ATTR_MODE: u32 = 1 << 0;
+    /// `iattr` carries an owner change.
     pub const ATTR_UID: u32 = 1 << 1;
+    /// `iattr` carries a group change.
     pub const ATTR_GID: u32 = 1 << 2;
+    /// `iattr` carries a size change.
     pub const ATTR_SIZE: u32 = 1 << 3;
+    /// `iattr` carries an access-time change.
     pub const ATTR_ATIME: u32 = 1 << 4;
+    /// `iattr` carries a modification-time change.
     pub const ATTR_MTIME: u32 = 1 << 5;
+    /// `iattr` carries an inode-change-time change.
     pub const ATTR_CTIME: u32 = 1 << 6;
+    /// `iattr` carries an explicit access time.
     pub const ATTR_ATIME_SET: u32 = 1 << 7;
+    /// `iattr` carries an explicit modification time.
     pub const ATTR_MTIME_SET: u32 = 1 << 8;
 }
 
@@ -214,6 +266,7 @@ pub const fn setattr_op(ia_valid: u32, path_chmod_attached: bool) -> Option<u32>
 
 /// `file.f_mode` bits used to distinguish reads from writes.
 pub mod fmode {
+    /// `FMODE_WRITE`: the file is open for writing.
     pub const WRITE: u32 = 0x2;
 }
 
@@ -227,15 +280,21 @@ pub mod exec_flags {
 /// Policy action stored in `WatchRule.action` and packed into the enforcement
 /// maps (DESIGN §5.3).
 pub mod rule_action {
+    /// Observe only.
     pub const OBSERVE: u32 = 0;
+    /// Deny the operation.
     pub const BLOCK: u32 = 1;
+    /// Kill the task.
     pub const KILL: u32 = 2;
 }
 
 /// Index of an enforcement class in `LSM_ENFORCE`.
 pub mod lsm_class {
+    /// Index of the ptrace enforcement class.
     pub const PTRACE: u32 = 0;
+    /// Index of the BPF enforcement class.
     pub const BPF: u32 = 1;
+    /// Index of the mount enforcement class.
     pub const MOUNT: u32 = 2;
 }
 
@@ -342,11 +401,17 @@ pub mod syscall_strings {
 
 /// `EventHeader.source`: which attach method produced the record (DESIGN §14.3).
 pub mod event_source {
+    /// Event came from an LSM hook program.
     pub const LSM: u8 = 1;
+    /// Event came from an fentry program.
     pub const FENTRY: u8 = 2;
+    /// Event came from a kprobe program.
     pub const KPROBE: u8 = 3;
+    /// Event came from a tracepoint program.
     pub const TRACEPOINT: u8 = 4;
+    /// Event came from a raw tracepoint program.
     pub const RAW_TP: u8 = 5;
+    /// Event came from a uprobe program.
     pub const UPROBE: u8 = 6;
     /// `BPF_MODIFY_RETURN` (fmod_ret) program.
     pub const FMOD_RET: u8 = 7;
@@ -356,7 +421,9 @@ pub mod event_source {
 
 /// `SshAuthEvent.func` values: which libpam function returned.
 pub mod ssh_func {
+    /// `pam_authenticate` returned.
     pub const AUTHENTICATE: u32 = 1;
+    /// `pam_acct_mgmt` returned.
     pub const ACCT_MGMT: u32 = 2;
 }
 
@@ -389,15 +456,20 @@ pub const fn source_name(source: u8) -> Option<&'static str> {
 
 /// `Config.transport`: how `emit()` delivers records.
 pub mod transport {
+    /// Deliver records through the `EVENTS` ring buffer.
     pub const RINGBUF: u8 = 0;
+    /// Deliver records through a `PerfEventArray`.
     pub const PERF_EVENT_ARRAY: u8 = 1;
 }
 
+/// `EPERM` errno value; hooks negate it to deny an operation.
 pub const EPERM: i32 = 1;
 
 /// Architecture selector stored in `Config.arch`.
 pub mod arch_kind {
+    /// x86_64 target architecture.
     pub const X86_64: u8 = 0;
+    /// aarch64 target architecture.
     pub const AARCH64: u8 = 1;
 }
 
@@ -586,15 +658,25 @@ pub struct FileEvent {
 
 /// Firecracker signal codes carried by `FirecrackerEvent.signal` (DESIGN §27).
 pub mod firecracker_signal {
+    /// F1: a jailed task executed a program.
     pub const EXEC: u32 = 1;
+    /// F2: a jailed task created a process.
     pub const FORK: u32 = 2;
+    /// F3: a file operation outside the jail root.
     pub const FILE_ESCAPE: u32 = 3;
+    /// F4: a credential change or capability gain.
     pub const CREDENTIAL: u32 = 4;
+    /// F5: a namespace, mount, or root change.
     pub const NAMESPACE: u32 = 5;
+    /// F6: a syscall a VMM never needs.
     pub const DANGEROUS_SYSCALL: u32 = 6;
+    /// F7: missing seccomp or `--no-seccomp`.
     pub const SECCOMP: u32 = 7;
+    /// F8: socket use inside the jail.
     pub const NETWORK: u32 = 8;
+    /// F9: cgroup or namespace drift.
     pub const DRIFT: u32 = 9;
+    /// F10: a host task tampered with a jail.
     pub const HOST_TAMPER: u32 = 10;
 }
 
@@ -738,15 +820,21 @@ pub struct DeviceEvent {
 
 /// `DeviceRule.kind` values.
 pub mod device_kind {
+    /// Match any device kind.
     pub const ANY: u8 = 0;
+    /// Match character devices.
     pub const CHAR: u8 = 1;
+    /// Match block devices.
     pub const BLOCK: u8 = 2;
 }
 
 /// `EgressRule.proto` values.
 pub mod egress_proto {
+    /// Match any protocol.
     pub const ANY: u8 = 0;
+    /// TCP (protocol number 6).
     pub const TCP: u8 = 6;
+    /// UDP (protocol number 17).
     pub const UDP: u8 = 17;
 }
 
@@ -1032,7 +1120,9 @@ pub struct WatchRule {
 /// kernel compare a rule in O(1) instead of a byte loop the verifier must
 /// explore once per (rule, length) pair.
 pub const FNV_PRIME: u64 = 1_099_511_628_211;
+/// Start value of the first FNV-1a prefix-hash stream.
 pub const FNV_OFFSET1: u64 = 0xcbf2_9ce4_8422_2325;
+/// Start value of the second, independent FNV-1a prefix-hash stream.
 pub const FNV_OFFSET2: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// FNV-1a of `bytes` (first prefix stream).
@@ -1092,7 +1182,9 @@ pub struct ArgMatch {
 
 /// `ArgMatch.op` values.
 pub mod arg_match_op {
+    /// Argument equals `value`.
     pub const EQUAL: u8 = 1;
+    /// Argument differs from `value`.
     pub const NOT_EQUAL: u8 = 2;
     /// `(arg & value) != 0`.
     pub const MASK: u8 = 3;

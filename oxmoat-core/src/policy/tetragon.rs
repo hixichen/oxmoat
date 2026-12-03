@@ -20,6 +20,7 @@ use super::{
 /// Accepted `apiVersion`.
 pub const API_VERSION_TETRAGON: &str = "cilium.io/v1alpha1";
 
+/// One translation problem, with the YAML path where it was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TranslationError {
     pub path: String,
@@ -57,6 +58,7 @@ impl From<TranslationError> for PolicyError {
 // Parsed CRD subset
 // ---------------------------------------------------------------------------
 
+/// A Tetragon `TracingPolicy` document as parsed from YAML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TracingPolicy {
@@ -69,6 +71,7 @@ pub struct TracingPolicy {
     pub spec: Spec,
 }
 
+/// Kubernetes-style metadata; translation reads the name and annotations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
@@ -82,6 +85,7 @@ pub struct Metadata {
     pub annotations: BTreeMap<String, String>,
 }
 
+/// The `spec` section listing the hooks to translate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -97,6 +101,7 @@ pub struct Spec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// A `kprobes` entry: call target, arguments, and selectors.
 pub struct Kprobe {
     pub call: String,
     #[serde(default)]
@@ -109,6 +114,7 @@ pub struct Kprobe {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// A `tracepoints` entry: subsystem/event name with arguments and selectors.
 pub struct Tracepoint {
     pub subsystem: String,
     pub event: String,
@@ -120,6 +126,7 @@ pub struct Tracepoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// An `lsmhooks` entry: LSM hook name with arguments and selectors.
 pub struct Lsmhook {
     pub hook: String,
     #[serde(default)]
@@ -130,6 +137,7 @@ pub struct Lsmhook {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// A `uprobes` entry: binary path, symbols, and selectors.
 pub struct Uprobe {
     pub path: String,
     #[serde(default)]
@@ -140,12 +148,14 @@ pub struct Uprobe {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// One hook argument: its index and Tetragon type name.
 pub struct Arg {
     pub index: u32,
     #[serde(rename = "type")]
     pub kind: String,
 }
 
+/// Filters applied to one hook's events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Selector {
@@ -161,6 +171,7 @@ pub struct Selector {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Argument filter: index, operator, and accepted values.
 pub struct MatchArg {
     pub index: u32,
     pub operator: String,
@@ -170,6 +181,7 @@ pub struct MatchArg {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+/// Executable filter: operator, compared values, and child inheritance.
 pub struct MatchBinary {
     pub operator: String,
     #[serde(default)]
@@ -180,6 +192,7 @@ pub struct MatchBinary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Namespace filter: namespace name, operator, and values.
 pub struct MatchNamespace {
     pub namespace: String,
     pub operator: String,
@@ -189,6 +202,7 @@ pub struct MatchNamespace {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+/// Action filter, optionally matching a syscall error or URL argument.
 pub struct MatchAction {
     pub action: String,
     #[serde(default)]
@@ -218,6 +232,7 @@ pub struct SelectorReport {
     pub notes: Vec<String>,
 }
 
+/// Translation summary printed by `policy check` and `policy translate`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TranslationReport {
     pub policy: String,

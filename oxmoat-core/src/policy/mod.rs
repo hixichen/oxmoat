@@ -60,6 +60,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Convert to the shared kernel/user enforcement mode value.
     #[must_use]
     pub const fn to_common(self) -> oxmoat_common::Mode {
         match self {
@@ -158,6 +159,7 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// Convert to the shared kernel/user scope value.
     #[must_use]
     pub const fn to_common(self) -> oxmoat_common::Scope {
         match self {
@@ -259,6 +261,7 @@ pub enum FileOp {
 }
 
 impl FileOp {
+    /// File operation bit used in `WatchRule.flags` and `PathRule.ops_mask`.
     #[must_use]
     pub const fn mask(self) -> u32 {
         match self {
@@ -297,12 +300,14 @@ pub enum Output {
     File(FileSink),
 }
 
+/// Output sink that writes events to standard output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StdoutSink {
     Stdout,
 }
 
+/// Output sink that writes events to `file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSink {
@@ -375,6 +380,7 @@ pub enum ArgOperator {
 }
 
 impl ArgOperator {
+    /// Shared `arg_match_op` value for this operator.
     #[must_use]
     pub const fn common(self) -> u8 {
         match self {
@@ -395,6 +401,7 @@ impl fmt::Display for ArgOperator {
     }
 }
 
+/// Condition matching one integer syscall argument against `value`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyscallArgMatch {
@@ -404,6 +411,7 @@ pub struct SyscallArgMatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One syscall rule: syscall names, optional argument condition, and action.
 #[serde(deny_unknown_fields)]
 pub struct SyscallRule {
     pub name: String,
@@ -515,6 +523,7 @@ pub struct ContainerExec {
 }
 
 impl ContainerExec {
+    /// Mode declared for `containerExec`, before the agent-level mode is applied.
     #[must_use]
     pub const fn action_mode(&self) -> Option<Mode> {
         self.selector_mode

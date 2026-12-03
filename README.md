@@ -73,10 +73,10 @@ kernels) at M15. Pass / skip / fail; skips are capability-aware and print their 
 | Ubuntu 26.04 (7.0) | 59 / 3 / 0 | |
 | x86_64 (CI `e2e (x86_64)`) | green | static build, `doctor --load-all`, vm-test, and the 32-bit guard: `int 0x80` killed in enforce, alerted in audit |
 
-History per milestone: [MILESTONES.md](MILESTONES.md). The real-Firecracker scenario runs on a
-nested-KVM VM (`oxmoat-fc`); the fake-VMM `firecracker` scenario needs a C compiler and runs in the
-dev VM and `verify.sh`, and on x86_64 CI when its prerequisites are present (the CI scenario
-notice lists every SKIP).
+History per milestone: [MILESTONES.md](MILESTONES.md). Both Firecracker scenarios run on x86_64 CI
+(the runner has `/dev/kvm`; 61 scenarios PASS there, only the opt-in `stress` SKIPs) and in the dev
+VM; `firecracker-real` also runs on the nested-KVM VM `oxmoat-fc`. The fake-VMM `firecracker`
+scenario needs a C compiler, which the static matrix images lack.
 
 The kernel always *refuses* programs or attaches it cannot support; the agent keeps running and
 reports the degraded feature, so these are coverage limits, not stability risks (see

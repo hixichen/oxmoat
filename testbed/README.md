@@ -121,8 +121,10 @@ and DESIGN §19.1.
 
 On 6.8 the agent loads 54 programs with at most 258,393 processed instructions (25.8 % of the
 verifier budget). The fake-VMM `firecracker` scenario needs a C compiler, which the static
-target images lack, so it SKIPs there and runs in the dev VM and `verify.sh`, and on x86_64 CI when its prerequisites are present (the CI scenario notice lists every SKIP);
-`firecracker-real` needs `/dev/kvm` and runs on `oxmoat-fc`.
+target images lack, so it SKIPs there; it runs in the dev VM, `verify.sh` and x86_64 CI.
+`firecracker-real` needs `/dev/kvm`: it runs on `oxmoat-fc` and on x86_64 CI, whose runner has
+KVM. The CI e2e job posts a notice with the PASS count and every SKIP reason (at M15: 61 PASS,
+only the opt-in `stress` skipped).
 
 The `gvisor` scenario PASSes where the pinned `runsc` platform runs and SKIPs with
 runsc's own error otherwise; it never changes the host kernel or installs runsc.

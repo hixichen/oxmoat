@@ -158,8 +158,10 @@ The `ssh-auth` failure was a regression from `e0fac84`, not M15: its 250 ms floo
 forced rescans refused the rescan that names an sshd drop-in written right after startup, so
 the event carried an empty path. Fixed by `961222a` (cost-relative limit only).
 The `firecracker` scenario SKIPs on the matrix targets (their static images have no C
-compiler for the fake VMM); it runs in the dev VM and in `verify.sh`, and on x86_64 CI when its prerequisites are present.
-`firecracker-real` needs `/dev/kvm` and runs on `oxmoat-fc` only.
+compiler for the fake VMM); it runs in the dev VM, in `verify.sh` and on x86_64 CI.
+`firecracker-real` needs `/dev/kvm`: it runs on `oxmoat-fc` and on the x86_64 CI runner.
+x86_64 CI at `5aac9b0`: all jobs green, 61 vm-test scenarios PASS, only the opt-in `stress`
+skipped, so both Firecracker scenarios and the gVisor scenario run on x86_64.
 
 Incidents during M15 development, both fixed in the test bed: an ad-hoc `cgroup.procs`
 write moved host PID 1 out of `init.scope` on the dev VM (repaired with
@@ -173,6 +175,6 @@ without `--one-file-system` inside a jail directory (no damage).
 | gVisor socket parent directory permissions | M14 | A pre-existing socket directory's mode is not checked. Low risk: `bind` refuses existing paths. |
 | No-LSM coverage on 7.0 | test bed | ubuntu26 auto-updated to 7.0.0-44 with BPF LSM active; no-LSM is now covered by ubuntu24-6.8-nolsm only. |
 | Kernel warning on 5.15 | M8.5 | Tracing programs reference `BPF_F_NO_PREALLOC` hash maps, so 5.15 prints a one-time run-time-allocation WARNING at load. Harmless (lookups only) but alarming; preallocating those maps on kernels < 6.1 would remove it (SAFETY.md §4). |
-| Firecracker fake-VMM scenario on the matrix | M15 | The static target images have no C compiler, so `firecracker` SKIPs on all seven targets; it runs in the dev VM and `verify.sh`, and on x86_64 CI when its prerequisites are present (the CI scenario notice lists every SKIP). Shipping a prebuilt fake VMM would cover the matrix. |
+| Firecracker fake-VMM scenario on the aarch64 matrix | M15 | The static target images have no C compiler, so `firecracker` SKIPs on the seven aarch64 targets; it runs in the dev VM, `verify.sh` and x86_64 CI. Shipping a prebuilt fake VMM would cover the matrix. |
 | Unknown jail start time keeps an entry valid | M15 | `oxj_start_matches` treats a 0 start time as a match. Only reachable if the exit hook is missing, where enforcement is already off; `start_boottime` exists on every supported kernel. |
 | Fuzz corpus in git history | M10 | Rewriting history needs a force push and the owner's consent. |

@@ -1,3 +1,12 @@
+# Container-runtime socket access, as a Tetragon TracingPolicy.
+#
+# Detects: opens of the Docker, containerd and CRI-O sockets. Whoever can talk
+# to these sockets can start a privileged container, i.e. owns the node.
+#
+# Action: `Override` (deny with EPERM), but the policy is
+# `oxmoat.dev/mode: audit`, so today it only reports would_block. Before
+# promoting, allow-list the kubelet, the runtime CLI and any node agents that
+# legitimately use the socket.
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:

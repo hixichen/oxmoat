@@ -92,6 +92,14 @@ The first seven-kernel run reported two false leaks; both were test-bed bugs, no
   feature probes, created with fresh ids by every snapshot. Maps named `libbpf_*` / `pid_iter*`
   are ignored; failures now print the id and name of every surviving map.
 
+Policy library: `policies/` is reorganised by area (`kubernetes/`, `container/`, `host/`,
+`sandbox/`, `agent-config/`, `baseline/`) with a catalog (`policies/README.md`). Every file
+has a header (detects / why / how to enforce), starts in audit, and is pinned by
+`examples.rs` (21 files); `doc-check.sh` fails on an uncatalogued or unpinned sample. Test
+fixtures and the unsafe-on-a-real-node part of the Tetragon corpus moved to
+`testbed/policies/`. Native policy names follow the new file stems
+(`k8s-control-plane` → `control-plane-node`).
+
 
 ### M12 (`e8a00c7`)
 - Event mode follows the kernel verdict; obs-check on all targets; vm-test deadlines

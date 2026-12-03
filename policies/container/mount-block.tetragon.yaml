@@ -1,0 +1,31 @@
+# Block mount() from containers, as a Tetragon TracingPolicy.
+#
+# Detects: sb_mount from any mount namespace other than the host's. A container
+# mounting filesystems is a common escape step (host /proc, cgroupfs, devices).
+#
+# Action: `Override` (deny with EPERM), held in `oxmoat.dev/mode: audit`.
+# `oxmoat.dev/min-enforcement: lsm`: on a kernel without the BPF LSM rung the
+# rule stays in audit with a WARN rather than enforcing on a weaker rung.
+# Privileged system containers (CSI drivers, some CNIs) mount legitimately:
+# exclude them before promoting.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: mount-override
+  annotations:
+    oxmoat.dev/mode: audit
+    oxmoat.dev/severity: high
+    oxmoat.dev/min-enforcement: lsm
+    oxmoat.dev/owner: platform-security
+    oxmoat.dev/runbook: https://runbooks.example/container-mount
+spec:
+  lsmhooks:
+    - hook: sb_mount
+      selectors:
+        - matchNamespaces:
+            - namespace: Mnt
+              operator: NotIn
+              values: ["4026531841"]
+          matchActions:
+            - action: Override
+              argError: -1

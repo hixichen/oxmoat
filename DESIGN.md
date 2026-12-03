@@ -113,8 +113,9 @@ oxmoat/
 │       ├── fswatch.rs         # resolve watched paths to (dev, ino), rescan on change
 │       ├── sinks.rs           # stdout JSONL, file, (later) OTLP/webhook
 │       └── probe.rs           # `oxmoat doctor`: kernel feature detection
-├── policies/                  # example policies (default.yaml, k8s-control-plane.yaml, test-smoke.yaml)
+├── policies/                  # policy library by category (README.md catalog; default.yaml)
 ├── testbed/                   # VM definition, verify.sh, vm-test.sh, verifier report (§19)
+│   └── policies/              # test fixtures (test-*.yaml) and the rest of the Tetragon corpus
 ├── scripts/build-static.sh    # static musl build with the embedded eBPF object
 ├── scripts/install.sh         # host install/uninstall (binary + unit + policy)
 ├── deploy/                    # Containerfile, helm chart, k8s/ rendered manifests, systemd
@@ -313,7 +314,7 @@ operations lost coverage (rule-level, using the attached hook set) and honors
   runtime and the verifier cannot match a variable offset to `struct path` for `bpf_d_path`.
   `FileEvent.rule_id` identifies the matched `WATCH_INODES` entry so user space adds the rule
   name and severity.
-- Default rules (`policies/k8s-control-plane.yaml`):
+- Default rules (`policies/kubernetes/control-plane-node.yaml`):
   - `/etc/kubernetes/pki/**` — alert on any write/rename/unlink/chmod; alert on read by any
     process whose exe is not in the allow list (`kube-apiserver`, `kube-controller-manager`,
     `kube-scheduler`, `etcd`, `kubelet`, `kubeadm`).
@@ -594,7 +595,7 @@ oxmoat version
 
 ### 11.1 Memory: measured
 
-Measured on the 6.8 aarch64 dev VM (4 CPUs, 4 KiB pages), `k8s-control-plane.yaml`, after 10 s idle
+Measured on the 6.8 aarch64 dev VM (4 CPUs, 4 KiB pages), `kubernetes/control-plane-node.yaml` (then `k8s-control-plane.yaml`), after 10 s idle
 and again after the vm-test memory storm (1,000 exec + 2,000 file operations); no growth under load.
 
 **Before M8.5** (M8 binary):
@@ -962,8 +963,9 @@ validation error naming the key (typo protection); non-`oxmoat.dev/` annotations
 | `oxmoat.dev/owner`, `oxmoat.dev/runbook` | 1..256 bytes | copied into events (`owner`, `runbook`) for routing |
 
 Annotations appear in `policy translate`, `/readyz` (`mode`, `policy_modes`, `rule_modes`),
-events and the `oxmoat_mode{policy,rule,mode}` metric. `policies/tetragon/` uses them on
-`mount-override.yaml`, `container-runtime-sockets.yaml` and `container-escape.yaml`; every corpus
+events and the `oxmoat_mode{policy,rule,mode}` metric. The samples use them on
+`container/mount-block.tetragon.yaml`, `container/runtime-sockets.tetragon.yaml` and
+`container/escape.tetragon.yaml`; every corpus
 file still parses as a plain Tetragon TracingPolicy (the corpus test enforces this).
 
 ### 15.3 Translation
@@ -971,7 +973,8 @@ file still parses as a plain Tetragon TracingPolicy (the corpus test enforces th
 struct so typos fail) and **translates** to the existing `Policy` IR, preserving the
 TracingPolicy `metadata.name` as the rule name prefix (`<policy>/<hook-index>/<selector-index>`).
 `oxmoat policy check <file|dir>` prints a translation report: for each hook/selector, the Oxmoat
-rule produced, its action, and the attach ladder it will use. Corpus: `policies/tetragon/` holds
+rule produced, its action, and the attach ladder it will use. Corpus: the `*.tetragon.yaml`
+samples in `policies/` plus `testbed/policies/tetragon/` hold
 Tetragon-format equivalents of every shipped policy plus the classic Tetragon examples
 (sensitive file access, `sys_ptrace` Sigkill, kernel module load, `bpf`, `mount`, container
 binary drift, serviceaccount token read). Each has a golden translation test.
@@ -1006,9 +1009,10 @@ unsupported field. Translation lowers a selector to a native `FileRule` / `Conta
 - `occurrences` of `metadata.name` are kept as the rule prefix `<policy>/<n>`; the annotation
   `oxmoat.dev/mode: audit` forces audit.
 
-`policy check`/`policy translate` print the report; `policies/tetragon/` holds the 16-policy
-corpus and `include_str!` tests compile every document for both architectures. Unsupported
-fields are never ignored.
+`policy check`/`policy translate` print the report. The 18-file corpus is
+`policies/**/*.tetragon.yaml` plus `testbed/policies/tetragon/` (listed in
+`oxmoat-core/tests/golden.rs`); `include_str!` tests compile every document for both
+architectures. Unsupported fields are never ignored.
 
 **Implementation note (M9): AgentConfig and documents.** `oxmoat-core::config` parses
 `kind: AgentConfig` (mode, sinks, listen, stats interval, ring buffer, event format, policies
@@ -1318,7 +1322,7 @@ emits one `process_drift` event per identity with `drift{reason,scope,exe,parent
 Container-escape signals that Oxmoat watches for, built on the existing attribution (task
 `mnt_ns`/`pid_ns` vs the host's, cgroup → container) and hooks. Each signal is a detector in
 `AgentConfig.detectors.containerEscape` (on by default, observe); where Tetragon can express it, the
-same rule also ships as a TracingPolicy in `policies/tetragon/container-escape.yaml`.
+same rule also ships as a TracingPolicy in `policies/container/escape.tetragon.yaml`.
 
 | Signal (from a task inside a container) | Hook (ladder) | Severity | Can block? |
 |---|---|---|---|
@@ -1345,7 +1349,7 @@ is safe, a podman container; tests never perform a real escape against the host.
 §21 signals over an `Observation` (container scope, namespaces, container id, syscall name, path,
 `target_outside_pid_ns`). The agent feeds every syscall/file/exec event to it; matches become
 `container_escape {signal, detail}` events and `oxmoat_container_escape_total{signal}`. The
-Tetragon corpus ships the same signals as `policies/tetragon/container-escape.yaml`. Host-only
+Tetragon corpus ships the same signals as `policies/container/escape.tetragon.yaml`. Host-only
 activity never alerts; the VM scenario creates a throwaway mount namespace and re-enters it, never
 touching host files.
 
@@ -1532,7 +1536,7 @@ design below; rejected ones are recorded with the reason.
 
 **Implemented (M12):** `testbed/compare-tetragon.sh` is opt-in (`OXMOAT_TETRAGON=1`), downloads
 Tetragon `v1.4.0` for the host arch into a mktemp directory, verifies the pinned sha256, runs
-it in the foreground with `policies/tetragon/*.yaml`, measures open/close and exec overhead on
+it in the foreground with `testbed/policies/tetragon/ptrace-sigkill.yaml`, measures open/close and exec overhead on
 the same C benchmark as `testbed/perf.sh`, user-space RSS, BPF `memlock`, and the number of
 `process_exec`/`process_kprobe` records; it stops it with SIGINT and removes everything. It
 never installs packages and never touches Kubernetes.
@@ -2090,7 +2094,7 @@ carry no jail logic, so without BPF LSM on both the exec and file rungs the
 agent keeps them observe-only and records `firecracker_f1_f3` in
 `/readyz`/`doctor`. F5 reports the `sys_enter` kill rung and never claims a
 deny. There is no Tetragon rule field for jail
-identity; the shipped policy `policies/tetragon/firecracker-escape.yaml` uses
+identity; the shipped policy `policies/sandbox/firecracker-escape.tetragon.yaml` uses
 `oxmoat.dev/*` annotations only for documentation and is not a new spec field.
 
 ### 27.4 CLI, health and observability

@@ -358,28 +358,28 @@ fn example_policies_compile_for_both_arches() {
             include_str!("../../../policies/default.yaml"),
         ),
         (
-            "k8s-control-plane.yaml",
-            include_str!("../../../policies/k8s-control-plane.yaml"),
+            "control-plane-node.yaml",
+            include_str!("../../../policies/kubernetes/control-plane-node.yaml"),
         ),
         (
             "test-smoke.yaml",
-            include_str!("../../../policies/test-smoke.yaml"),
+            include_str!("../../../testbed/policies/test-smoke.yaml"),
         ),
         (
             "test-enforce.yaml",
-            include_str!("../../../policies/test-enforce.yaml"),
+            include_str!("../../../testbed/policies/test-enforce.yaml"),
         ),
         (
             "test-kill.yaml",
-            include_str!("../../../policies/test-kill.yaml"),
+            include_str!("../../../testbed/policies/test-kill.yaml"),
         ),
         (
             "test-container-paths.yaml",
-            include_str!("../../../policies/test-container-paths.yaml"),
+            include_str!("../../../testbed/policies/test-container-paths.yaml"),
         ),
         (
             "test-fmod.yaml",
-            include_str!("../../../policies/test-fmod.yaml"),
+            include_str!("../../../testbed/policies/test-fmod.yaml"),
         ),
     ] {
         let policy = Policy::from_yaml_str(text).unwrap_or_else(|err| panic!("{name}: {err}"));

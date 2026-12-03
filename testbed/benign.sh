@@ -87,7 +87,7 @@ fi
 # The two shipped examples both list `syscalls.observe` and cannot be merged
 # (duplicate syscall names are a validation error), so enforce the broader
 # control-plane example, which covers files, container paths, ssh and syscalls.
-sed 's/^mode: audit$/mode: enforce/' policies/k8s-control-plane.yaml >"$POLICY"
+sed 's/^mode: audit$/mode: enforce/' policies/kubernetes/control-plane-node.yaml >"$POLICY"
 
 # Create the fake PKI tree and allow-listed executable before the agent starts,
 # so only the rotation itself is exercised (and must be silent). The allowed

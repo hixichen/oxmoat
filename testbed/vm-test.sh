@@ -488,7 +488,7 @@ run_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-smoke.yaml \
+    --policy testbed/policies/test-smoke.yaml \
     --log-level debug --log-format json --ebpf-debug "$@"
 
   /bin/true
@@ -845,7 +845,7 @@ $SUDO cp "$(command -v python3)" "$kube_exe"
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/k8s-control-plane.yaml \
+    --policy policies/kubernetes/control-plane-node.yaml \
     --log-level debug --log-format json --ebpf-debug "$@"
 
   $SUDO cat "$pki/ca.key" >/dev/null
@@ -1037,7 +1037,7 @@ run_stress_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-stress-no-match.yaml --mode enforce --log-level info --log-format json
+    --policy testbed/policies/test-stress-no-match.yaml --mode enforce --log-level info --log-format json
   rss_start="$(awk '/VmRSS:/ {print $2}' "/proc/$AGENT_PID/status" 2>/dev/null || echo 0)"
 
   # The generator must really produce load: a crashed generator once made this
@@ -1178,7 +1178,7 @@ run_syscall_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/k8s-control-plane.yaml \
+    --policy policies/kubernetes/control-plane-node.yaml \
     --log-level info --log-format json "$@"
 
   $SUDO unshare --pid --fork true
@@ -1276,7 +1276,7 @@ run_container_paths_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-container-paths.yaml --mode "$mode" --log-level info --log-format json
+    --policy testbed/policies/test-container-paths.yaml --mode "$mode" --log-level info --log-format json
 
   if ! timeout 60 $SUDO unshare --mount --pid --fork chroot "$CROOT" /bin/sh -c \
     "echo evil > /usr/bin/evil
@@ -1444,7 +1444,7 @@ run_enforce_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --mode enforce --log-level info --log-format json
+    --policy testbed/policies/test-enforce.yaml --mode enforce --log-level info --log-format json
 
   if $SUDO cat "$secret" >/dev/null 2>&1; then
     fail_scenario "$name" "cat read the blocked file" "$events"
@@ -1562,7 +1562,7 @@ run_enforce_fmod_scenario() {
   chmod 666 "$events" "$log"
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log"     --policy policies/test-fmod.yaml --mode enforce --attach-override files=fmod_ret     --log-level info --log-format json
+  start_agent "$name" "$events" "$log"     --policy testbed/policies/test-fmod.yaml --mode enforce --attach-override files=fmod_ret     --log-level info --log-format json
 
   if $SUDO cat "$secret" >/dev/null 2>&1; then
     fail_scenario "$name" "fmod_ret did not deny the read" "$events"
@@ -1608,7 +1608,7 @@ run_enforce_audit_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --mode audit --log-level info --log-format json
+    --policy testbed/policies/test-enforce.yaml --mode audit --log-level info --log-format json
 
   if ! $SUDO cat "$secret" >/dev/null 2>&1; then
     fail_scenario "$name" "audit mode denied the read" "$events"
@@ -1668,7 +1668,7 @@ run_enforce_downgrade_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --mode enforce --attach-override files=kprobe \
+    --policy testbed/policies/test-enforce.yaml --mode enforce --attach-override files=kprobe \
     --log-level info --log-format json
 
   if ! $SUDO cat "$secret" >/dev/null 2>&1; then
@@ -1705,7 +1705,7 @@ run_enforce_kprobe_override_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --mode enforce --attach-override syscalls=kprobe \
+    --policy testbed/policies/test-enforce.yaml --mode enforce --attach-override syscalls=kprobe \
     --log-level info --log-format json
 
   $SUDO sleep 30 &
@@ -1779,7 +1779,7 @@ run_churn_scenario() {
     : >"$log"
     chmod 666 "$events" "$log"
     start_agent "$name" "$events" "$log" \
-      --policy policies/k8s-control-plane.yaml --mode enforce --log-format json
+      --policy policies/kubernetes/control-plane-node.yaml --mode enforce --log-format json
     /bin/true
     if [ $((i % 5)) -eq 0 ]; then
       $SUDO kill -KILL "$AGENT_PID" 2>/dev/null || true
@@ -1824,7 +1824,7 @@ run_kill_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-kill.yaml --mode enforce --log-level info --log-format json
+    --policy testbed/policies/test-kill.yaml --mode enforce --log-level info --log-format json
 
   local nr
   nr="$(syscall_nr bpf)" || fail_scenario "$name" "no bpf syscall number for $(uname -m)" "$events"
@@ -1863,7 +1863,7 @@ run_compat_noise_scenario() {
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-enforce.yaml --mode enforce --log-format json
+    --policy testbed/policies/test-enforce.yaml --mode enforce --log-format json
 
   local rc=0
   $SUDO python3 - "$nr" <<'PY' || rc=$?
@@ -1988,7 +1988,7 @@ run_health_scenario() {
   echo "==> [$name] starting agent on 127.0.0.1:$port (events: $events, logs: $log)"
   # No --log-format: stderr is a file, so the agent must default to JSON.
   start_agent "$name" "$events" "$log" \
-    --policy policies/test-smoke.yaml --log-level info \
+    --policy testbed/policies/test-smoke.yaml --log-level info \
     --listen "127.0.0.1:$port" --stats-interval 1
 
   status="$(curl -sS -o "$work/healthz" -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/healthz")"
@@ -2221,7 +2221,7 @@ run_no_pin_scenario() {
   chmod 666 "$events" "$log"
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-enforce.yaml \
     --mode enforce --log-format json
   assert_no_bpf_pins "$name" "$events"
   /bin/true
@@ -2295,7 +2295,7 @@ run_container_image_scenario() {
   mkdir -p "$ctx"
   cp "$static" "$ctx/oxmoat"
   chmod 0755 "$ctx/oxmoat"
-  cp "$ROOT/policies/k8s-control-plane.yaml" "$ctx/policy.yaml"
+  cp "$ROOT/policies/kubernetes/control-plane-node.yaml" "$ctx/policy.yaml"
 
   echo "==> [$name] building $PODMAN_IMAGE"
   timeout 600 $SUDO podman build -q --layers=false -t "$PODMAN_IMAGE" -f "$ROOT/deploy/Containerfile" "$ctx" \
@@ -2418,7 +2418,7 @@ run_memory_scenario() {
   chmod 666 "$events" "$log"
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml \
     --log-format json --listen "127.0.0.1:$port"
   sleep 10
 
@@ -2482,7 +2482,7 @@ run_fault_scenarios() {
     : >"$events"; : >"$log"; chmod 666 "$events" "$log"
     before="$(bpf_prog_entries)"
     echo "==> [$name] starting agent"
-    start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+    start_agent "$name" "$events" "$log" --policy testbed/policies/test-enforce.yaml \
       --mode enforce --log-format json
     $SUDO cat "$secret" >/dev/null 2>&1 \
       && fail_scenario "$name" "enforcement was not active before SIGKILL" "$events"
@@ -2511,7 +2511,7 @@ run_fault_scenarios() {
   local port
   port="$(free_port)"
   echo "==> [$name] starting agent with a one-page ring buffer"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml \
     --ringbuf-size 4096 --log-format json --listen "127.0.0.1:$port"
   local flood_pids=() i
   for i in 1 2 3 4; do
@@ -2543,7 +2543,7 @@ run_fault_scenarios() {
   mkdir -p "$WATCH"; : >"$events"; : >"$log"; chmod 666 "$events" "$log"
   echo "==> [$name] starting agent with OXMOAT_FORCE_CAPS=lsm=off"
   OXMOAT_FORCE_CAPS="lsm=off" start_agent "$name" "$events" "$log" \
-    --policy policies/test-smoke.yaml --log-format json
+    --policy testbed/policies/test-smoke.yaml --log-format json
   echo x >"$WATCH/fault.txt"
   cat "$WATCH/fault.txt" >/dev/null
   sleep 1
@@ -2561,7 +2561,7 @@ run_fault_scenarios() {
   echo "==> [$name] starting agent with OXMOAT_FORCE_CAPS=ringbuf=off"
   before="$(bpf_prog_entries)"
   if OXMOAT_FORCE_CAPS="ringbuf=off" timeout 10 $SUDO "$BIN" run \
-    --policy policies/test-smoke.yaml --listen off --log-format json \
+    --policy testbed/policies/test-smoke.yaml --listen off --log-format json \
     >"$events" 2>"$log"; then
     fail_scenario "$name" "the agent ran without an event transport" "$events"
   fi
@@ -2580,7 +2580,7 @@ run_fault_scenarios() {
   before="$(bpf_prog_entries)"
   echo "==> [$name] starting agent with OXMOAT_FORCE_CAPS=btf=off"
   OXMOAT_FORCE_CAPS="btf=off" timeout 8 $SUDO "$BIN" run \
-    --policy policies/test-smoke.yaml --log-format json >"$events" 2>"$log" || true
+    --policy testbed/policies/test-smoke.yaml --log-format json >"$events" 2>"$log" || true
   after="$(bpf_prog_entries)"
   assert_no_new_progs "$name" "$before" "$after" "$events"
   grep -qE 'BTF|btf' "$log" || fail_scenario "$name" "no BTF explanation in the log" "$events"
@@ -2618,7 +2618,7 @@ PY
   local holder=$!
   sleep 0.2
   before="$(bpf_prog_entries)"
-  if timeout 10 $SUDO "$BIN" run --policy policies/test-smoke.yaml \
+  if timeout 10 $SUDO "$BIN" run --policy testbed/policies/test-smoke.yaml \
     --listen "127.0.0.1:$port" --log-format json >"$events" 2>"$log"; then
     kill "$holder" 2>/dev/null || true
     fail_scenario "$name" "the agent started on an occupied port" "$events"
@@ -2641,7 +2641,7 @@ PY
   work="$(mktemp -d "/tmp/oxmoat-matrix.fault-sink.XXXXXX")"
   events="$work/events.jsonl"; log="$work/agent.log"
   : >"$events"; : >"$log"; chmod 666 "$events" "$log"
-  sed 's#^  - stdout$#  - file: /dev/full#' policies/test-smoke.yaml >"$work/policy.yaml"
+  sed 's#^  - stdout$#  - file: /dev/full#' testbed/policies/test-smoke.yaml >"$work/policy.yaml"
   before="$(bpf_prog_entries)"
   $SUDO "$BIN" run --policy "$work/policy.yaml" --log-format json \
     >"$events" 2>"$log" &
@@ -2722,7 +2722,7 @@ run_attach_matrix() {
       : >"$log"
       chmod 666 "$events" "$log"
       echo "==> [$name] starting agent"
-      start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+      start_agent "$name" "$events" "$log" --policy testbed/policies/test-enforce.yaml \
         --mode "$mode" --attach-override "files=$rung" --log-level info --log-format json
       denied=0
       if ! $SUDO cat "$secret" >/dev/null 2>&1; then
@@ -2778,7 +2778,7 @@ run_attach_matrix() {
       : >"$log"
       chmod 666 "$events" "$log"
       echo "==> [$name] starting agent"
-      start_agent "$name" "$events" "$log" --policy policies/test-enforce.yaml \
+      start_agent "$name" "$events" "$log" --policy testbed/policies/test-enforce.yaml \
         --mode "$mode" --attach-override "exec=$rung" --log-level info --log-format json
       rc=0
       container_exec_attempt || rc=$?
@@ -2819,7 +2819,7 @@ run_attach_matrix() {
       : >"$log"
       chmod 666 "$events" "$log"
       echo "==> [$name] starting agent"
-      start_agent "$name" "$events" "$log" --policy policies/test-coverage.yaml \
+      start_agent "$name" "$events" "$log" --policy testbed/policies/test-coverage.yaml \
         --mode "$mode" --attach-override "syscalls=$rung" --log-format json
       $SUDO unshare --mount true >/dev/null 2>&1 || true
       sleep 0.5
@@ -2853,7 +2853,7 @@ run_attach_coverage_scenario() {
   chmod 666 "$events" "$log"
 
   echo "==> [$name] starting agent (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log" --policy policies/test-coverage.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-coverage.yaml \
     --log-format json --listen "127.0.0.1:$port"
 
   /bin/true
@@ -2908,7 +2908,7 @@ run_degraded_scenario() {
   chmod 666 "$events" "$log"
 
   echo "==> [$name] starting agent with files=kprobe (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml \
     --attach-override files=kprobe --log-format json --listen "127.0.0.1:$port"
 
   body="$(curl -sS --max-time 2 "http://127.0.0.1:$port/readyz" || true)"
@@ -3061,7 +3061,7 @@ run_drift_scenario() {
   : >"$log"
   chmod 666 "$events" "$log"
   echo "==> [$name] starting agent (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml \
     --baseline "detect=$baseline" --log-format json
   /bin/true
   sleep 1
@@ -3073,7 +3073,7 @@ run_drift_scenario() {
   : >"$log"
   chmod 666 "$events" "$log"
   echo "==> [$name] starting agent in learn mode"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml \
     --baseline "learn=$learned" --learn-for 10s --log-format json
   /bin/true
   sleep 2
@@ -3123,7 +3123,7 @@ run_ports_scenario() {
   : >"$log"
   chmod 666 "$events" "$log"
   echo "==> [$name] starting agent (events: $events, logs: $log)"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml \
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml \
     --ports-interval 1 --log-format json --listen "127.0.0.1:$port"
   sleep 1
   python3 - <<'PY' &
@@ -3239,7 +3239,7 @@ EOF
   chmod 666 "$events" "$log"
   echo "==> [$name] starting agent (events: $events, logs: $log)"
   start_agent "$name" "$events" "$log" \
-    --config "$work/config.yaml" --policy policies/test-smoke.yaml \
+    --config "$work/config.yaml" --policy testbed/policies/test-smoke.yaml \
     --mode enforce --log-format json --stats-interval 5 \
     --listen "127.0.0.1:$metrics_port"
   grep -q "cgroup egress programs attached" "$log" \
@@ -3415,7 +3415,7 @@ run_m11_fault_scenario() {
   work="$(mktemp -d "/tmp/oxmoat-fault-m11.XXXXXX")"
   bad="$work/bad.yaml"
   printf 'version: 1\nentries:\n  - exe: relative/path\n' >"$bad"
-  if timeout 10 "$BIN" run --policy policies/test-smoke.yaml --baseline "detect=$bad"       --listen off >/dev/null 2>"$work/bad.log"; then
+  if timeout 10 "$BIN" run --policy testbed/policies/test-smoke.yaml --baseline "detect=$bad"       --listen off >/dev/null 2>"$work/bad.log"; then
     fail_scenario "$name" "a corrupt baseline was accepted" /dev/null
   fi
   grep -qiE "baseline|exe|absolute" "$work/bad.log"     || fail_scenario "$name" "the corrupt-baseline error does not name the problem" /dev/null
@@ -3428,7 +3428,7 @@ run_m11_fault_scenario() {
   : >"$events"
   : >"$log"
   chmod 666 "$events" "$log"
-  start_agent "$name" "$events" "$log" --policy policies/test-smoke.yaml     --mode-socket "$work/mode.sock" --log-format json
+  start_agent "$name" "$events" "$log" --policy testbed/policies/test-smoke.yaml     --mode-socket "$work/mode.sock" --log-format json
   python3 - "$work/mode.sock" <<'PY' || true
 import socket, sys
 s = socket.socket(socket.AF_UNIX)

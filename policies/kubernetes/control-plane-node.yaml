@@ -1,3 +1,14 @@
+# Kubernetes control-plane node: default.yaml plus the control-plane secrets.
+#
+# Detects everything default.yaml does, plus reads and writes of the cluster
+# PKI (/etc/kubernetes/pki), the admin/component kubeconfigs and etcd's data
+# directory by anything other than the control-plane binaries (`allow_exe`,
+# matched by executable inode, so a renamed copy does not inherit the exemption).
+#
+# Audit: file rules observe; `no-ptrace-in-containers` reports would_block.
+# Certificate rotation legitimately touches these files: audit through a full
+# rotation window before switching any file rule to `action: block`.
+# For the secrets alone, without the syscall rules, see control-plane-pki.yaml.
 apiVersion: oxmoat.dev/v1alpha1
 kind: Policy
 mode: audit

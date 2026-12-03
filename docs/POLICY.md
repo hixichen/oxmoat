@@ -3,7 +3,8 @@
 This guide is the operator reference for rule documents, node configuration, and the safe
 promotion path from audit to enforcement. It is written against the code in `oxmoat-core` and
 `oxmoat/src/cli.rs`; every field is checked against that code, every command is from the CLI,
-and the sample files in `policies/examples/` are pinned by `oxmoat-core/tests/examples.rs`.
+and every file in `policies/` is pinned by `oxmoat-core/tests/examples.rs`. The catalog is
+`policies/README.md`.
 
 Read `DESIGN.md` §7, §15, §16, §20–§22, §26 and §27 for the design rationale. This file tells
 you what to type.
@@ -460,7 +461,7 @@ adds observed exec identities for the window, then writes the file and switches 
 
 ## 3. Rule kinds with minimal examples
 
-All snippets are lifted from the validated samples in `policies/examples/`.
+All snippets are lifted from the validated samples in `policies/`.
 
 ### 3.1 Syscalls
 
@@ -663,11 +664,11 @@ Start every rule document in `mode: audit` (or `oxmoat.dev/mode: audit`). Valida
 workstation; these commands work on macOS because they only use `oxmoat-core`:
 
 ```bash
-oxmoat policy check policies/examples/01-k8s-control-plane.yaml
-oxmoat policy translate policies/examples/06-container-escape.yaml
-oxmoat policy translate policies/examples/06-container-escape.yaml --json
-oxmoat policy compile policies/examples/02-container-kernel-guard.yaml --arch aarch64
-oxmoat policy compile policies/examples/02-container-kernel-guard.yaml --arch x86_64
+oxmoat policy check policies/kubernetes/control-plane-pki.yaml
+oxmoat policy translate policies/container/escape.tetragon.yaml
+oxmoat policy translate policies/container/escape.tetragon.yaml --json
+oxmoat policy compile policies/container/kernel-guard.yaml --arch aarch64
+oxmoat policy compile policies/container/kernel-guard.yaml --arch x86_64
 ```
 
 `policy check` prints the merged document count, mode, output count, and per-arch counts for
@@ -677,7 +678,7 @@ documents it also prints each selector's generated rule, action, scope, ladder a
 `policy compile` prints the complete `CompiledPolicy` as JSON.
 
 For `AgentConfig`, there is no check subcommand: validate it with `oxmoat run --config FILE`
-(Linux) or the test suite. `policies/examples/08-…`, `09-…`, `10-…` are parsed and validated in
+(Linux) or the test suite. the files in `policies/agent-config/` are parsed and validated in
 `oxmoat-core/tests/examples.rs`.
 
 ### 4.2 Run in audit
@@ -724,7 +725,7 @@ sudo oxmoat run --config /etc/oxmoat/oxmoat.yaml --policy-dir /etc/oxmoat/polici
 
 # Promote exactly one document by its policy name (the file stem for native files,
 # metadata.name for Tetragon).
-oxmoat mode set enforce --policy 01-k8s-control-plane
+oxmoat mode set enforce --policy control-plane-pki
 oxmoat mode get
 ```
 
@@ -733,7 +734,7 @@ policy:
 
 ```bash
 oxmoat mode set enforce
-oxmoat mode set enforce --policy 01-k8s-control-plane
+oxmoat mode set enforce --policy control-plane-pki
 ```
 
 If a policy has `requireEnforcement: true` (or `oxmoat.dev/require-enforcement: "true"`), the
@@ -744,7 +745,7 @@ downgraded and reported.
 
 ```bash
 kill -USR1 <oxmoat-pid>                 # all verdicts allow until restart
-oxmoat mode set audit --policy 01-k8s-control-plane   # one policy back to audit
+oxmoat mode set audit --policy control-plane-pki      # one policy back to audit
 oxmoat mode set audit                   # agent-wide audit
 ```
 
@@ -882,7 +883,7 @@ Broad rules are the usual performance mistake:
 
 ```bash
 curl -sS localhost:9464/readyz
-oxmoat doctor --policy policies/examples/02-container-kernel-guard.yaml
+oxmoat doctor --policy policies/container/kernel-guard.yaml
 oxmoat mode get
 ```
 
@@ -905,24 +906,36 @@ agent/policy/rule modes without HTTP.
 
 ## 7. Sample index
 
-All files live in `policies/examples/`. Every rule sample is audit by default; the comments in
-each file explain the intended promotion path. `oxmoat-core/tests/examples.rs` embeds every file,
-asserts its rule counts, and compiles the rule documents for both x86_64 and aarch64.
+The library lives in `policies/`, one directory per area (`kubernetes/`, `container/`, `host/`,
+`sandbox/`, `agent-config/`, `baseline/`); `policies/README.md` is the full catalog. `*.yaml` is a
+native Policy, `*.tetragon.yaml` a Tetragon TracingPolicy. Every rule sample is audit by default;
+the comment block at the top of each file says what it detects and how to promote it.
+`oxmoat-core/tests/examples.rs` embeds every file, asserts its rule counts, and compiles the rule
+documents for both x86_64 and aarch64. Test fixtures are in `testbed/policies/`, not here.
 
 | File | Kind | What it does | Mode |
 |---|---|---|---|
-| `00-audit-baseline.yaml` | Policy | Observe ptrace/module/bpf/mount/namespace syscalls and four runtime config files; safe first install | audit |
-| `01-k8s-control-plane.yaml` | Policy | PKI, kubeconfigs and etcd data with `allow_exe` for control-plane binaries | audit |
-| `02-container-kernel-guard.yaml` | Policy | Block ptrace, module loading and bpf from containers (dormant in audit) | audit |
-| `03-container-drift-token.yaml` | Policy | Container binary/library drift and service-account token reads | audit |
-| `04-kubectl-exec.yaml` | Policy | `containerExec` for kubectl/docker exec and nsenter, plus `setns` observation | audit |
-| `05-sshd-protection.yaml` | Policy | Built-in sshd config/authorized_keys rule and libpam auth uprobes | audit |
-| `06-container-escape.yaml` | Tetragon `TracingPolicy` | Namespace/mount/open_by_handle_at/kernel-surface escape signals and host-control file hooks; shows `oxmoat.dev/*` annotations | audit |
-| `07-container-kernel-guard-tetragon.yaml` | Tetragon `TracingPolicy` | Tetragon equivalent of `02`, with `Override`/`EPERM` and a per-selector audit override | audit |
-| `08-firecracker-node.yaml` | AgentConfig | Firecracker jail detector, chroot base, exec names, device allow-list | audit |
-| `09-agent-config.yaml` | AgentConfig | Full node settings: sinks, listen, ring buffer, detectors, port allow-list, cgroup egress/devices | audit |
-| `10-gvisor-node.yaml` | AgentConfig | gVisor seccheck listener and container-escape detector | audit |
-| `11-process-baseline.yaml` | Baseline | Process identities for `--baseline detect=FILE` | n/a |
+| `default.yaml` | Policy | Installed default: risky syscalls, runtime config writes, container drift and token reads | audit |
+| `host/audit-baseline.yaml` | Policy | Observe ptrace/module/bpf/mount/namespace syscalls and four runtime config files; safe first install | audit |
+| `host/sshd-protection.yaml` | Policy | Built-in sshd config/authorized_keys rule and libpam auth uprobes | audit |
+| `host/sensitive-files.tetragon.yaml` | TracingPolicy | Opens of shadow/gshadow and root's authorized_keys | audit |
+| `kubernetes/control-plane-node.yaml` | Policy | `default.yaml` plus control-plane PKI, kubeconfigs and etcd data | audit |
+| `kubernetes/control-plane-pki.yaml` | Policy | PKI, kubeconfigs and etcd data with `allow_exe` for control-plane binaries | audit |
+| `kubernetes/kubectl-exec.yaml` | Policy | `containerExec` for kubectl/docker exec and nsenter, plus `setns` observation | audit |
+| `kubernetes/pki.tetragon.yaml` | TracingPolicy | Opens under /etc/kubernetes/pki | audit |
+| `kubernetes/kubeconfig.tetragon.yaml` | TracingPolicy | Opens under /etc/kubernetes | audit |
+| `kubernetes/serviceaccount-token.tetragon.yaml` | TracingPolicy | Service-account token reads from containers | audit |
+| `container/kernel-guard.yaml` | Policy | Block ptrace, module loading and bpf from containers (dormant in audit) | audit |
+| `container/kernel-guard.tetragon.yaml` | TracingPolicy | Tetragon equivalent of `kernel-guard.yaml`, with `Override`/`EPERM` and a per-selector audit override | audit |
+| `container/drift-token.yaml` | Policy | Container binary/library drift and service-account token reads | audit |
+| `container/escape.tetragon.yaml` | TracingPolicy | Namespace/mount/open_by_handle_at/kernel-surface escape signals and host-control file hooks; shows `oxmoat.dev/*` annotations | audit |
+| `container/runtime-sockets.tetragon.yaml` | TracingPolicy | Docker/containerd/CRI-O socket opens (`Override`, held in audit) | audit |
+| `container/mount-block.tetragon.yaml` | TracingPolicy | `mount` from containers (`Override`, `min-enforcement: lsm`) | audit |
+| `sandbox/firecracker-escape.tetragon.yaml` | TracingPolicy | Syscalls a jailed Firecracker VMM never needs | audit |
+| `agent-config/firecracker-node.yaml` | AgentConfig | Firecracker jail detector, chroot base, exec names, device allow-list | audit |
+| `agent-config/agent-config.yaml` | AgentConfig | Full node settings: sinks, listen, ring buffer, detectors, port allow-list, cgroup egress/devices | audit |
+| `agent-config/gvisor-node.yaml` | AgentConfig | gVisor seccheck listener and container-escape detector | audit |
+| `baseline/process-baseline.yaml` | Baseline | Process identities for `--baseline detect=FILE` | n/a |
 
 ### Verification
 
@@ -930,6 +943,6 @@ asserts its rule counts, and compiles the rule documents for both x86_64 and aar
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -q -p oxmoat -- policy check policies/examples/00-audit-baseline.yaml
-cargo run -q -p oxmoat -- policy translate policies/examples/06-container-escape.yaml
+cargo run -q -p oxmoat -- policy check policies/host/audit-baseline.yaml
+cargo run -q -p oxmoat -- policy translate policies/container/escape.tetragon.yaml
 ```

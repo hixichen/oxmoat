@@ -72,7 +72,7 @@ mkdir -p "$WORK/policies"
 # One representative TracingPolicy from the §15 corpus: the full set contains
 # conflicting block/observe rules for the same syscall (rejected by Oxmoat's
 # policy validation), so both agents get the same single file.
-cp policies/tetragon/ptrace-sigkill.yaml "$WORK/policies/"
+cp testbed/policies/tetragon/ptrace-sigkill.yaml "$WORK/policies/"
 
 cat >"$WORK/bench.c" <<'EOF'
 #define _GNU_SOURCE
@@ -199,7 +199,7 @@ print(json.dumps({
         "bpf_memlock_bytes": int(sys.argv[9]),
         "events": int(sys.argv[10]),
     },
-    "policies": "policies/tetragon/ptrace-sigkill.yaml (same single policy for both; the full corpus contains conflicting block/observe rules)",
+    "policies": "testbed/policies/tetragon/ptrace-sigkill.yaml (same single policy for both; the full corpus contains conflicting block/observe rules)",
     "note": "Single 4-vCPU VM, one run each; run several times for a range.",
 }, indent=2))
 PY

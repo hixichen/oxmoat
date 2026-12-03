@@ -21,7 +21,7 @@ sudo install -D -m 0644 deploy/gvisor/pod-init.json /etc/oxmoat/gvisor-pod-init.
 sudo runsc install --runtime=runsc-oxmoat -- \
   --pod-init-config=/etc/oxmoat/gvisor-pod-init.json
 # then run containers with --runtime=runsc-oxmoat
-sudo oxmoat run --policy policies/k8s-control-plane.yaml \
+sudo oxmoat run --policy policies/kubernetes/control-plane-node.yaml \
   --gvisor-socket /run/oxmoat/gvisor.sock
 ```
 

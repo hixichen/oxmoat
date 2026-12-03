@@ -1,3 +1,10 @@
+# Credential-file opens, as a Tetragon TracingPolicy.
+#
+# Detects: opens of /etc/shadow, /etc/gshadow and root's authorized_keys.
+# Outside of login, passwd and configuration management these are rare.
+#
+# Observe-only (Post). Deny with `Override`/`argError: -1` plus
+# `oxmoat.dev/mode: enforce` after the audit shows who reads them.
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:

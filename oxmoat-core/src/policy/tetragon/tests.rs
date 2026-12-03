@@ -5,67 +5,67 @@ use crate::syscalls::Arch;
 const CORPUS: &[(&str, &str)] = &[
     (
         "k8s-pki",
-        include_str!("../../../../policies/tetragon/k8s-pki.yaml"),
+        include_str!("../../../../policies/kubernetes/pki.tetragon.yaml"),
     ),
     (
         "k8s-kubeconfig",
-        include_str!("../../../../policies/tetragon/k8s-kubeconfig.yaml"),
+        include_str!("../../../../policies/kubernetes/kubeconfig.tetragon.yaml"),
     ),
     (
         "sshd-config",
-        include_str!("../../../../policies/tetragon/sshd-config.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/sshd-config.yaml"),
     ),
     (
         "sensitive-files",
-        include_str!("../../../../policies/tetragon/sensitive-files.yaml"),
+        include_str!("../../../../policies/host/sensitive-files.tetragon.yaml"),
     ),
     (
         "ptrace-sigkill",
-        include_str!("../../../../policies/tetragon/ptrace-sigkill.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/ptrace-sigkill.yaml"),
     ),
     (
         "bpf-override",
-        include_str!("../../../../policies/tetragon/bpf-override.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/bpf-override.yaml"),
     ),
     (
         "mount-detect",
-        include_str!("../../../../policies/tetragon/mount-detect.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/mount-detect.yaml"),
     ),
     (
         "mount-override",
-        include_str!("../../../../policies/tetragon/mount-override.yaml"),
+        include_str!("../../../../policies/container/mount-block.tetragon.yaml"),
     ),
     (
         "unshare-syscall",
-        include_str!("../../../../policies/tetragon/unshare-syscall.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/unshare-syscall.yaml"),
     ),
     (
         "kubectl-exec",
-        include_str!("../../../../policies/tetragon/kubectl-exec.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/kubectl-exec.yaml"),
     ),
     (
         "container-paths",
-        include_str!("../../../../policies/tetragon/container-paths.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/container-paths.yaml"),
     ),
     (
         "serviceaccount-token",
-        include_str!("../../../../policies/tetragon/serviceaccount-token.yaml"),
+        include_str!("../../../../policies/kubernetes/serviceaccount-token.tetragon.yaml"),
     ),
     (
         "kernel-module",
-        include_str!("../../../../policies/tetragon/kernel-module.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/kernel-module.yaml"),
     ),
     (
         "container-runtime-sockets",
-        include_str!("../../../../policies/tetragon/container-runtime-sockets.yaml"),
+        include_str!("../../../../policies/container/runtime-sockets.tetragon.yaml"),
     ),
     (
         "ssh-auth",
-        include_str!("../../../../policies/tetragon/ssh-auth.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/ssh-auth.yaml"),
     ),
     (
         "read-only-kubelet",
-        include_str!("../../../../policies/tetragon/read-only-kubelet.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/read-only-kubelet.yaml"),
     ),
 ];
 
@@ -259,8 +259,8 @@ spec:
 fn multi_document_policies_merge() {
     let text = format!(
         "{}\n---\n{}",
-        include_str!("../../../../policies/tetragon/k8s-pki.yaml"),
-        include_str!("../../../../policies/tetragon/bpf-override.yaml")
+        include_str!("../../../../policies/kubernetes/pki.tetragon.yaml"),
+        include_str!("../../../../testbed/policies/tetragon/bpf-override.yaml")
     );
     let documents = crate::policy::parse_documents(&text).unwrap();
     assert_eq!(documents.len(), 2);

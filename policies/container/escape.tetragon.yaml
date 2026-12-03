@@ -1,3 +1,14 @@
+# Container-escape signals, written as a Tetragon TracingPolicy.
+#
+# Oxmoat treats every hook name as a *semantic operation*: the same document
+# runs on an LSM, fmod_ret, kprobe or kill-only kernel, and `policy translate`
+# prints the rung each selector will use. The selectors below are observe-only
+# (Post) and the policy is audit, so this is safe to apply to a live cluster for
+# baselining. Blocking belongs in a separate, promoted policy after the audit
+# report shows which processes legitimately use setns/unshare/mount.
+#
+# `oxmoat.dev/*` annotations are honoured only by Oxmoat; the rest of the
+# document is valid Tetragon TracingPolicy input.
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:

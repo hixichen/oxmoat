@@ -1,4 +1,4 @@
-//! Every shipped policy example must parse, validate, and compile for both
+//! Every file in `policies/` must parse, validate, and compile for both
 //! supported architectures.
 //!
 //! The samples are embedded (`include_str!`) because tests must not read
@@ -43,73 +43,118 @@ const fn expected(
 
 const POLICY_SAMPLES: &[(&str, &str, Expected)] = &[
     (
-        "00-audit-baseline.yaml",
-        include_str!("../../policies/examples/00-audit-baseline.yaml"),
+        "host/audit-baseline.yaml",
+        include_str!("../../policies/host/audit-baseline.yaml"),
         expected(9, 0, 1, 0, 0, RuleAction::Observe),
     ),
     (
-        "01-k8s-control-plane.yaml",
-        include_str!("../../policies/examples/01-k8s-control-plane.yaml"),
+        "kubernetes/control-plane-pki.yaml",
+        include_str!("../../policies/kubernetes/control-plane-pki.yaml"),
         expected(0, 0, 3, 0, 0, RuleAction::Observe),
     ),
     (
-        "02-container-kernel-guard.yaml",
-        include_str!("../../policies/examples/02-container-kernel-guard.yaml"),
+        "container/kernel-guard.yaml",
+        include_str!("../../policies/container/kernel-guard.yaml"),
         expected(4, 4, 0, 0, 0, RuleAction::Observe),
     ),
     (
-        "03-container-drift-token.yaml",
-        include_str!("../../policies/examples/03-container-drift-token.yaml"),
+        "container/drift-token.yaml",
+        include_str!("../../policies/container/drift-token.yaml"),
         expected(0, 0, 0, 9, 0, RuleAction::Observe),
     ),
     (
-        "04-kubectl-exec.yaml",
-        include_str!("../../policies/examples/04-kubectl-exec.yaml"),
+        "kubernetes/kubectl-exec.yaml",
+        include_str!("../../policies/kubernetes/kubectl-exec.yaml"),
         expected(1, 1, 0, 0, 0, RuleAction::Block),
     ),
     (
-        "05-sshd-protection.yaml",
-        include_str!("../../policies/examples/05-sshd-protection.yaml"),
+        "host/sshd-protection.yaml",
+        include_str!("../../policies/host/sshd-protection.yaml"),
         expected(0, 0, 1, 0, 0, RuleAction::Observe),
     ),
     (
-        "06-container-escape.yaml",
-        include_str!("../../policies/examples/06-container-escape.yaml"),
-        expected(10, 10, 3, 0, 13, RuleAction::Observe),
+        "container/escape.tetragon.yaml",
+        include_str!("../../policies/container/escape.tetragon.yaml"),
+        expected(10, 10, 1, 0, 11, RuleAction::Observe),
     ),
     (
-        "07-container-kernel-guard-tetragon.yaml",
-        include_str!("../../policies/examples/07-container-kernel-guard-tetragon.yaml"),
+        "container/kernel-guard.tetragon.yaml",
+        include_str!("../../policies/container/kernel-guard.tetragon.yaml"),
         expected(4, 4, 0, 0, 4, RuleAction::Observe),
+    ),
+    (
+        "default.yaml",
+        include_str!("../../policies/default.yaml"),
+        expected(8, 1, 2, 6, 0, RuleAction::Observe),
+    ),
+    (
+        "kubernetes/control-plane-node.yaml",
+        include_str!("../../policies/kubernetes/control-plane-node.yaml"),
+        expected(8, 1, 4, 6, 0, RuleAction::Observe),
+    ),
+    (
+        "kubernetes/pki.tetragon.yaml",
+        include_str!("../../policies/kubernetes/pki.tetragon.yaml"),
+        expected(0, 0, 1, 0, 1, RuleAction::Observe),
+    ),
+    (
+        "kubernetes/kubeconfig.tetragon.yaml",
+        include_str!("../../policies/kubernetes/kubeconfig.tetragon.yaml"),
+        expected(0, 0, 1, 0, 1, RuleAction::Observe),
+    ),
+    (
+        "kubernetes/serviceaccount-token.tetragon.yaml",
+        include_str!("../../policies/kubernetes/serviceaccount-token.tetragon.yaml"),
+        expected(0, 0, 0, 1, 1, RuleAction::Observe),
+    ),
+    (
+        "container/runtime-sockets.tetragon.yaml",
+        include_str!("../../policies/container/runtime-sockets.tetragon.yaml"),
+        expected(0, 0, 1, 0, 1, RuleAction::Observe),
+    ),
+    (
+        "container/mount-block.tetragon.yaml",
+        include_str!("../../policies/container/mount-block.tetragon.yaml"),
+        expected(1, 1, 0, 0, 1, RuleAction::Observe),
+    ),
+    (
+        "host/sensitive-files.tetragon.yaml",
+        include_str!("../../policies/host/sensitive-files.tetragon.yaml"),
+        expected(0, 0, 1, 0, 1, RuleAction::Observe),
+    ),
+    (
+        "sandbox/firecracker-escape.tetragon.yaml",
+        include_str!("../../policies/sandbox/firecracker-escape.tetragon.yaml"),
+        expected(6, 6, 0, 0, 6, RuleAction::Observe),
     ),
 ];
 
 const AGENT_CONFIGS: &[(&str, &str)] = &[
     (
-        "08-firecracker-node.yaml",
-        include_str!("../../policies/examples/08-firecracker-node.yaml"),
+        "agent-config/firecracker-node.yaml",
+        include_str!("../../policies/agent-config/firecracker-node.yaml"),
     ),
     (
-        "09-agent-config.yaml",
-        include_str!("../../policies/examples/09-agent-config.yaml"),
+        "agent-config/agent-config.yaml",
+        include_str!("../../policies/agent-config/agent-config.yaml"),
     ),
     (
-        "10-gvisor-node.yaml",
-        include_str!("../../policies/examples/10-gvisor-node.yaml"),
+        "agent-config/gvisor-node.yaml",
+        include_str!("../../policies/agent-config/gvisor-node.yaml"),
     ),
 ];
 
 const BASELINES: &[(&str, &str)] = &[(
-    "11-process-baseline.yaml",
-    include_str!("../../policies/examples/11-process-baseline.yaml"),
+    "baseline/process-baseline.yaml",
+    include_str!("../../policies/baseline/process-baseline.yaml"),
 )];
 
 #[test]
 fn every_policy_sample_parses_validates_and_compiles_for_both_arches() {
     assert_eq!(
         POLICY_SAMPLES.len() + AGENT_CONFIGS.len() + BASELINES.len(),
-        12,
-        "update the sample index in docs/POLICY.md when adding a file"
+        21,
+        "update policies/README.md and docs/POLICY.md when adding a file"
     );
     for (name, text, want) in POLICY_SAMPLES {
         let documents = policy::parse_documents(text)
@@ -185,7 +230,7 @@ fn agent_config_samples_parse_and_validate() {
             .unwrap_or_else(|err| panic!("{name}: parse/validate failed: {err}"));
         assert_eq!(config.mode, Mode::Audit, "{name}: starts in audit");
         match *name {
-            "08-firecracker-node.yaml" => {
+            "agent-config/firecracker-node.yaml" => {
                 assert!(config.firecracker.enabled);
                 assert_eq!(config.firecracker.chroot_base_dirs.len(), 1);
                 assert_eq!(config.firecracker.exec_names.len(), 1);
@@ -194,7 +239,7 @@ fn agent_config_samples_parse_and_validate() {
                 assert!(!config.firecracker.allow_userfaultfd);
                 assert!(config.detectors.container_escape.is_some());
             }
-            "09-agent-config.yaml" => {
+            "agent-config/agent-config.yaml" => {
                 assert_eq!(config.output.as_ref().map(Vec::len), Some(2));
                 assert_eq!(config.ports.allow.len(), 3);
                 assert!(config.detectors.container_exec.is_some());
@@ -207,7 +252,7 @@ fn agent_config_samples_parse_and_validate() {
                 assert_eq!(compiled.egress.len(), 2, "{name}: egress entries");
                 assert_eq!(compiled.devices.len(), 1, "{name}: device entries");
             }
-            "10-gvisor-node.yaml" => {
+            "agent-config/gvisor-node.yaml" => {
                 assert!(config.gvisor.enabled);
                 assert_eq!(config.gvisor.max_connections, 256);
                 assert_eq!(

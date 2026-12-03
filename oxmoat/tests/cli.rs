@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use tempfile::TempDir;
 
 const VALID_POLICY: &str = include_str!("../../policies/default.yaml");
-const TETRAGON_POLICY: &str = include_str!("../../policies/tetragon/ptrace-sigkill.yaml");
+const TETRAGON_POLICY: &str = include_str!("../../testbed/policies/tetragon/ptrace-sigkill.yaml");
 
 /// blaze's sandbox intermittently fails concurrent subprocess spawns; serialize
 /// them so the default parallel test run is deterministic.

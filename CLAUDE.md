@@ -67,8 +67,9 @@ artifacts for flag combinations no longer used, so `target/` regrows over weeks:
 - Logging uses `tracing`. Events are JSON Lines from `oxmoat-core::event::Event`. Don't print events
   any other way.
 - Every new policy field needs parse, validation, compile and test coverage in `oxmoat-core`.
-- Add example policies under `policies/` and keep them passing `oxmoat policy check`
-  (there is a test for this).
+- Add sample policies under `policies/<category>/` with a header comment, list them in
+  `policies/README.md` and `docs/POLICY.md`, and pin them in `oxmoat-core/tests/examples.rs`
+  (`testbed/doc-check.sh` enforces all four). Test fixtures go in `testbed/policies/`.
 - Keep dependencies to those listed in DESIGN.md §2 unless there is a strong reason; note it in
   DESIGN.md.
 

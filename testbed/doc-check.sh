@@ -8,6 +8,9 @@
 # 2. Every public type, function, method and constant in oxmoat-core and
 #    oxmoat-common has documentation. Struct fields and enum variants are
 #    exempt: most are self-describing config fields.
+# 3. Every policy in policies/ is listed in policies/README.md and
+#    docs/POLICY.md, embedded by oxmoat-core/tests/examples.rs, and starts with
+#    a comment header.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,8 +29,26 @@ for crate in oxmoat-core oxmoat-common; do
     missing=$((missing + $(printf '%s\n' "$items" | wc -l)))
   fi
 done
+while IFS= read -r file; do
+  rel="${file#policies/}"
+  for where in policies/README.md docs/POLICY.md; do
+    if ! grep -qF "\`$rel\`" "$where"; then
+      echo "policy sample $file is not listed in $where" >&2
+      missing=$((missing + 1))
+    fi
+  done
+  if ! grep -qF "include_str!(\"../../$file\")" oxmoat-core/tests/examples.rs; then
+    echo "policy sample $file is not embedded in oxmoat-core/tests/examples.rs" >&2
+    missing=$((missing + 1))
+  fi
+  if [ "$(head -c 1 "$file")" != "#" ]; then
+    echo "policy sample $file has no header comment (what it detects, how to enforce)" >&2
+    missing=$((missing + 1))
+  fi
+done < <(find policies -name '*.yaml' | sort)
+
 if [ "$missing" -gt 0 ]; then
-  echo "doc-check: FAIL ($missing undocumented items)" >&2
+  echo "doc-check: FAIL ($missing problems)" >&2
   exit 1
 fi
-echo "doc-check: PASS (rustdoc clean; every public item documented)"
+echo "doc-check: PASS (rustdoc clean; every public item documented; every policy sample catalogued and pinned)"

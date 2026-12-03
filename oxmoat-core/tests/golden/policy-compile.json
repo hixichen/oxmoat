@@ -860,7 +860,7 @@
         }
       ]
     },
-    "file": "k8s-control-plane.yaml"
+    "file": "control-plane-node.yaml"
   },
   {
     "arch": "aarch64",
@@ -1185,7 +1185,7 @@
         }
       ]
     },
-    "file": "k8s-control-plane.yaml"
+    "file": "control-plane-node.yaml"
   },
   {
     "arch": "x86_64",

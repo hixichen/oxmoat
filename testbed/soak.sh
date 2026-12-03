@@ -49,7 +49,7 @@ chmod 666 "$WORK/events.jsonl" "$WORK/agent.log"
 
 echo "==> soak for ${MINUTES} min (events: $WORK/events.jsonl)"
 $SUDO sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$WORK/agent.log.pid" \
-  "$BIN" run --policy policies/test-coverage.yaml --log-format json \
+  "$BIN" run --policy testbed/policies/test-coverage.yaml --log-format json \
   --listen 127.0.0.1:9465 >"$WORK/events.jsonl" 2>"$WORK/agent.log" &
 PID=$!
 for _ in $(seq 1 100); do

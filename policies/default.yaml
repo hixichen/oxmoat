@@ -1,3 +1,14 @@
+# Default policy: the one `scripts/install.sh` installs as /etc/oxmoat/policy.yaml
+# and the container image ships.
+#
+# Detects: the kernel-attack-surface syscalls (ptrace, module loading, bpf,
+# mount, unshare, setns, kexec_load), writes to container-runtime
+# configuration, binary drift inside containers, and service-account token
+# reads from containers.
+#
+# Audit (the default): nothing is blocked; the one block rule
+# (`no-ptrace-in-containers`) reports `would_block: true`. To enforce it, set
+# `mode: enforce` here and start the agent with `--mode enforce`.
 apiVersion: oxmoat.dev/v1alpha1
 kind: Policy
 mode: audit

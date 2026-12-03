@@ -16,99 +16,99 @@ use serde_json::json;
 const TETRAGON: &[(&str, &str)] = &[
     (
         "bpf-override.yaml",
-        include_str!("../../policies/tetragon/bpf-override.yaml"),
+        include_str!("../../testbed/policies/tetragon/bpf-override.yaml"),
     ),
     (
         "container-escape.yaml",
-        include_str!("../../policies/tetragon/container-escape.yaml"),
+        include_str!("../../policies/container/escape.tetragon.yaml"),
     ),
     (
         "firecracker-escape.yaml",
-        include_str!("../../policies/tetragon/firecracker-escape.yaml"),
+        include_str!("../../policies/sandbox/firecracker-escape.tetragon.yaml"),
     ),
     (
         "container-paths.yaml",
-        include_str!("../../policies/tetragon/container-paths.yaml"),
+        include_str!("../../testbed/policies/tetragon/container-paths.yaml"),
     ),
     (
         "container-runtime-sockets.yaml",
-        include_str!("../../policies/tetragon/container-runtime-sockets.yaml"),
+        include_str!("../../policies/container/runtime-sockets.tetragon.yaml"),
     ),
     (
         "k8s-kubeconfig.yaml",
-        include_str!("../../policies/tetragon/k8s-kubeconfig.yaml"),
+        include_str!("../../policies/kubernetes/kubeconfig.tetragon.yaml"),
     ),
     (
         "k8s-pki.yaml",
-        include_str!("../../policies/tetragon/k8s-pki.yaml"),
+        include_str!("../../policies/kubernetes/pki.tetragon.yaml"),
     ),
     (
         "kernel-module.yaml",
-        include_str!("../../policies/tetragon/kernel-module.yaml"),
+        include_str!("../../testbed/policies/tetragon/kernel-module.yaml"),
     ),
     (
         "kubectl-exec.yaml",
-        include_str!("../../policies/tetragon/kubectl-exec.yaml"),
+        include_str!("../../testbed/policies/tetragon/kubectl-exec.yaml"),
     ),
     (
         "mount-detect.yaml",
-        include_str!("../../policies/tetragon/mount-detect.yaml"),
+        include_str!("../../testbed/policies/tetragon/mount-detect.yaml"),
     ),
     (
         "mount-override.yaml",
-        include_str!("../../policies/tetragon/mount-override.yaml"),
+        include_str!("../../policies/container/mount-block.tetragon.yaml"),
     ),
     (
         "ptrace-sigkill.yaml",
-        include_str!("../../policies/tetragon/ptrace-sigkill.yaml"),
+        include_str!("../../testbed/policies/tetragon/ptrace-sigkill.yaml"),
     ),
     (
         "read-only-kubelet.yaml",
-        include_str!("../../policies/tetragon/read-only-kubelet.yaml"),
+        include_str!("../../testbed/policies/tetragon/read-only-kubelet.yaml"),
     ),
     (
         "sensitive-files.yaml",
-        include_str!("../../policies/tetragon/sensitive-files.yaml"),
+        include_str!("../../policies/host/sensitive-files.tetragon.yaml"),
     ),
     (
         "serviceaccount-token.yaml",
-        include_str!("../../policies/tetragon/serviceaccount-token.yaml"),
+        include_str!("../../policies/kubernetes/serviceaccount-token.tetragon.yaml"),
     ),
     (
         "ssh-auth.yaml",
-        include_str!("../../policies/tetragon/ssh-auth.yaml"),
+        include_str!("../../testbed/policies/tetragon/ssh-auth.yaml"),
     ),
     (
         "sshd-config.yaml",
-        include_str!("../../policies/tetragon/sshd-config.yaml"),
+        include_str!("../../testbed/policies/tetragon/sshd-config.yaml"),
     ),
     (
         "unshare-syscall.yaml",
-        include_str!("../../policies/tetragon/unshare-syscall.yaml"),
+        include_str!("../../testbed/policies/tetragon/unshare-syscall.yaml"),
     ),
 ];
 
 const NATIVE: &[(&str, &str)] = &[
     ("default.yaml", include_str!("../../policies/default.yaml")),
     (
-        "k8s-control-plane.yaml",
-        include_str!("../../policies/k8s-control-plane.yaml"),
+        "control-plane-node.yaml",
+        include_str!("../../policies/kubernetes/control-plane-node.yaml"),
     ),
     (
         "test-container-paths.yaml",
-        include_str!("../../policies/test-container-paths.yaml"),
+        include_str!("../../testbed/policies/test-container-paths.yaml"),
     ),
     (
         "test-enforce.yaml",
-        include_str!("../../policies/test-enforce.yaml"),
+        include_str!("../../testbed/policies/test-enforce.yaml"),
     ),
     (
         "test-kill.yaml",
-        include_str!("../../policies/test-kill.yaml"),
+        include_str!("../../testbed/policies/test-kill.yaml"),
     ),
     (
         "test-smoke.yaml",
-        include_str!("../../policies/test-smoke.yaml"),
+        include_str!("../../testbed/policies/test-smoke.yaml"),
     ),
 ];
 

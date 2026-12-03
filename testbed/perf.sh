@@ -122,7 +122,7 @@ start_agent() {
   : >"$WORK/events.jsonl"; : >"$WORK/agent.log"
   chmod 666 "$WORK/events.jsonl" "$WORK/agent.log"
   $SUDO sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$WORK/agent.log.pid" \
-    "$BIN" run --policy policies/test-smoke.yaml --log-format json ${PERF_AGENT_ARGS:-} \
+    "$BIN" run --policy testbed/policies/test-smoke.yaml --log-format json ${PERF_AGENT_ARGS:-} \
     >"$WORK/events.jsonl" 2>"$WORK/agent.log" &
   PID=$!
   for _ in $(seq 1 100); do

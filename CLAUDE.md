@@ -73,3 +73,5 @@ artifacts for flag combinations no longer used, so `target/` regrows over weeks:
 ## Milestones
 Work through DESIGN.md §13 in order, one milestone per commit. Each milestone must leave
 `cargo fmt --check`, `cargo clippy` and `cargo test --workspace` green on macOS.
+`MILESTONES.md` tracks status, commit, verification results and open items for every
+milestone: update it in the same commit that lands a milestone or changes its status.

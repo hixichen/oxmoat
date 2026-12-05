@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
+/* SPDX-License-Identifier: GPL-2.0-only
  *
  * Jail membership lookup shared by the exec, file and syscall hooks
  * (DESIGN §27.1). Included after vmlinux/BTF helpers and oxmoat_abi.h.

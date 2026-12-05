@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
+// SPDX-License-Identifier: GPL-2.0-only
 //
 // Real CO-RE exec programs (DESIGN §25).
 //
@@ -27,7 +27,7 @@
  * the Rust object's strong map definitions (see aya_shared_maps.h). The C
  * programs then reference the same kernel maps as the Rust programs without
  * pinning anything in bpffs. */
-const char LICENSE[] SEC("license") = "Dual MIT/GPL";
+const char LICENSE[] SEC("license") = "GPL";
 
 static __always_inline struct oxmoat_config *get_config(void)
 {

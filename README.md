@@ -486,4 +486,11 @@ argument is [SAFETY.md](SAFETY.md).
 
 ## License
 
-Dual-licensed: the user-space code is Apache-2.0 or MIT; the eBPF programs are GPL-2.0, which the kernel requires for LSM and helper access.
+Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): free for
+personal, research, educational and other noncommercial use. **Commercial use requires a paid
+license**: see [COMMERCIAL.md](COMMERCIAL.md).
+
+The eBPF kernel programs (`oxmoat-ebpf`, `oxmoat-ebpf-fmod`, `oxmoat-ebpf-c`) are GPL-2.0-only,
+which the kernel requires for GPL-only helpers and BPF LSM programs; `oxmoat-common` is under
+either license. Releases up to 0.2.0 were published under MIT OR Apache-2.0 and keep those
+terms.

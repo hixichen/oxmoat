@@ -6,7 +6,7 @@ default-members = ["oxmoat-common", "oxmoat-core", "oxmoat"]
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace.dependencies]
 oxmoat-common = { path = "oxmoat-common" }

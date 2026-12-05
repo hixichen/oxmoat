@@ -100,6 +100,15 @@ fixtures and the unsafe-on-a-real-node part of the Tetragon corpus moved to
 `testbed/policies/`. Native policy names follow the new file stems
 (`k8s-control-plane` → `control-plane-node`).
 
+License (2026-12-05, owner's decision): from this commit the project is source-available under
+PolyForm Noncommercial 1.0.0; commercial use needs a paid license (`COMMERCIAL.md`). The eBPF
+programs are GPL-2.0-only and declare `"GPL"` to the kernel (was `"Dual MIT/GPL"`);
+`oxmoat-common` is under either license. Releases up to 0.2.0 stay MIT OR Apache-2.0.
+
+History: the generated fuzz corpus (`fuzz/corpus/`, 3545 files, added in M10) was removed from
+all of history and `main` force-pushed (pack 24 MB → 2 MB). Commit ids from M10 on changed;
+the ids in this file are the rewritten ones.
+
 
 ### M12 (`7849cf9`)
 - Event mode follows the kernel verdict; obs-check on all targets; vm-test deadlines
@@ -243,4 +252,3 @@ without `--one-file-system` inside a jail directory (no damage).
 | Firecracker fake-VMM scenario on the aarch64 matrix | M15 | The static target images have no C compiler, so `firecracker` SKIPs on the seven aarch64 targets; it runs in the dev VM, `verify.sh` and x86_64 CI. Shipping a prebuilt fake VMM would cover the matrix. |
 | Unknown jail start time keeps an entry valid | M15 | `oxj_start_matches` treats a 0 start time as a match. Only reachable if the exit hook is missing, where enforcement is already off; `start_boottime` exists on every supported kernel. |
 | Valgrind: three remaining error contexts | 0.2.x | The uninitialised padding bytes sent to BPF maps are fixed (explicit `_pad` fields; `oxmoat-common/tests/padding.rs`); a re-run shows 0 such reports and 0 bytes lost. Left: 2 "conditional jump on uninitialised value" contexts inside aya's `UProbe::attach` and 1 in `cli::dispatch` from a stack value, likely memory the kernel writes through `bpf()` commands Valgrind does not model (it logs `unhandled eBPF command 28`). To confirm with a debug-info build. |
-| Fuzz corpus in git history | M10 | Rewriting history needs a force push and the owner's consent. |

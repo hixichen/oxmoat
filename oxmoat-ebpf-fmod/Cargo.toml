@@ -2,7 +2,7 @@
 name = "oxmoat-ebpf-fmod"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "GPL-2.0-only"
 description = "fmod_ret variants of the Oxmoat enforcement hooks"
 publish = false
 

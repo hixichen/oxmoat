@@ -98,7 +98,7 @@ pub(crate) static PERF_EVENTS: PerfEventArray<u8> = PerfEventArray::new(0);
 #[cfg(target_arch = "bpf")]
 #[unsafe(link_section = "license")]
 #[unsafe(no_mangle)]
-static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
+static LICENSE: [u8; 4] = *b"GPL\0";
 
 #[cfg(target_arch = "bpf")]
 #[panic_handler]

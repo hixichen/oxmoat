@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
+// SPDX-License-Identifier: GPL-2.0-only
 //
 // Real CO-RE file hooks (DESIGN §25.5).
 //
@@ -24,7 +24,7 @@
 #include "aya_shared_maps.h"
 #include "oxmoat_jail.h"
 
-const char LICENSE[] SEC("license") = "Dual MIT/GPL";
+const char LICENSE[] SEC("license") = "GPL";
 
 /* Present in newer reference BTF; declared here so the 5.11 x86 header still
  * compiles the idmap variant that older kernels never attach. */

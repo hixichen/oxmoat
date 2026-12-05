@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
+// SPDX-License-Identifier: GPL-2.0-only
 //
 // Real CO-RE syscall monitoring (DESIGN §5.2, §25.5).
 //
@@ -23,7 +23,7 @@
 #include "aya_shared_maps.h"
 #include "oxmoat_jail.h"
 
-const char LICENSE[] SEC("license") = "Dual MIT/GPL";
+const char LICENSE[] SEC("license") = "GPL";
 
 #define OXM_SOURCE_TRACEPOINT 4
 #define OXM_SOURCE_RAW_TP 5

@@ -2,7 +2,7 @@
 name = "oxmoat-common"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "PolyForm-Noncommercial-1.0.0 OR GPL-2.0-only"
 description = "no_std repr(C) types shared between the eBPF programs and user space"
 
 [dependencies]

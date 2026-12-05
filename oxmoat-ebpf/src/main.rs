@@ -168,11 +168,12 @@ pub(crate) static DEVICE_RULES: Array<DeviceRule> =
 pub(crate) static PERF_EVENTS: PerfEventArray<u32> = PerfEventArray::new(0);
 
 // The kernel requires a GPL-compatible license for the helpers used here
-// (probe reads, tracepoints, LSM). User space remains dual MIT/Apache-2.0.
+// (probe reads, tracepoints, LSM): this crate is GPL-2.0-only. User space is
+// PolyForm Noncommercial 1.0.0 (see COMMERCIAL.md).
 #[cfg(target_arch = "bpf")]
 #[unsafe(link_section = "license")]
 #[unsafe(no_mangle)]
-static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
+static LICENSE: [u8; 4] = *b"GPL\0";
 
 #[cfg(target_arch = "bpf")]
 #[panic_handler]

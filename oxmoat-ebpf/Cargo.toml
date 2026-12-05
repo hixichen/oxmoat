@@ -2,7 +2,7 @@
 name = "oxmoat-ebpf"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "GPL-2.0-only"
 description = "Kernel-side eBPF programs for oxmoat"
 publish = false
 

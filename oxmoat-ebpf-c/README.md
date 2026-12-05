@@ -71,8 +71,8 @@ this). `CLANG` overrides the compiler.
 
 ## Licenses
 
-The sources and headers here are `LGPL-2.1 OR BSD-2-Clause` (SPDX headers), and
-the objects declare `"Dual MIT/GPL"` so GPL-only helpers stay available. The
+The sources and `oxmoat_*.h` headers here are `GPL-2.0-only` (SPDX headers), and
+the objects declare `"GPL"` so GPL-only helpers and BPF LSM stay available. The
 libbpf headers are `LGPL-2.1 OR BSD-2-Clause` (`LICENSE-libbpf*`). The
 `vmlinux_*.h` files are type descriptions generated from kernel BTF and contain
 no code.

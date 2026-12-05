@@ -1,12 +1,13 @@
-# Kubernetes PKI opens, as a Tetragon TracingPolicy.
+# Kubernetes PKI opens, as a TracingPolicy.
 #
 # Detects: any open under /etc/kubernetes/pki (the cluster CA and component keys).
-# Runs unchanged under Tetragon; under Oxmoat the kprobe on security_file_open
-# becomes a file rule on the best available rung (`oxmoat policy translate`).
+# Tetragon's schema under Oxmoat's apiVersion (set `cilium.io/v1alpha1` to run it
+# under Tetragon). Here the kprobe on security_file_open becomes a file rule on
+# the best available rung (`oxmoat policy translate`).
 #
 # Observe-only (Post). To deny, change the action to `Override` with
 # `argError: -1` and promote the policy (`oxmoat.dev/mode: enforce`).
-apiVersion: cilium.io/v1alpha1
+apiVersion: oxmoat.dev/v1alpha1
 kind: TracingPolicy
 metadata:
   name: k8s-pki

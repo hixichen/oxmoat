@@ -1,13 +1,13 @@
-# Tetragon-format equivalent of 02-container-kernel-guard.yaml.
+# TracingPolicy equivalent of kernel-guard.yaml.
 #
 # Same intent (deny ptrace, module loading and bpf from containers), written in
-# the documented TracingPolicy format so a Tetragon user can apply it without
-# rewriting. `Override` with a negative argError is translated to `block`;
+# Tetragon's TracingPolicy schema under Oxmoat's apiVersion; a Tetragon user's
+# existing policy works the same way after changing only its apiVersion. `Override` with a negative argError is translated to `block`;
 # Oxmoat always returns EPERM, so -1 is the only value without a translation
 # note. The hook names are semantic: `sys_ptrace` and `sys_bpf` have LSM hooks
 # (rung 1), while init_module/finit_module have no LSM/fmod_ret hook here and
 # use the kprobe override (rung 3).
-apiVersion: cilium.io/v1alpha1
+apiVersion: oxmoat.dev/v1alpha1
 kind: TracingPolicy
 metadata:
   name: container-kernel-guard

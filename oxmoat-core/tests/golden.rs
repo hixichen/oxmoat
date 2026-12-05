@@ -20,11 +20,11 @@ const TETRAGON: &[(&str, &str)] = &[
     ),
     (
         "container-escape.yaml",
-        include_str!("../../policies/container/escape.tetragon.yaml"),
+        include_str!("../../policies/container/escape.yaml"),
     ),
     (
         "firecracker-escape.yaml",
-        include_str!("../../policies/sandbox/firecracker-escape.tetragon.yaml"),
+        include_str!("../../policies/sandbox/firecracker-escape.yaml"),
     ),
     (
         "container-paths.yaml",
@@ -32,15 +32,15 @@ const TETRAGON: &[(&str, &str)] = &[
     ),
     (
         "container-runtime-sockets.yaml",
-        include_str!("../../policies/container/runtime-sockets.tetragon.yaml"),
+        include_str!("../../policies/container/runtime-sockets.yaml"),
     ),
     (
         "k8s-kubeconfig.yaml",
-        include_str!("../../policies/kubernetes/kubeconfig.tetragon.yaml"),
+        include_str!("../../policies/kubernetes/kubeconfig.yaml"),
     ),
     (
         "k8s-pki.yaml",
-        include_str!("../../policies/kubernetes/pki.tetragon.yaml"),
+        include_str!("../../policies/kubernetes/pki.yaml"),
     ),
     (
         "kernel-module.yaml",
@@ -56,7 +56,7 @@ const TETRAGON: &[(&str, &str)] = &[
     ),
     (
         "mount-override.yaml",
-        include_str!("../../policies/container/mount-block.tetragon.yaml"),
+        include_str!("../../policies/container/mount-block.yaml"),
     ),
     (
         "ptrace-sigkill.yaml",
@@ -68,11 +68,11 @@ const TETRAGON: &[(&str, &str)] = &[
     ),
     (
         "sensitive-files.yaml",
-        include_str!("../../policies/host/sensitive-files.tetragon.yaml"),
+        include_str!("../../policies/host/sensitive-files.yaml"),
     ),
     (
         "serviceaccount-token.yaml",
-        include_str!("../../policies/kubernetes/serviceaccount-token.tetragon.yaml"),
+        include_str!("../../policies/kubernetes/serviceaccount-token.yaml"),
     ),
     (
         "ssh-auth.yaml",

@@ -367,8 +367,8 @@ enforces when the agent mode is `enforce` **and** the policy does not carry the
 annotation `oxmoat.dev/mode: audit`; the most conservative level wins.
 
 ```bash
-oxmoat policy check policies/kubernetes/pki.tetragon.yaml     # validate + translation summary
-oxmoat policy translate policies/container/escape.tetragon.yaml --json  # per-selector report
+oxmoat policy check policies/kubernetes/pki.yaml     # validate + translation summary
+oxmoat policy translate policies/container/escape.yaml --json  # per-selector report
 oxmoat policy compile policies/default.yaml --arch aarch64
 oxmoat run --config /etc/oxmoat/oxmoat.yaml --policy-dir /etc/oxmoat/policies.d
 oxmoat run --policy policies/default.yaml --event-format tetragon
@@ -455,7 +455,7 @@ sudo ./target/release/oxmoat run --policy policies/default.yaml          # audit
 sudo ./target/release/oxmoat run --policy policies/kubernetes/control-plane-node.yaml --mode enforce
 sudo ./target/release/oxmoat run --config /etc/oxmoat/oxmoat.yaml --policy-dir /etc/oxmoat/policies.d
 oxmoat policy check policies/default.yaml
-oxmoat policy translate policies/container/escape.tetragon.yaml
+oxmoat policy translate policies/container/escape.yaml
 oxmoat doctor
 ```
 

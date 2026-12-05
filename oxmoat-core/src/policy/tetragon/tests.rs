@@ -5,11 +5,11 @@ use crate::syscalls::Arch;
 const CORPUS: &[(&str, &str)] = &[
     (
         "k8s-pki",
-        include_str!("../../../../policies/kubernetes/pki.tetragon.yaml"),
+        include_str!("../../../../policies/kubernetes/pki.yaml"),
     ),
     (
         "k8s-kubeconfig",
-        include_str!("../../../../policies/kubernetes/kubeconfig.tetragon.yaml"),
+        include_str!("../../../../policies/kubernetes/kubeconfig.yaml"),
     ),
     (
         "sshd-config",
@@ -17,7 +17,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "sensitive-files",
-        include_str!("../../../../policies/host/sensitive-files.tetragon.yaml"),
+        include_str!("../../../../policies/host/sensitive-files.yaml"),
     ),
     (
         "ptrace-sigkill",
@@ -33,7 +33,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "mount-override",
-        include_str!("../../../../policies/container/mount-block.tetragon.yaml"),
+        include_str!("../../../../policies/container/mount-block.yaml"),
     ),
     (
         "unshare-syscall",
@@ -49,7 +49,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "serviceaccount-token",
-        include_str!("../../../../policies/kubernetes/serviceaccount-token.tetragon.yaml"),
+        include_str!("../../../../policies/kubernetes/serviceaccount-token.yaml"),
     ),
     (
         "kernel-module",
@@ -57,7 +57,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "container-runtime-sockets",
-        include_str!("../../../../policies/container/runtime-sockets.tetragon.yaml"),
+        include_str!("../../../../policies/container/runtime-sockets.yaml"),
     ),
     (
         "ssh-auth",
@@ -90,6 +90,53 @@ fn corpus_parses_translates_and_compiles_for_both_arches() {
                 .unwrap_or_else(|err| panic!("{name} {arch}: {err}"));
         }
     }
+}
+
+/// A Tetragon policy runs unchanged after replacing only its `apiVersion`
+/// with Oxmoat's: both API groups must select the identical translation and
+/// compiled maps for every corpus document.
+#[test]
+fn both_api_versions_select_the_same_translation() {
+    for (name, text) in CORPUS {
+        let mut outputs = Vec::new();
+        for version in TRACING_POLICY_API_VERSIONS {
+            let documents = crate::policy::parse_documents(&with_api_version(text, version))
+                .unwrap_or_else(|err| panic!("{name} as {version}: {err}"));
+            let loaded = crate::policy::merge_documents(&documents)
+                .unwrap_or_else(|err| panic!("{name} as {version}: {err}"));
+            let compiled: Vec<String> = Arch::ALL
+                .iter()
+                .map(|arch| {
+                    let compiled = loaded.policy.compile(*arch).expect("compiles");
+                    serde_json::to_string(&compiled).expect("serializes")
+                })
+                .collect();
+            let reports = serde_json::to_string(&loaded.reports).expect("serializes");
+            outputs.push((compiled, reports));
+        }
+        assert_eq!(
+            outputs[0], outputs[1],
+            "{name}: apiVersion changed the result"
+        );
+    }
+}
+
+/// `text` with its single top-level `apiVersion:` line replaced.
+fn with_api_version(text: &str, version: &str) -> String {
+    let mut replaced = 0;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("apiVersion:") {
+                replaced += 1;
+                format!("apiVersion: {version}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    assert_eq!(replaced, 1, "exactly one apiVersion line");
+    lines.join("\n")
 }
 
 #[test]
@@ -259,7 +306,7 @@ spec:
 fn multi_document_policies_merge() {
     let text = format!(
         "{}\n---\n{}",
-        include_str!("../../../../policies/kubernetes/pki.tetragon.yaml"),
+        include_str!("../../../../policies/kubernetes/pki.yaml"),
         include_str!("../../../../testbed/policies/tetragon/bpf-override.yaml")
     );
     let documents = crate::policy::parse_documents(&text).unwrap();

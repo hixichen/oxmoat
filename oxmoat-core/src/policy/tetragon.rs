@@ -17,8 +17,16 @@ use super::{
     RuleAction, Scope, Severity, SyscallArgMatch, SyscallRule, API_VERSION, KIND,
 };
 
-/// Accepted `apiVersion`.
+/// Cilium Tetragon's `apiVersion` for TracingPolicy.
 pub const API_VERSION_TETRAGON: &str = "cilium.io/v1alpha1";
+
+/// The same TracingPolicy schema under Oxmoat's own API group: a Tetragon
+/// policy runs unchanged after replacing only its `apiVersion` with this.
+pub const API_VERSION_OXMOAT: &str = API_VERSION;
+
+/// Every `apiVersion` a TracingPolicy document may declare. Both select the
+/// identical schema and translation.
+pub const TRACING_POLICY_API_VERSIONS: [&str; 2] = [API_VERSION_OXMOAT, API_VERSION_TETRAGON];
 
 /// One translation problem, with the YAML path where it was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -281,11 +289,11 @@ impl TracingPolicy {
 
     /// Validate the subset and its limits.
     pub fn validate(&self) -> Result<(), TranslationError> {
-        if self.api_version != API_VERSION_TETRAGON {
+        if !TRACING_POLICY_API_VERSIONS.contains(&self.api_version.as_str()) {
             return Err(TranslationError::new(
                 "apiVersion",
                 format!(
-                    "unsupported apiVersion {:?} (expected {API_VERSION_TETRAGON:?})",
+                    "unsupported apiVersion {:?} (expected {API_VERSION_OXMOAT:?} or {API_VERSION_TETRAGON:?})",
                     self.api_version
                 ),
             ));

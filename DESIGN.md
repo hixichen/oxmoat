@@ -924,6 +924,11 @@ difference and it is documented in README and the `policy check` translation rep
   annotation `oxmoat.dev/mode: audit`. Audit is always the default.
 
 ### 15.2 Supported subset (anything else → validation error with a YAML path; never ignored)
+`apiVersion` is `oxmoat.dev/v1alpha1` or `cilium.io/v1alpha1`; both select this same schema and
+translation (`TRACING_POLICY_API_VERSIONS`), so a Tetragon policy moves over by changing only its
+apiVersion. The shipped samples use `oxmoat.dev/v1alpha1`; `testbed/policies/tetragon/` keeps
+`cilium.io/v1alpha1`.
+
 | Tetragon | Oxmoat meaning |
 |---|---|
 | `kprobes[].call` ∈ {`security_file_open`, `security_file_permission`, `fd_install`, `security_mmap_file`} with `matchArgs` on the `file` arg | file read/write rules (`security_file_permission` arg 1 `Mask` 4=read, 2=write; others = read/open) |
@@ -964,8 +969,8 @@ validation error naming the key (typo protection); non-`oxmoat.dev/` annotations
 
 Annotations appear in `policy translate`, `/readyz` (`mode`, `policy_modes`, `rule_modes`),
 events and the `oxmoat_mode{policy,rule,mode}` metric. The samples use them on
-`container/mount-block.tetragon.yaml`, `container/runtime-sockets.tetragon.yaml` and
-`container/escape.tetragon.yaml`; every corpus
+`container/mount-block.yaml`, `container/runtime-sockets.yaml` and
+`container/escape.yaml`; every corpus
 file still parses as a plain Tetragon TracingPolicy (the corpus test enforces this).
 
 ### 15.3 Translation
@@ -973,7 +978,7 @@ file still parses as a plain Tetragon TracingPolicy (the corpus test enforces th
 struct so typos fail) and **translates** to the existing `Policy` IR, preserving the
 TracingPolicy `metadata.name` as the rule name prefix (`<policy>/<hook-index>/<selector-index>`).
 `oxmoat policy check <file|dir>` prints a translation report: for each hook/selector, the Oxmoat
-rule produced, its action, and the attach ladder it will use. Corpus: the `*.tetragon.yaml`
+rule produced, its action, and the attach ladder it will use. Corpus: the TracingPolicy
 samples in `policies/` plus `testbed/policies/tetragon/` hold
 Tetragon-format equivalents of every shipped policy plus the classic Tetragon examples
 (sensitive file access, `sys_ptrace` Sigkill, kernel module load, `bpf`, `mount`, container
@@ -1010,7 +1015,7 @@ unsupported field. Translation lowers a selector to a native `FileRule` / `Conta
   `oxmoat.dev/mode: audit` forces audit.
 
 `policy check`/`policy translate` print the report. The 18-file corpus is
-`policies/**/*.tetragon.yaml` plus `testbed/policies/tetragon/` (listed in
+the TracingPolicy samples in `policies/` plus `testbed/policies/tetragon/` (listed in
 `oxmoat-core/tests/golden.rs`); `include_str!` tests compile every document for both
 architectures. Unsupported fields are never ignored.
 
@@ -1322,7 +1327,7 @@ emits one `process_drift` event per identity with `drift{reason,scope,exe,parent
 Container-escape signals that Oxmoat watches for, built on the existing attribution (task
 `mnt_ns`/`pid_ns` vs the host's, cgroup → container) and hooks. Each signal is a detector in
 `AgentConfig.detectors.containerEscape` (on by default, observe); where Tetragon can express it, the
-same rule also ships as a TracingPolicy in `policies/container/escape.tetragon.yaml`.
+same rule also ships as a TracingPolicy in `policies/container/escape.yaml`.
 
 | Signal (from a task inside a container) | Hook (ladder) | Severity | Can block? |
 |---|---|---|---|
@@ -1349,7 +1354,7 @@ is safe, a podman container; tests never perform a real escape against the host.
 §21 signals over an `Observation` (container scope, namespaces, container id, syscall name, path,
 `target_outside_pid_ns`). The agent feeds every syscall/file/exec event to it; matches become
 `container_escape {signal, detail}` events and `oxmoat_container_escape_total{signal}`. The
-Tetragon corpus ships the same signals as `policies/container/escape.tetragon.yaml`. Host-only
+Tetragon corpus ships the same signals as `policies/container/escape.yaml`. Host-only
 activity never alerts; the VM scenario creates a throwaway mount namespace and re-enters it, never
 touching host files.
 
@@ -2094,7 +2099,7 @@ carry no jail logic, so without BPF LSM on both the exec and file rungs the
 agent keeps them observe-only and records `firecracker_f1_f3` in
 `/readyz`/`doctor`. F5 reports the `sys_enter` kill rung and never claims a
 deny. There is no Tetragon rule field for jail
-identity; the shipped policy `policies/sandbox/firecracker-escape.tetragon.yaml` uses
+identity; the shipped policy `policies/sandbox/firecracker-escape.yaml` uses
 `oxmoat.dev/*` annotations only for documentation and is not a new spec field.
 
 ### 27.4 CLI, health and observability

@@ -1,4 +1,4 @@
-# Firecracker VMM escape signals, as a Tetragon TracingPolicy.
+# Firecracker VMM escape signals, as a TracingPolicy.
 #
 # Detects: syscalls a jailed Firecracker VMM never needs (clone, setns, unshare,
 # mount, ptrace, socket). This is the Tetragon-expressible subset of the
@@ -7,7 +7,7 @@
 #
 # Observe-only (Post), audit. Scope it to the VMM binary with matchBinaries
 # before promoting: on its own it matches every process on the node.
-apiVersion: cilium.io/v1alpha1
+apiVersion: oxmoat.dev/v1alpha1
 kind: TracingPolicy
 metadata:
   name: firecracker-escape

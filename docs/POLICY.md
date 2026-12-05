@@ -18,7 +18,7 @@ you what to type.
 | `kind` | `apiVersion` | Purpose | Checked by |
 |---|---|---|---|
 | `Policy` | `oxmoat.dev/v1alpha1` | Native rule document: syscalls, host files, container paths, SSH | `oxmoat policy check/compile` on any OS |
-| `TracingPolicy` / `TracingPolicyNamespaced` | `cilium.io/v1alpha1` | Tetragon-compatible rule document, translated to the native IR | `oxmoat policy check/translate/compile` on any OS |
+| `TracingPolicy` / `TracingPolicyNamespaced` | `oxmoat.dev/v1alpha1` or `cilium.io/v1alpha1` | Tetragon's schema, translated to the native IR; both API groups are identical | `oxmoat policy check/translate/compile` on any OS |
 | `AgentConfig` | `oxmoat.dev/v1alpha1` | Node settings: mode, sinks, listen, limits, detectors, ports, cgroup rules, gVisor, Firecracker | `oxmoat run --config` (Linux); no `policy check` |
 | baseline (no `kind`) | — | Process identity snapshot for drift detection | `oxmoat run --baseline` / `oxmoat snapshot` |
 
@@ -254,9 +254,13 @@ process tree. The action is capped by the agent/policy modes like every other ru
   `ssh-config` rule.
 - At most 64 policy documents may be merged: `N policy documents exceed the limit of 64 (policy bitmask)`.
 
-### 2.2 Tetragon `cilium.io/v1alpha1 TracingPolicy`
+### 2.2 `TracingPolicy` (Tetragon schema)
 
-The documented format is Tetragon's. Oxmoat parses the CRD subset with `deny_unknown_fields`
+The documented format is Tetragon's. Both `apiVersion: oxmoat.dev/v1alpha1` and
+`apiVersion: cilium.io/v1alpha1` are accepted and select the identical schema and translation
+(a test translates every corpus document under both). To move a Tetragon policy to Oxmoat,
+change only its `apiVersion`, or keep it: the same file then still loads in Tetragon. The
+samples in `policies/` use `oxmoat.dev/v1alpha1`. Oxmoat parses the CRD subset with `deny_unknown_fields`
 and a shape pre-pass that reports the exact YAML path of the first unsupported field. It then
 translates selectors to the native IR. The hook name is **semantic**, not an attach point:
 `security_file_open` becomes a file rule, and the agent chooses LSM, fmod_ret, fentry, kprobe
@@ -265,7 +269,7 @@ or kill-only from what the kernel can do.
 Minimal document:
 
 ```yaml
-apiVersion: cilium.io/v1alpha1
+apiVersion: oxmoat.dev/v1alpha1   # or cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
   name: k8s-pki
@@ -568,7 +572,7 @@ emits `process_drift` with `drift.reason` `new_exe`, `new_parent`, `new_user` or
 ### 3.8 Container escape
 
 ```yaml
-apiVersion: cilium.io/v1alpha1
+apiVersion: oxmoat.dev/v1alpha1
 kind: TracingPolicy
 metadata:
   name: container-escape
@@ -665,8 +669,8 @@ workstation; these commands work on macOS because they only use `oxmoat-core`:
 
 ```bash
 oxmoat policy check policies/kubernetes/control-plane-pki.yaml
-oxmoat policy translate policies/container/escape.tetragon.yaml
-oxmoat policy translate policies/container/escape.tetragon.yaml --json
+oxmoat policy translate policies/container/escape.yaml
+oxmoat policy translate policies/container/escape.yaml --json
 oxmoat policy compile policies/container/kernel-guard.yaml --arch aarch64
 oxmoat policy compile policies/container/kernel-guard.yaml --arch x86_64
 ```
@@ -796,7 +800,8 @@ Broad rules are the usual performance mistake:
 
 | Error (exact text) | Cause and fix |
 |---|---|
-| `unsupported apiVersion "…" (expected "oxmoat.dev/v1alpha1")` | Native policy version typo. Tetragon uses `cilium.io/v1alpha1`. |
+| `unsupported apiVersion "…" (expected "oxmoat.dev/v1alpha1")` | Native policy version typo. |
+| `unsupported apiVersion "…" (expected "oxmoat.dev/v1alpha1" or "cilium.io/v1alpha1")` | TracingPolicy version typo; both of those are accepted. |
 | `unsupported kind "…"` | Native rules need `kind: Policy`; Tetragon needs `TracingPolicy`/`TracingPolicyNamespaced`; node settings need `AgentConfig`. |
 | `unsupported kind "AgentConfig" (expected Policy, TracingPolicy, or TracingPolicyNamespaced)` | You passed an AgentConfig to `policy check`. Validate it with `oxmoat run --config` on Linux. |
 | `32-bit compat is not supported; see DESIGN §23` | Remove `compat:`; the built-in guard is automatic. |
@@ -907,9 +912,10 @@ agent/policy/rule modes without HTTP.
 ## 7. Sample index
 
 The library lives in `policies/`, one directory per area (`kubernetes/`, `container/`, `host/`,
-`sandbox/`, `agent-config/`, `baseline/`); `policies/README.md` is the full catalog. `*.yaml` is a
-native Policy, `*.tetragon.yaml` a Tetragon TracingPolicy. Every rule sample is audit by default;
-the comment block at the top of each file says what it detects and how to promote it.
+`sandbox/`, `agent-config/`, `baseline/`); `policies/README.md` is the full catalog. Each file is
+a native Policy or a TracingPolicy (the `kind` says which; all use `oxmoat.dev/v1alpha1`). Every
+rule sample is audit by default; the comment block at the top of each file says what it detects
+and how to promote it.
 `oxmoat-core/tests/examples.rs` embeds every file, asserts its rule counts, and compiles the rule
 documents for both x86_64 and aarch64. Test fixtures are in `testbed/policies/`, not here.
 
@@ -918,20 +924,20 @@ documents for both x86_64 and aarch64. Test fixtures are in `testbed/policies/`,
 | `default.yaml` | Policy | Installed default: risky syscalls, runtime config writes, container drift and token reads | audit |
 | `host/audit-baseline.yaml` | Policy | Observe ptrace/module/bpf/mount/namespace syscalls and four runtime config files; safe first install | audit |
 | `host/sshd-protection.yaml` | Policy | Built-in sshd config/authorized_keys rule and libpam auth uprobes | audit |
-| `host/sensitive-files.tetragon.yaml` | TracingPolicy | Opens of shadow/gshadow and root's authorized_keys | audit |
+| `host/sensitive-files.yaml` | TracingPolicy | Opens of shadow/gshadow and root's authorized_keys | audit |
 | `kubernetes/control-plane-node.yaml` | Policy | `default.yaml` plus control-plane PKI, kubeconfigs and etcd data | audit |
 | `kubernetes/control-plane-pki.yaml` | Policy | PKI, kubeconfigs and etcd data with `allow_exe` for control-plane binaries | audit |
 | `kubernetes/kubectl-exec.yaml` | Policy | `containerExec` for kubectl/docker exec and nsenter, plus `setns` observation | audit |
-| `kubernetes/pki.tetragon.yaml` | TracingPolicy | Opens under /etc/kubernetes/pki | audit |
-| `kubernetes/kubeconfig.tetragon.yaml` | TracingPolicy | Opens under /etc/kubernetes | audit |
-| `kubernetes/serviceaccount-token.tetragon.yaml` | TracingPolicy | Service-account token reads from containers | audit |
+| `kubernetes/pki.yaml` | TracingPolicy | Opens under /etc/kubernetes/pki | audit |
+| `kubernetes/kubeconfig.yaml` | TracingPolicy | Opens under /etc/kubernetes | audit |
+| `kubernetes/serviceaccount-token.yaml` | TracingPolicy | Service-account token reads from containers | audit |
 | `container/kernel-guard.yaml` | Policy | Block ptrace, module loading and bpf from containers (dormant in audit) | audit |
-| `container/kernel-guard.tetragon.yaml` | TracingPolicy | Tetragon equivalent of `kernel-guard.yaml`, with `Override`/`EPERM` and a per-selector audit override | audit |
+| `container/kernel-guard-tracing.yaml` | TracingPolicy | Tetragon equivalent of `kernel-guard.yaml`, with `Override`/`EPERM` and a per-selector audit override | audit |
 | `container/drift-token.yaml` | Policy | Container binary/library drift and service-account token reads | audit |
-| `container/escape.tetragon.yaml` | TracingPolicy | Namespace/mount/open_by_handle_at/kernel-surface escape signals and host-control file hooks; shows `oxmoat.dev/*` annotations | audit |
-| `container/runtime-sockets.tetragon.yaml` | TracingPolicy | Docker/containerd/CRI-O socket opens (`Override`, held in audit) | audit |
-| `container/mount-block.tetragon.yaml` | TracingPolicy | `mount` from containers (`Override`, `min-enforcement: lsm`) | audit |
-| `sandbox/firecracker-escape.tetragon.yaml` | TracingPolicy | Syscalls a jailed Firecracker VMM never needs | audit |
+| `container/escape.yaml` | TracingPolicy | Namespace/mount/open_by_handle_at/kernel-surface escape signals and host-control file hooks; shows `oxmoat.dev/*` annotations | audit |
+| `container/runtime-sockets.yaml` | TracingPolicy | Docker/containerd/CRI-O socket opens (`Override`, held in audit) | audit |
+| `container/mount-block.yaml` | TracingPolicy | `mount` from containers (`Override`, `min-enforcement: lsm`) | audit |
+| `sandbox/firecracker-escape.yaml` | TracingPolicy | Syscalls a jailed Firecracker VMM never needs | audit |
 | `agent-config/firecracker-node.yaml` | AgentConfig | Firecracker jail detector, chroot base, exec names, device allow-list | audit |
 | `agent-config/agent-config.yaml` | AgentConfig | Full node settings: sinks, listen, ring buffer, detectors, port allow-list, cgroup egress/devices | audit |
 | `agent-config/gvisor-node.yaml` | AgentConfig | gVisor seccheck listener and container-escape detector | audit |
@@ -944,5 +950,5 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -q -p oxmoat -- policy check policies/host/audit-baseline.yaml
-cargo run -q -p oxmoat -- policy translate policies/container/escape.tetragon.yaml
+cargo run -q -p oxmoat -- policy translate policies/container/escape.yaml
 ```

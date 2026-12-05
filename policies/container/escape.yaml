@@ -1,4 +1,4 @@
-# Container-escape signals, written as a Tetragon TracingPolicy.
+# Container-escape signals, written as a TracingPolicy.
 #
 # Oxmoat treats every hook name as a *semantic operation*: the same document
 # runs on an LSM, fmod_ret, kprobe or kill-only kernel, and `policy translate`
@@ -7,9 +7,11 @@
 # baselining. Blocking belongs in a separate, promoted policy after the audit
 # report shows which processes legitimately use setns/unshare/mount.
 #
-# `oxmoat.dev/*` annotations are honoured only by Oxmoat; the rest of the
-# document is valid Tetragon TracingPolicy input.
-apiVersion: cilium.io/v1alpha1
+# The schema is Tetragon's TracingPolicy: with `apiVersion: cilium.io/v1alpha1`
+# the same document runs under Tetragon (which ignores the `oxmoat.dev/*`
+# annotations), and any Tetragon policy runs here after changing only its
+# apiVersion to oxmoat.dev/v1alpha1.
+apiVersion: oxmoat.dev/v1alpha1
 kind: TracingPolicy
 metadata:
   name: container-escape

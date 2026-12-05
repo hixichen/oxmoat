@@ -169,7 +169,7 @@ pub(crate) static PERF_EVENTS: PerfEventArray<u32> = PerfEventArray::new(0);
 
 // The kernel requires a GPL-compatible license for the helpers used here
 // (probe reads, tracepoints, LSM): this crate is GPL-2.0-only. User space is
-// PolyForm Noncommercial 1.0.0 (see COMMERCIAL.md).
+// AGPL-3.0-only (see COMMERCIAL.md).
 #[cfg(target_arch = "bpf")]
 #[unsafe(link_section = "license")]
 #[unsafe(no_mangle)]

@@ -100,10 +100,10 @@ fixtures and the unsafe-on-a-real-node part of the Tetragon corpus moved to
 `testbed/policies/`. Native policy names follow the new file stems
 (`k8s-control-plane` → `control-plane-node`).
 
-License (2026-12-05, owner's decision): from this commit the project is source-available under
-PolyForm Noncommercial 1.0.0; commercial use needs a paid license (`COMMERCIAL.md`). The eBPF
-programs are GPL-2.0-only and declare `"GPL"` to the kernel (was `"Dual MIT/GPL"`);
-`oxmoat-common` is under either license. Releases up to 0.2.0 stay MIT OR Apache-2.0.
+License (2026-12-05, owner's decision; briefly PolyForm Noncommercial, then changed the same
+day): the project is AGPL-3.0-only, with a commercial license available (`COMMERCIAL.md`). The
+eBPF programs are GPL-2.0-only and declare `"GPL"` to the kernel (was `"Dual MIT/GPL"`);
+`oxmoat-common` is AGPL-3.0-only OR GPL-2.0-only. Releases up to 0.2.0 stay MIT OR Apache-2.0.
 
 History: the generated fuzz corpus (`fuzz/corpus/`, 3545 files, added in M10) was removed from
 all of history and `main` force-pushed (pack 24 MB → 2 MB). A second rewrite removed the

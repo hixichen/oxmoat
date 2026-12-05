@@ -1,36 +1,41 @@
-# Commercial use
+# Licensing and commercial use
 
-Oxmoat is source-available under the
-[PolyForm Noncommercial License 1.0.0](LICENSE.md). It is free for:
+Oxmoat is licensed under the [GNU Affero General Public License v3.0 only](LICENSE)
+(`AGPL-3.0-only`). Anyone, companies included, may use, modify and distribute it under
+the AGPL's terms. In short, if you distribute Oxmoat, or a modified version, or let users
+interact with a modified version over a network, you must make the complete corresponding
+source of that version available under the AGPL.
 
-- personal use, research, experimentation, study and hobby projects;
-- charities, schools, public research organisations, public safety and health
-  organisations, environmental organisations and government institutions.
+## Commercial license
 
-**Any commercial use needs a paid commercial license.** That includes running
-Oxmoat on infrastructure that serves a business (production or not), shipping it
-inside a commercial product or appliance, or offering it as part of a paid service.
+If your organisation cannot accept the AGPL's obligations, for example because you ship
+Oxmoat inside a proprietary product or appliance, offer a modified version as part of a
+hosted service without publishing your changes, or your policy forbids AGPL software, a
+commercial license is available.
 
-To get a commercial license, open an issue titled "Commercial license" at
-<https://github.com/hixichen/oxmoat/issues> or contact the author through the
-GitHub profile <https://github.com/hixichen>. Include your organisation, the
-number of nodes, and how you plan to use Oxmoat. A company that wants to
-evaluate Oxmoat before buying can ask for a time-limited evaluation license the
-same way.
+To ask for one, open an issue titled "Commercial license" at
+<https://github.com/hixichen/oxmoat/issues> or contact the author through the GitHub
+profile <https://github.com/hixichen>. Include your organisation, the number of nodes, and
+how you plan to use Oxmoat.
 
 ## What is under which license
 
 | Part | License | Why |
 |---|---|---|
-| Agent, CLI, `oxmoat-core`, deploy files, docs, policies, test bed | PolyForm Noncommercial 1.0.0 (`LICENSE.md`) | the product |
+| Agent, CLI, `oxmoat-core`, deploy files, docs, policies, test bed | AGPL-3.0-only (`LICENSE`) | the product |
 | eBPF kernel programs: `oxmoat-ebpf`, `oxmoat-ebpf-fmod`, `oxmoat-ebpf-c` sources and headers | GPL-2.0-only (`LICENSES/GPL-2.0-only.txt`) | the kernel only allows GPL-only helpers and BPF LSM programs to GPL-compatible programs |
-| `oxmoat-common` (structs shared by the agent and the kernel programs) | PolyForm Noncommercial 1.0.0 OR GPL-2.0-only | it is compiled into both |
+| `oxmoat-common` (structs shared by the agent and the kernel programs) | AGPL-3.0-only OR GPL-2.0-only | it is compiled into both |
 | `oxmoat-ebpf-c/include/bpf/` (libbpf headers) | LGPL-2.1 OR BSD-2-Clause | upstream libbpf |
 | `third_party/gvisor/` | Apache-2.0 | upstream gVisor |
 
-The GPL-2.0 kernel programs are free for any use, commercial included, under the
-GPL's terms. They do nothing without the agent that loads them, and the agent is
-covered by the noncommercial license.
+The kernel programs are separate programs that the agent loads into the kernel; they talk
+to it only through BPF maps and the ring buffer.
 
-Versions published before this change (up to and including 0.2.0) were released
+Versions published before the license change (up to and including 0.2.0) were released
 under MIT OR Apache-2.0, and those grants stay valid for those versions.
+
+## Contributions
+
+To keep the commercial license possible, outside contributions are accepted only when the
+contributor agrees that the author may also license them commercially. Each pull request
+states this agreement in its description.

@@ -6,7 +6,7 @@ default-members = ["oxmoat-common", "oxmoat-core", "oxmoat"]
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-license = "PolyForm-Noncommercial-1.0.0"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 oxmoat-common = { path = "oxmoat-common" }

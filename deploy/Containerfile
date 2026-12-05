@@ -16,7 +16,7 @@ ARG POLICY
 
 LABEL org.opencontainers.image.title="oxmoat" \
       org.opencontainers.image.description="Rust + eBPF runtime security agent" \
-      org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0 AND GPL-2.0-only"
+      org.opencontainers.image.licenses="AGPL-3.0-only AND GPL-2.0-only"
 
 COPY ${BINARY} /oxmoat
 COPY ${POLICY} /etc/oxmoat/policy.yaml

@@ -486,9 +486,8 @@ argument is [SAFETY.md](SAFETY.md).
 
 ## License
 
-Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): free for
-personal, research, educational and other noncommercial use. **Commercial use requires a paid
-license**: see [COMMERCIAL.md](COMMERCIAL.md).
+Licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).
+A commercial license without the AGPL's obligations is available: see [COMMERCIAL.md](COMMERCIAL.md).
 
 The eBPF kernel programs (`oxmoat-ebpf`, `oxmoat-ebpf-fmod`, `oxmoat-ebpf-c`) are GPL-2.0-only,
 which the kernel requires for GPL-only helpers and BPF LSM programs; `oxmoat-common` is under

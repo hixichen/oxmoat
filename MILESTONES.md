@@ -12,24 +12,24 @@ vm-test suites on all seven test-bed kernels (`testbed/matrix/run-targets.sh`); 
 
 | # | Milestone | Status | Commit | Date |
 |---|---|---|---|---|
-| M0 | Skeleton: workspace, shared types, policy parse/validate/compile, CLI, `doctor` | Done | `0494019` | 2026-11-30 |
-| M1 | Exec & process tracking (G6, observe) | Done | `0494019` | 2026-11-30 |
-| M2 | Files: LSM file hooks, inode watch, fswatch rescans (G3, G5) | Done | `0494019` | 2026-11-30 |
-| M3 | Syscalls: `sys_enter` filters + rate limit (G1) | Done | `0494019` | 2026-11-30 |
-| M3.5 | Capability probing & attach fallback (§14) | Done | `0494019` | 2026-11-30 |
-| M4 | Enforcement: LSM verdicts, kprobe override, kill, break-glass | Done | `0494019` | 2026-11-30 |
-| M5 | Container path prefix rules (G4) | Done | `0494019` | 2026-11-30 |
-| M6 | SSH auth: libpam uprobes + correlation (G5) | Done | `0494019` | 2026-11-30 |
-| M7 | Packaging: static musl, systemd, container image, k8s, CI | Done | `ff9774c` | 2026-11-30 |
-| M8 | Operability: test bed, SAFETY.md, health/metrics/logs, Helm, `doctor --load-all` | Done | `1d81e80` | 2026-12-01 |
-| M8.5 | Kernel portability + footprint: matrix green 5.15–7.0, verifier ≤ 50 %, memory budget | Done | `7046045` | 2026-12-01 |
-| M9 | Tetragon `TracingPolicy` support, `AgentConfig`, `fmod_ret` enforcement ladder | Done | `256ba88` | 2026-12-01 |
-| M10 | Test expansion L2–L11, attach-authoritative probing, CI x86_64 e2e | Done | `debf5ca` | 2026-12-01 |
-| M11 | Detection: drift, container escape, ports, per-rule modes, Tetragon annotations, observability contract | Done | `e16f40d` | 2026-12-01 |
-| M12 | Multi-arch hardening, 64-bit only (x86_64 + aarch64), 32-bit guard, CI deadlines | Done | `7849cf9` | 2026-12-02 |
-| M13 | Real CO-RE in C: exec, file, syscall programs; one merged BPF object, no pins | Done | `6ab2571` | 2026-12-02 |
-| M14 | gVisor runtime monitoring source (seccheck remote sink, like Falco) | Done | `8c3a801` | 2026-12-02 |
-| M15 | Firecracker jailer escape detection | Done | `9660b09` | 2026-12-02 |
+| M0 | Skeleton: workspace, shared types, policy parse/validate/compile, CLI, `doctor` | Done | `3a8e07a` | 2026-11-30 |
+| M1 | Exec & process tracking (G6, observe) | Done | `3a8e07a` | 2026-11-30 |
+| M2 | Files: LSM file hooks, inode watch, fswatch rescans (G3, G5) | Done | `3a8e07a` | 2026-11-30 |
+| M3 | Syscalls: `sys_enter` filters + rate limit (G1) | Done | `3a8e07a` | 2026-11-30 |
+| M3.5 | Capability probing & attach fallback (§14) | Done | `3a8e07a` | 2026-11-30 |
+| M4 | Enforcement: LSM verdicts, kprobe override, kill, break-glass | Done | `3a8e07a` | 2026-11-30 |
+| M5 | Container path prefix rules (G4) | Done | `3a8e07a` | 2026-11-30 |
+| M6 | SSH auth: libpam uprobes + correlation (G5) | Done | `3a8e07a` | 2026-11-30 |
+| M7 | Packaging: static musl, systemd, container image, k8s, CI | Done | `75c8d33` | 2026-11-30 |
+| M8 | Operability: test bed, SAFETY.md, health/metrics/logs, Helm, `doctor --load-all` | Done | `2c91723` | 2026-12-01 |
+| M8.5 | Kernel portability + footprint: matrix green 5.15–7.0, verifier ≤ 50 %, memory budget | Done | `7354427` | 2026-12-01 |
+| M9 | Tetragon `TracingPolicy` support, `AgentConfig`, `fmod_ret` enforcement ladder | Done | `22d4198` | 2026-12-01 |
+| M10 | Test expansion L2–L11, attach-authoritative probing, CI x86_64 e2e | Done | `ec680a0` | 2026-12-01 |
+| M11 | Detection: drift, container escape, ports, per-rule modes, Tetragon annotations, observability contract | Done | `67c63f1` | 2026-12-01 |
+| M12 | Multi-arch hardening, 64-bit only (x86_64 + aarch64), 32-bit guard, CI deadlines | Done | `0ce86e1` | 2026-12-02 |
+| M13 | Real CO-RE in C: exec, file, syscall programs; one merged BPF object, no pins | Done | `1e477d3` | 2026-12-02 |
+| M14 | gVisor runtime monitoring source (seccheck remote sink, like Falco) | Done | `7df7bb7` | 2026-12-02 |
+| M15 | Firecracker jailer escape detection | Done | `887763d` | 2026-12-02 |
 
 M0–M6 and M3.5 landed together in the initial commit. M14 and M13 were swapped from the
 original order at the user's request.
@@ -73,13 +73,13 @@ original order at the user's request.
 
 ## Verification records
 
-### Post-0.2.0 hardening (`690c0f7` and the leak-check fix after it)
+### Post-0.2.0 hardening (`6e62dff` and the leak-check fix after it)
 rustix instead of libc FFI, `bpf_sys`, explicit struct padding, kernel-stability checks
 (`churn`, kernel log + taint), capability-only container scenario, standard Helm chart.
 
 | Check | Result |
 |---|---|
-| CI on `690c0f7` | all 8 jobs green (incl. new helm job, x86_64 e2e, container image) |
+| CI on `6e62dff` | all 8 jobs green (incl. new helm job, x86_64 e2e, container image) |
 | `testbed/verify.sh` (dev VM, 6.8) | 17/17 PASS |
 | Full suites + 5-minute stress, seven targets | all pass after the test-bed fix below; RSS flat 12.8–13.9 MB |
 | `churn` (25 cycles, 5 by SIGKILL) | PASS on all seven kernels; no programs or maps left, log and taint clean |
@@ -106,17 +106,18 @@ programs are GPL-2.0-only and declare `"GPL"` to the kernel (was `"Dual MIT/GPL"
 `oxmoat-common` is under either license. Releases up to 0.2.0 stay MIT OR Apache-2.0.
 
 History: the generated fuzz corpus (`fuzz/corpus/`, 3545 files, added in M10) was removed from
-all of history and `main` force-pushed (pack 24 MB → 2 MB). Commit ids from M10 on changed;
+all of history and `main` force-pushed (pack 24 MB → 2 MB). A second rewrite removed the
+AI co-author trailers from every commit message (owner's request). Every commit id changed;
 the ids in this file are the rewritten ones.
 
 
-### M12 (`7849cf9`)
+### M12 (`0ce86e1`)
 - Event mode follows the kernel verdict; obs-check on all targets; vm-test deadlines
   everywhere; supported targets are exactly x86_64 and aarch64, 64-bit little-endian.
 - Known at push: the x86 compat detection read `thread_info.flags` bit 17, which is
   `TIF_NOTIFY_SIGNAL` since Linux 5.11 (fixed in M13).
 
-### M13 (`6ab2571`)
+### M13 (`1e477d3`)
 - C hardening review found and fixed: the 32-bit kill was skipped once a task's event rate
   limit was spent; file/exec blocks depended on ring-buffer space; an optional BTF field was
   read unguarded; truncated paths silently matched nothing; agent self-events; a token
@@ -136,17 +137,17 @@ the ids in this file are the rewritten ones.
 | al2023-6.18 | 6.18.62 | 57 | 2 | 0 |
 | ubuntu26-7.0 | 7.0.0-44 | 58 | 1 | 0 |
 
-Post-push CI fixes: `a1d04ce` (bpftool from linux-tools), `46bfee8` (x86 inline asm syntax),
-`8400712` (sshd on runners), `587e982`/`d6ee688` (readable CI failure annotations),
-`0c64da1`/`8c744e2` (startup waits), `0629018` (32-bit enforce check), `0b260e5` (agent
-drains the ring buffer before stopping: kill records were lost on SIGINT), `19cd6ea`
+Post-push CI fixes: `c03e10c` (bpftool from linux-tools), `5204341` (x86 inline asm syntax),
+`2065479` (sshd on runners), `f169f6b`/`5983c82` (readable CI failure annotations),
+`325b141`/`d6730d7` (startup waits), `f52f81c` (32-bit enforce check), `0b94d46` (agent
+drains the ring buffer before stopping: kill records were lost on SIGINT), `691a27a`
 (`sys_enter` attached whenever the 32-bit guard can fire, so audit mode alerts).
 
-x86_64 CI fully green at `19cd6ea`: the C programs load on the runner's kernel 7.0, the
+x86_64 CI fully green at `691a27a`: the C programs load on the runner's kernel 7.0, the
 `[kill]` scenario passes, and `testbed/x86_64-compat.sh` shows `int 0x80` SIGKILLed with an
 `action: killed` event in enforce mode and the ptrace (nr 26) alert in audit mode.
 
-### M14 (`8c3a801`)
+### M14 (`7df7bb7`)
 - Fuzzing of the wire decoder: 392,983 runs, 0 crashes. 20 concurrent fake sandboxes at
   ~185k msg/s: ~50 MiB total (RSS + BPF memlock).
 - Real pinned `runsc` scenario PASS on all seven kernels; runsc archive digests pinned in
@@ -164,10 +165,10 @@ x86_64 CI fully green at `19cd6ea`: the C programs load on the runner's kernel 7
 | al2023-6.18 | 6.18.62 | 58 | 2 | 0 |
 | ubuntu26-7.0 | 7.0.0-44 | 59 | 1 | 0 |
 
-Follow-up `9d945e1`: the watched-inode scan walked far beyond its patterns (19 s of a 35 s
+Follow-up `42da60b`: the watched-inode scan walked far beyond its patterns (19 s of a 35 s
 startup on the x86 CI runner); now bounded, and event-triggered rescans are rate-limited.
 
-### M15 (`9660b09`)
+### M15 (`887763d`)
 
 - Ten detector signals (`F1`…`F10`) plus a jailer-config finding; `firecracker_escape` in both
   event formats; `oxmoat firecracker list`; `/readyz` + four metrics.
@@ -215,7 +216,7 @@ startup on the x86 CI runner); now bounded, and event-triggered rescans are rate
   `oxmoat_bpf_map_memory_bytes` 3,359,480 B.
 
 Per-target full suites. ubuntu22, ubuntu24-nolsm, rocky10 and al2023 are from the M15 run;
-debian12, ubuntu24 and ubuntu26 were re-run after the `b6ea110` fswatch fix, because the M15 run
+debian12, ubuntu24 and ubuntu26 were re-run after the `e53c235` fswatch fix, because the M15 run
 stopped early on those two at `ssh-auth`:
 
 | Target | Kernel | Pass | Skip | Fail |
@@ -228,13 +229,13 @@ stopped early on those two at `ssh-auth`:
 | al2023-6.18 | 6.18.62 | 58 | 4 | 0 |
 | ubuntu26-7.0 | 7.0.0-44 | 59 | 3 | 0 |
 
-The `ssh-auth` failure was a regression from `9d945e1`, not M15: its 250 ms floor between
+The `ssh-auth` failure was a regression from `42da60b`, not M15: its 250 ms floor between
 forced rescans refused the rescan that names an sshd drop-in written right after startup, so
-the event carried an empty path. Fixed by `b6ea110` (cost-relative limit only).
+the event carried an empty path. Fixed by `e53c235` (cost-relative limit only).
 The `firecracker` scenario SKIPs on the matrix targets (their static images have no C
 compiler for the fake VMM); it runs in the dev VM, in `verify.sh` and on x86_64 CI.
 `firecracker-real` needs `/dev/kvm`: it runs on `oxmoat-fc` and on the x86_64 CI runner.
-x86_64 CI at `fdfaf4a`: all jobs green, 61 vm-test scenarios PASS, only the opt-in `stress`
+x86_64 CI at `3919d0e`: all jobs green, 61 vm-test scenarios PASS, only the opt-in `stress`
 skipped, so both Firecracker scenarios and the gVisor scenario run on x86_64.
 
 Incidents during M15 development, both fixed in the test bed: an ad-hoc `cgroup.procs`
